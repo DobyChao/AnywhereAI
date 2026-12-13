@@ -241,9 +241,11 @@ test("check-runtime.cjs detects stale non-index dist files, missing core/agents 
       "node_modules/node-pty/package.json": '{"name":"node-pty","version":"1.2.0-beta.15"}',
       "node_modules/@embedded-postgres/darwin-arm64/native/bin/postgres": "#!/bin/sh\n",
       "node_modules/@embedded-postgres/darwin-arm64/native/bin/initdb": "#!/bin/sh\n",
+      "node_modules/@embedded-postgres/darwin-arm64/native/bin/pg_ctl": "#!/bin/sh\n",
     });
     fs.chmodSync(path.join(rt, "node_modules/@embedded-postgres/darwin-arm64/native/bin/postgres"), 0o755);
     fs.chmodSync(path.join(rt, "node_modules/@embedded-postgres/darwin-arm64/native/bin/initdb"), 0o755);
+    fs.chmodSync(path.join(rt, "node_modules/@embedded-postgres/darwin-arm64/native/bin/pg_ctl"), 0o755);
 
     const ctx = {
       electronPlatformName: "darwin",
@@ -277,6 +279,14 @@ test("check-runtime.cjs detects stale non-index dist files, missing core/agents 
       /postgres/i,
     );
     fs.writeFileSync(path.join(rt, "node_modules/@embedded-postgres/darwin-arm64/native/bin/postgres"), "#!/bin/sh\n", { mode: 0o755 });
+
+    // 3b. Delete pg_ctl binary -> MUST fail (Windows elevated startup relies on pg_ctl.exe)!
+    fs.rmSync(path.join(rt, "node_modules/@embedded-postgres/darwin-arm64/native/bin/pg_ctl"));
+    await assert.rejects(
+      () => checkRuntime.verifyDesktopRuntime(ctx, { desktopDir: desktop, repoRoot: repo }),
+      /pg_ctl/i,
+    );
+    fs.writeFileSync(path.join(rt, "node_modules/@embedded-postgres/darwin-arm64/native/bin/pg_ctl"), "#!/bin/sh\n", { mode: 0o755 });
 
     // 4. Add a dangling symlink inside runtime/node_modules -> MUST fail!
     const broken = path.join(rt, "node_modules/.bin/broken-tool");

@@ -3,6 +3,7 @@
 // (`core.app.server.address().port`, `core.stop()`, `pg.stop()`), so the rest of setup keeps its shutdown ordering
 // (device node → Core → PostgreSQL) unchanged.
 'use strict'
+const { spawn: spawnProcess } = require('node:child_process')
 const fs = require('node:fs')
 const path = require('node:path')
 
@@ -18,11 +19,31 @@ function readPostmasterPid(pgDataDir) {
 
 const alive = (pid) => { try { process.kill(pid, 0); return true } catch { return false } }
 
-/** Stop a PostgreSQL left behind by a crashed host (smart → fast shutdown), waiting up to `ms`. */
+function signalPostmaster(pid) {
+  if (process.platform === 'win32') {
+    try {
+      const killer = spawnProcess('taskkill', ['/pid', String(pid), '/f', '/t'], {
+        windowsHide: true,
+        stdio: 'ignore',
+        detached: true,
+      })
+      killer.on('error', () => {
+        try { process.kill(pid) } catch { /* gone */ }
+      })
+      killer.unref?.()
+      return true
+    } catch {
+      try { process.kill(pid); return true } catch { return false }
+    }
+  }
+  try { process.kill(pid, 'SIGINT'); return true } catch { return false }
+}
+
+/** Stop a PostgreSQL left behind by a crashed host (smart → fast shutdown on POSIX, tree kill on Windows), waiting up to `ms`. */
 async function reapPostmaster(pgDataDir, ms = 6_000) {
   const pid = pgDataDir ? readPostmasterPid(pgDataDir) : undefined
   if (pid === undefined || !alive(pid)) return
-  try { process.kill(pid, 'SIGINT') } catch { return }
+  if (!signalPostmaster(pid)) return
   const until = Date.now() + ms
   while (alive(pid) && Date.now() < until) await new Promise((r) => setTimeout(r, 100))
 }
@@ -127,7 +148,7 @@ function createCoreProcess(deps) {
     forceTerminate() {
       stopping = true
       const pid = pgDataDir ? readPostmasterPid(pgDataDir) : undefined
-      if (pid !== undefined) { try { process.kill(pid, 'SIGINT') } catch { /* gone */ } }
+      if (pid !== undefined) signalPostmaster(pid)
       try { child?.kill() } catch { /* gone */ }
       child = undefined
       failAll(new Error('E_CORE_PROCESS_GONE'))

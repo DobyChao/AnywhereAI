@@ -171,7 +171,7 @@ async function verifyDesktopRuntime(context, opts = {}) {
   const expected = `${pgPlatform}-${targetArch}`;
   const binExt = targetPlatform === "win32" ? ".exe" : "";
   const pgBinDir = path.join(nmDir, "@embedded-postgres", expected, "native", "bin");
-  for (const binName of [`postgres${binExt}`, `initdb${binExt}`]) {
+  for (const binName of [`postgres${binExt}`, `initdb${binExt}`, `pg_ctl${binExt}`]) {
     const binPath = path.join(pgBinDir, binName);
     if (!fs.existsSync(binPath)) {
       throw new Error(

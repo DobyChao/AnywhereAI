@@ -1283,56 +1283,67 @@ function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager,
         nextHubUrl: null,
         preserveLocalBackup: false,
       });
-      if (coreProcess) {
-        const started = await coreProcess.start({
-          root,
-          base,
-          adminToken: data.adminToken,
-          vault: manager.storage.resolve().vault.path,
-          port: lastLocalCorePort,
-          ...(diagnostics?.logPath ? { logFile: diagnostics.logPath("core"), logLevel: diagnostics.coreLogLevel?.() || "warn" } : {}),
-        });
-        core = started.core;
-        pg = started.pg;
-      } else {
-      const [B, E, D, C, L] = await Promise.all(
-        ["boot", "db/embedded", "db/pool", "config", "util/logger"].map(
-          (p) => import(pathToFileURL(path.join(root, p + ".js")).href),
-        ),
-      );
-      if (disposed) throw new Error("E_ABORTED");
-      pg = await E.startEmbedded({ dir: path.join(base, "pg"), keep: true });
-      if (disposed) {
-        const p = pg;
-        pg = undefined;
-        await p.stop().catch(() => undefined);
-        throw new Error("E_ABORTED");
-      }
-      const log = diagnostics?.logPath
-        ? L.createRootLogger({
-            level: diagnostics.coreLogLevel?.() || "warn",
-            destination: createRotatingPinoDestination(diagnostics.logPath("core")),
-          })
-        : L.createRootLogger({ level: "silent" });
-      inProcessCoreLog = log;
       try {
-        core = await B.bootCore(
-          C.loadConfig({
-            AA_DATA_DIR: base,
-            AA_ADMIN_TOKEN: data.adminToken,
-            AA_VAULT: manager.storage.resolve().vault.path,
-            AA_PORT: "0",
-          }),
-          log,
-          new D.Db(pg.url, log),
-          { tokenizer: false },
+        if (coreProcess) {
+          const started = await coreProcess.start({
+            root,
+            base,
+            adminToken: data.adminToken,
+            vault: manager.storage.resolve().vault.path,
+            port: lastLocalCorePort,
+            ...(diagnostics?.logPath ? { logFile: diagnostics.logPath("core"), logLevel: diagnostics.coreLogLevel?.() || "warn" } : {}),
+          });
+          core = started.core;
+          pg = started.pg;
+        } else {
+        const [B, E, D, C, L] = await Promise.all(
+          ["boot", "db/embedded", "db/pool", "config", "util/logger"].map(
+            (p) => import(pathToFileURL(path.join(root, p + ".js")).href),
+          ),
         );
-      } catch (e) {
-        const p = pg;
-        pg = undefined;
-        await p?.stop().catch(() => undefined);
-        throw e;
-      }
+        if (disposed) throw new Error("E_ABORTED");
+        pg = await E.startEmbedded({ dir: path.join(base, "pg"), keep: true });
+        if (disposed) {
+          const p = pg;
+          pg = undefined;
+          await p.stop().catch(() => undefined);
+          throw new Error("E_ABORTED");
+        }
+        const log = diagnostics?.logPath
+          ? L.createRootLogger({
+              level: diagnostics.coreLogLevel?.() || "warn",
+              destination: createRotatingPinoDestination(diagnostics.logPath("core")),
+            })
+          : L.createRootLogger({ level: "silent" });
+        inProcessCoreLog = log;
+        try {
+          core = await B.bootCore(
+            C.loadConfig({
+              AA_DATA_DIR: base,
+              AA_ADMIN_TOKEN: data.adminToken,
+              AA_VAULT: manager.storage.resolve().vault.path,
+              AA_PORT: "0",
+            }),
+            log,
+            new D.Db(pg.url, log),
+            { tokenizer: false },
+          );
+        } catch (e) {
+          const p = pg;
+          pg = undefined;
+          await p?.stop().catch(() => undefined);
+          throw e;
+        }
+        }
+      } catch (err) {
+        if (err?.message !== "E_ABORTED") {
+          diagnostics?.log?.("main", "error", "local_core.start_failed", {
+            outOfProcess: Boolean(coreProcess),
+            message: String(err?.message || err).slice(0, 1200),
+            ...(err?.code ? { code: String(err.code) } : {}),
+          });
+        }
+        throw err;
       }
       if (disposed) {
         const c = core;
