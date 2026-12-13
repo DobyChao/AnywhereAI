@@ -320,3 +320,96 @@ test("web-hot-updater: review hardening — pre-extract symlink/hardlink & gzip-
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("web-hot-updater: deferReload stages bundle without reloading or premature rollback until reloadWindow() is called", async () => {
+  const buildMod = await import(pathToFileURL(path.join(REPO_ROOT, "ops", "build-web-bundle.mjs")).href);
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "aa-web-defer-"));
+  const builtinWeb = path.join(tmp, "builtin-web");
+  const newWebSrc = path.join(tmp, "new-web-src");
+  const outDir = path.join(tmp, "out");
+  const userData = path.join(tmp, "userData");
+
+  fs.mkdirSync(builtinWeb, { recursive: true });
+  fs.writeFileSync(path.join(builtinWeb, "index.html"), "<html>0.1.3</html>");
+  fs.mkdirSync(newWebSrc, { recursive: true });
+  fs.writeFileSync(path.join(newWebSrc, "index.html"), "<html>0.1.4</html>");
+
+  const built = buildMod.buildWebBundle({
+    webDir: newWebSrc,
+    outDir,
+    version: "0.1.4",
+    minNativeVersion: "0.1.2",
+  });
+  const tarBuf = fs.readFileSync(built.tarballPath);
+  const srv = http.createServer((req, res) => {
+    res.writeHead(200, { "content-type": "application/gzip", "content-length": String(tarBuf.length) });
+    res.end(tarBuf);
+  });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  const port = srv.address().port;
+
+  try {
+    let reloads = 0;
+    const hot = hotMod.createWebHotUpdater({
+      userDataDir: userData,
+      builtinWebDir: builtinWeb,
+      nativeVersion: "0.1.3",
+      env: { AA_UPDATE_FEED_URL: `http://127.0.0.1:${port}/manifest.json` },
+      publicKeyPem: "",
+      onReloadWindow: () => { reloads += 1; },
+      confirmTimeoutMs: 120,
+    });
+
+    hot.evaluateManifest({
+      url: `http://127.0.0.1:${port}/anywhereai-web-bundle.tar.gz`,
+      sha256: built.sha256,
+      size: built.size,
+      webVersion: "0.1.4",
+      minNativeVersion: "0.1.2",
+    });
+
+    // Stage with deferReload: true -> must NOT reload, flip getActiveWebDir(), or arm confirm watchdog yet!
+    const staged = await hot.downloadAndApply(null, { deferReload: true });
+    assert.equal(staged.phase, "staged", JSON.stringify(staged.error));
+    assert.equal(staged.pendingReload, true);
+    assert.equal(staged.activeWebVersion, "0.1.3", "activeWebVersion must remain running version until reload");
+    assert.equal(staged.stagedVersion, "0.1.4");
+    assert.equal(hot.getActiveWebDir(), builtinWeb, "getActiveWebDir must keep serving running UI chunks until reloadWindow()");
+    assert.equal(reloads, 0);
+
+    // Calling confirmBoot() while still staged MUST be a no-op (never disarm rollback before new UI actually loads!)
+    const stillStaged = hot.confirmBoot();
+    assert.equal(stillStaged.phase, "staged");
+    assert.equal(stillStaged.pendingReload, true);
+    const persistedBeforeReload = JSON.parse(fs.readFileSync(path.join(userData, "web-bundles", "state.json"), "utf8"));
+    assert.equal(persistedBeforeReload.pendingConfirm, true);
+
+    // Wait longer than confirmTimeoutMs to verify watchdog is NOT armed while waiting for server upgrade
+    await new Promise((r) => setTimeout(r, 180));
+    assert.equal(hot.getState().phase, "staged");
+    assert.equal(hot.getActiveWebDir(), builtinWeb);
+    assert.equal(reloads, 0);
+
+    // Calling downloadAndApply(null, { deferReload: false }) while already staged triggers reloadWindow() instead of dead-ending!
+    const applying = await hot.downloadAndApply(null, { deferReload: false });
+    assert.equal(applying.phase, "applying");
+    assert.equal(applying.pendingReload, false);
+    assert.equal(applying.activeWebVersion, "0.1.4");
+    assert.equal(applying.stagedVersion, null);
+    assert.ok(fs.readFileSync(path.join(hot.getActiveWebDir(), "index.html"), "utf8").includes("0.1.4"));
+    assert.equal(reloads, 1);
+
+    const confirmed = hot.confirmBoot();
+    assert.equal(confirmed.phase, "applied");
+    assert.equal(confirmed.pendingConfirm, false);
+
+    // Calling reloadWindow() once already applied (not staged) MUST be a safe no-op
+    const afterNoop = hot.reloadWindow();
+    assert.equal(afterNoop.phase, "applied");
+    assert.equal(reloads, 1);
+    hot.dispose();
+  } finally {
+    srv.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

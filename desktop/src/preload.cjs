@@ -287,7 +287,9 @@ contextBridge.exposeInMainWorld('aaUpdater', {
   }),
   applyWebHotUpdate: (opts) => call('aa:updater:web-apply', opts && typeof opts === 'object' ? {
     ...(typeof opts.mirrorPrefix === 'string' ? { mirrorPrefix: opts.mirrorPrefix.slice(0, 512) } : {}),
+    ...(opts.deferReload === true ? { deferReload: true } : {}),
   } : {}),
+  reloadWebBundle: () => call('aa:updater:web-reload'),
   cancelWebHotUpdate: () => call('aa:updater:web-cancel'),
   confirmWebBundle: () => call('aa:updater:web-confirm'),
   rollbackWebHotUpdate: () => call('aa:updater:web-rollback'),
@@ -302,8 +304,15 @@ contextBridge.exposeInMainWorld('aaUpdater', {
   getServerContext: () => call('aa:updater:server-context'),
   inspectServer: (input) => call('aa:updater:server-inspect', input && typeof input === 'object' ? input : {}),
   upgradeServer: (input) => call('aa:updater:server-upgrade', input && typeof input === 'object' ? input : {}),
+  autoUpgradeServer: (input) => call('aa:updater:server-auto-upgrade', input && typeof input === 'object' ? {
+    ...(input.force === true ? { force: true } : {}),
+    ...(typeof input.mirrorPrefix === 'string' ? { mirrorPrefix: input.mirrorPrefix.slice(0, 512) } : {}),
+  } : {}),
+  getServerAutoState: () => call('aa:updater:server-auto-state'),
+  resetServerAutoState: () => call('aa:updater:server-auto-reset'),
   cancelServerUpgrade: () => call('aa:updater:server-cancel'),
   onServerProgress: (cb) => sub('aa:updater:server-progress', cb),
+  onServerAutoState: (cb) => sub('aa:updater:server-state', cb),
 })
 
 // Desktop diagnostics & DevTools bridge (additive separate global so aaNative allow-list stays untouched; main-window origin only).

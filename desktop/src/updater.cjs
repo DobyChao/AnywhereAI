@@ -1181,6 +1181,7 @@ function createAppUpdater(deps = {}) {
     spawnImpl = spawn,
     openExternal,
     requestGracefulQuit,
+    isServerUpgrading = null,
     webHotUpdater = null,
     publicKeyPem: explicitPublicKeyPem,
     onStateChange,
@@ -2003,6 +2004,12 @@ function createAppUpdater(deps = {}) {
 
   async function installAndRestart() {
     if (state.phase === "installing") return getPublicState();
+    if (typeof isServerUpgrading === "function" && isServerUpgrading()) {
+      throw Object.assign(
+        new Error("Remote server upgrade is in progress; wait for it to finish before restarting."),
+        { code: "E_SERVER_UPGRADE_IN_PROGRESS" },
+      );
+    }
     if (
       state.phase !== "downloaded" ||
       !state.stagedPath ||
@@ -2125,7 +2132,15 @@ function createAppUpdater(deps = {}) {
       throw Object.assign(new Error("Web UI hot-updater is not configured"), { code: "E_WEB_BUNDLE_UNAVAILABLE" });
     }
     const mirrorPrefix = getEffectiveMirrorPrefix(opts.mirrorPrefix);
-    await webHotUpdater.downloadAndApply(state.webBundleManifest || null, { mirrorPrefix });
+    await webHotUpdater.downloadAndApply(state.webBundleManifest || null, {
+      mirrorPrefix,
+      deferReload: opts?.deferReload === true,
+    });
+    return getPublicState();
+  }
+
+  function reloadWebBundle() {
+    webHotUpdater?.reloadWindow?.();
     return getPublicState();
   }
 
@@ -2223,6 +2238,7 @@ function createAppUpdater(deps = {}) {
     installAndRestart,
     setMirrorPrefix,
     applyWebHotUpdate,
+    reloadWebBundle,
     cancelWebHotUpdate,
     confirmWebBundle,
     rollbackWebHotUpdate,

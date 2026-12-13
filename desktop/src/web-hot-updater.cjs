@@ -634,12 +634,15 @@ function createWebHotUpdater(deps = {}) {
   let confirmTimer = null;
 
   const runtime = {
-    phase: "idle", // idle | available | downloading | verifying | applying | applied | rolled-back | error
+    phase: "idle", // idle | available | downloading | verifying | staged | applying | applied | rolled-back | error
     nativeVersion,
     activeWebVersion: nativeVersion,
     activeWebDir: resolvedBuiltinDir,
+    stagedWebVersion: null,
+    stagedWebDir: null,
     usingHotBundle: false,
     pendingConfirm: false,
+    pendingReload: false,
     availableBundle: null,
     progress: null,
     error: null,
@@ -715,8 +718,10 @@ function createWebHotUpdater(deps = {}) {
     phase: runtime.phase,
     nativeVersion: runtime.nativeVersion,
     activeWebVersion: runtime.activeWebVersion,
+    stagedVersion: runtime.stagedWebVersion,
     usingHotBundle: runtime.usingHotBundle,
     pendingConfirm: runtime.pendingConfirm,
+    pendingReload: runtime.pendingReload,
     available: Boolean(runtime.availableBundle?.available),
     availableVersion: runtime.availableBundle?.webVersion || null,
     minNativeVersion: runtime.availableBundle?.minNativeVersion || null,
@@ -744,13 +749,22 @@ function createWebHotUpdater(deps = {}) {
   }
 
   function evaluateManifest(webBundle) {
+    const effectiveActive =
+      runtime.stagedWebVersion && compareSemver(runtime.stagedWebVersion, runtime.activeWebVersion) > 0
+        ? runtime.stagedWebVersion
+        : runtime.activeWebVersion;
     const evalRes = evaluateWebBundleCandidate(webBundle, {
       nativeVersion,
-      activeWebVersion: runtime.activeWebVersion,
+      activeWebVersion: effectiveActive,
       allowLoopbackHttp,
     });
     runtime.availableBundle = evalRes;
-    if (runtime.phase !== "downloading" && runtime.phase !== "verifying" && runtime.phase !== "applying") {
+    if (
+      runtime.phase !== "downloading" &&
+      runtime.phase !== "verifying" &&
+      runtime.phase !== "staged" &&
+      runtime.phase !== "applying"
+    ) {
       if (evalRes.available) {
         runtime.phase = "available";
         runtime.error = null;
@@ -825,6 +839,9 @@ function createWebHotUpdater(deps = {}) {
     }
 
     runtime.phase = "rolled-back";
+    runtime.pendingReload = false;
+    runtime.stagedWebDir = null;
+    runtime.stagedWebVersion = null;
     runtime.lastRollbackReason = reason;
     runtime.progress = null;
     emit();
@@ -833,6 +850,10 @@ function createWebHotUpdater(deps = {}) {
   }
 
   function confirmBoot() {
+    // Never prematurely confirm a bundle that has only been staged and has not reloaded yet!
+    if (runtime.pendingReload || runtime.phase === "staged") {
+      return getPublicState();
+    }
     clearConfirmWatchdog();
     if (!runtime.usingHotBundle && !runtime.pendingConfirm) {
       return getPublicState();
@@ -850,9 +871,58 @@ function createWebHotUpdater(deps = {}) {
     return getPublicState();
   }
 
+  function reloadWindow() {
+    if (!runtime.pendingReload && runtime.phase !== "staged") {
+      return getPublicState();
+    }
+    const targetDir = runtime.stagedWebDir || (runtime.usingHotBundle ? runtime.activeWebDir : null);
+    const targetVer = runtime.stagedWebVersion || runtime.activeWebVersion;
+    if (!targetDir || !fs.existsSync(path.join(targetDir, "index.html"))) {
+      runtime.pendingReload = false;
+      runtime.stagedWebDir = null;
+      runtime.stagedWebVersion = null;
+      runtime.phase = "idle";
+      emit();
+      return getPublicState();
+    }
+    runtime.activeWebDir = targetDir;
+    runtime.activeWebVersion = targetVer;
+    runtime.usingHotBundle = true;
+    runtime.stagedWebDir = null;
+    runtime.stagedWebVersion = null;
+    runtime.pendingReload = false;
+    runtime.pendingConfirm = true;
+    runtime.phase = "applying";
+    emit();
+    armBootWatchdog(runtime.activeWebVersion);
+    try {
+      onReloadWindow?.();
+    } catch {
+      /* ignore reload errors; watchdog will roll back if renderer doesn't confirm */
+    }
+    return getPublicState();
+  }
+
   function downloadAndApply(webBundleOverride = null, opts = {}) {
     if (activeDownloadPromise) return activeDownloadPromise;
-    if (runtime.phase === "downloading" || runtime.phase === "verifying" || runtime.phase === "applying") {
+    if (runtime.phase === "staged") {
+      const effectiveStaged = runtime.stagedWebVersion || runtime.activeWebVersion;
+      const newerCand = webBundleOverride
+        ? evaluateWebBundleCandidate(webBundleOverride, { nativeVersion, activeWebVersion: effectiveStaged, allowLoopbackHttp })
+        : runtime.availableBundle;
+      if (newerCand?.available && newerCand.webVersion && isNewerVersion(newerCand.webVersion, effectiveStaged)) {
+        // Newer release arrived while an older bundle was staged -> proceed to download & replace it.
+      } else if (opts?.deferReload !== true) {
+        return Promise.resolve(reloadWindow());
+      } else {
+        return Promise.resolve(getPublicState());
+      }
+    }
+    if (
+      runtime.phase === "downloading" ||
+      runtime.phase === "verifying" ||
+      runtime.phase === "applying"
+    ) {
       return Promise.resolve(getPublicState());
     }
     const p = runDownloadAndApplyInternal(webBundleOverride, opts).finally(() => {
@@ -863,8 +933,12 @@ function createWebHotUpdater(deps = {}) {
   }
 
   async function runDownloadAndApplyInternal(webBundleOverride = null, opts = {}) {
+    const effectiveActive =
+      runtime.stagedWebVersion && compareSemver(runtime.stagedWebVersion, runtime.activeWebVersion) > 0
+        ? runtime.stagedWebVersion
+        : runtime.activeWebVersion;
     const candidate = webBundleOverride
-      ? evaluateWebBundleCandidate(webBundleOverride, { nativeVersion, activeWebVersion: runtime.activeWebVersion, allowLoopbackHttp })
+      ? evaluateWebBundleCandidate(webBundleOverride, { nativeVersion, activeWebVersion: effectiveActive, allowLoopbackHttp })
       : runtime.availableBundle;
 
     if (!candidate || !candidate.available) {
@@ -1091,25 +1165,51 @@ function createWebHotUpdater(deps = {}) {
       };
       writeJsonAtomic(stateFile(), persisted);
 
-      runtime.activeWebVersion = verified.webVersion;
-      runtime.activeWebDir = stageDir;
-      runtime.usingHotBundle = true;
-      runtime.pendingConfirm = true;
-      runtime.availableBundle = null;
-      runtime.lastAppliedAt = appliedAt;
-      runtime.phase = "applying";
-      runtime.progress = null;
-      runtime.error = null;
-      stageDir = null; // ownership transferred to persisted activeDir
-      emit();
+      const deferReload = opts?.deferReload === true;
+      const replacedStagedDir = runtime.stagedWebDir && runtime.stagedWebDir !== stageDir ? runtime.stagedWebDir : null;
+      if (deferReload) {
+        // Keep `activeWebDir` / `activeWebVersion` on the currently-loaded UI until `reloadWindow()`
+        // so lazy Vite chunks in the running window never hit HTTP 404 while waiting for server upgrade.
+        runtime.stagedWebDir = stageDir;
+        runtime.stagedWebVersion = verified.webVersion;
+        runtime.pendingReload = true;
+        runtime.availableBundle = null;
+        runtime.lastAppliedAt = appliedAt;
+        runtime.phase = "staged";
+        runtime.progress = null;
+        runtime.error = null;
+        stageDir = null; // ownership transferred to persisted activeDir / stagedWebDir
+        if (replacedStagedDir) {
+          try { fs.rmSync(replacedStagedDir, { recursive: true, force: true }); } catch { /* ignore */ }
+        }
+        emit();
+      } else {
+        runtime.activeWebVersion = verified.webVersion;
+        runtime.activeWebDir = stageDir;
+        runtime.stagedWebDir = null;
+        runtime.stagedWebVersion = null;
+        runtime.usingHotBundle = true;
+        runtime.pendingConfirm = true;
+        runtime.pendingReload = false;
+        runtime.availableBundle = null;
+        runtime.lastAppliedAt = appliedAt;
+        runtime.phase = "applying";
+        runtime.progress = null;
+        runtime.error = null;
+        stageDir = null; // ownership transferred to persisted activeDir
+        if (replacedStagedDir) {
+          try { fs.rmSync(replacedStagedDir, { recursive: true, force: true }); } catch { /* ignore */ }
+        }
+        emit();
 
-      // Start boot-confirmation watchdog: auto-rollback if reloaded UI fails to mount cleanly
-      armBootWatchdog(verified.webVersion);
+        // Start boot-confirmation watchdog: auto-rollback if reloaded UI fails to mount cleanly
+        armBootWatchdog(verified.webVersion);
 
-      try {
-        onReloadWindow?.();
-      } catch {
-        /* ignore reload errors; watchdog will roll back if renderer doesn't confirm */
+        try {
+          onReloadWindow?.();
+        } catch {
+          /* ignore reload errors; watchdog will roll back if renderer doesn't confirm */
+        }
       }
 
       return getPublicState();
@@ -1157,6 +1257,7 @@ function createWebHotUpdater(deps = {}) {
     getState: getPublicState,
     evaluateManifest,
     downloadAndApply,
+    reloadWindow,
     cancelDownload,
     confirmBoot,
     armBootWatchdog,

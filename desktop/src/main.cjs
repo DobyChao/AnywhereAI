@@ -1209,21 +1209,26 @@ function startDesktopShell() {
     },
   })
   // In-app Desktop Updater & Desktop-driven Remote Server Auto-Upgrader (strict trusted main-window IPC).
+  let serverUpdater = null
   appUpdater = createAppUpdater({
     app,
     openExternal,
     webHotUpdater,
+    isServerUpgrading: () => Boolean(serverUpdater?.isUpgrading?.()),
     requestGracefulQuit: () => { quitting = true; app.quit() },
     onStateChange: (st) => {
       try { win?.webContents?.send('aa:updater:state-changed', st) } catch { /* window closed */ }
     },
   })
-  const serverUpdater = createServerUpdater({
+  serverUpdater = createServerUpdater({
     app,
     setup,
     appUpdater,
     onProgress: (evt) => {
       try { win?.webContents?.send('aa:updater:server-progress', evt) } catch { /* window closed */ }
+    },
+    onStateChange: (st) => {
+      try { win?.webContents?.send('aa:updater:server-state', st) } catch { /* window closed */ }
     },
   })
   const handleUpdater = (channel, fn) => {
@@ -1253,6 +1258,7 @@ function startDesktopShell() {
   handleUpdater('aa:updater:install', () => appUpdater.installAndRestart())
   handleUpdater('aa:updater:set-mirror', (input) => appUpdater.setMirrorPrefix(typeof input?.mirrorPrefix === 'string' ? input.mirrorPrefix : ''))
   handleUpdater('aa:updater:web-apply', (opts) => appUpdater.applyWebHotUpdate(opts))
+  handleUpdater('aa:updater:web-reload', () => appUpdater.reloadWebBundle())
   handleUpdater('aa:updater:web-cancel', () => appUpdater.cancelWebHotUpdate())
   handleUpdater('aa:updater:web-confirm', () => appUpdater.confirmWebBundle())
   handleUpdater('aa:updater:web-rollback', () => appUpdater.rollbackWebHotUpdate())
@@ -1262,6 +1268,9 @@ function startDesktopShell() {
   handleUpdater('aa:updater:server-context', () => serverUpdater.getServerContext())
   handleUpdater('aa:updater:server-inspect', (input) => serverUpdater.inspectServer(input))
   handleUpdater('aa:updater:server-upgrade', (input) => serverUpdater.upgradeServer(input))
+  handleUpdater('aa:updater:server-auto-upgrade', (input) => serverUpdater.autoUpgradeServer(input))
+  handleUpdater('aa:updater:server-auto-state', () => serverUpdater.getAutoState())
+  handleUpdater('aa:updater:server-auto-reset', () => serverUpdater.resetAutoState())
   handleUpdater('aa:updater:server-cancel', () => serverUpdater.cancelUpgrade())
   for (const method of ['status', 'disconnect', 'startLocal', 'connectRemote', 'scanAgents', 'scanSshHosts', 'configureModel', 'syncModelToServer', 'listModels', 'enableAgents', 'openAssistant', 'disconnectAgent', 'joinRemote', 'inspectMigration', 'connectRemoteWithMigrationCheck', 'completeRemoteSwitch', 'resolvePendingMigration', 'cancelPendingRemoteSwitch', 'vaultSyncStatus', 'probeServer', 'provisionServer', 'listCustomAcp', 'saveCustomAcp', 'deleteCustomAcp', 'getInteropPrefs', 'setInteropPrefs']) {
     ipcMain.handle('aa:setup:' + method, async (e, input) => {

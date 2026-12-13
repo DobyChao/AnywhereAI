@@ -4132,6 +4132,83 @@ function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager,
     listModels,
     getModelConfigInternal: () => { load(); return data.model ? { ...data.model } : null; },
     getManagedServer: () => { load(); return data.managedServer ? { ...data.managedServer } : null; },
+    saveManagedServer: (info = {}) => {
+      if (!info || typeof info !== "object") return null;
+      const authMode = info.authMode === "alias" || info.authMode === "keyFile" || info.authMode === "password"
+        ? info.authMode
+        : (info.sshAlias ? "alias" : info.keyPath ? "keyFile" : null);
+      if (!authMode) return null;
+      const sshAlias = typeof info.sshAlias === "string" ? info.sshAlias.trim() : "";
+      const host = typeof info.host === "string" ? info.host.trim() : "";
+      const keyPath = typeof info.keyPath === "string" ? info.keyPath.trim() : "";
+      if (authMode === "alias" && !sshAlias) return null;
+      if (authMode === "keyFile" && (!host || !keyPath)) return null;
+      if (authMode === "password" && !host) return null;
+      const isLoopbackUrlStr = (raw) => {
+        try {
+          const h = new URL(String(raw || "")).hostname.replace(/^\[|\]$/g, "").toLowerCase();
+          return h === "127.0.0.1" || h === "localhost" || h === "::1";
+        } catch {
+          return false;
+        }
+      };
+      const hostOfUrl = (raw) => {
+        try {
+          return new URL(String(raw || "")).hostname.replace(/^\[|\]$/g, "").toLowerCase() || null;
+        } catch {
+          return null;
+        }
+      };
+      try {
+        load();
+        const prev = data.managedServer && typeof data.managedServer === "object" ? data.managedServer : null;
+        const explicitUrl = typeof info.url === "string" && info.url.trim() && !isLoopbackUrlStr(info.url.trim())
+          ? info.url.trim()
+          : null;
+        const remoteTargetUrl = data.mode === "remote" && typeof data.target === "string" && data.target.trim() && !isLoopbackUrlStr(data.target.trim())
+          ? data.target.trim()
+          : null;
+        const prevUrl = prev && typeof prev.url === "string" && prev.url.trim() && !isLoopbackUrlStr(prev.url.trim())
+          ? prev.url.trim()
+          : null;
+        const samePrev = Boolean(
+          prev && (
+            (explicitUrl && prevUrl && hostOfUrl(explicitUrl) && hostOfUrl(explicitUrl) === hostOfUrl(prevUrl)) ||
+            (authMode === "alias" && prev.sshAlias && prev.sshAlias.trim().toLowerCase() === sshAlias.toLowerCase()) ||
+            (authMode !== "alias" && prev.host && prev.host.trim().toLowerCase() === host.toLowerCase())
+          ),
+        );
+        const nextUrl = explicitUrl || remoteTargetUrl || (samePrev ? prevUrl : null);
+        const preservedMeta = samePrev && prev
+          ? {
+              ...(prev.domain ? { domain: prev.domain } : {}),
+              ...(prev.tlsMode ? { tlsMode: prev.tlsMode } : {}),
+              ...(prev.serviceManager ? { serviceManager: prev.serviceManager } : {}),
+              ...(prev.containerType ? { containerType: prev.containerType } : {}),
+              ...(typeof prev.isIntranet === "boolean" ? { isIntranet: prev.isIntranet } : {}),
+              ...(typeof prev.listenPort === "number" ? { listenPort: prev.listenPort } : {}),
+            }
+          : {};
+        data.managedServer = {
+          ...preservedMeta,
+          authMode,
+          ...(authMode === "alias"
+            ? { sshAlias }
+            : {
+                host,
+                ...(typeof info.user === "string" && info.user.trim() ? { user: info.user.trim() } : {}),
+                ...(Number(info.port) > 0 && Number(info.port) <= 65535 ? { port: Math.floor(Number(info.port)) } : {}),
+                ...(authMode === "keyFile" ? { keyPath } : {}),
+              }),
+          ...(nextUrl ? { url: nextUrl } : {}),
+          updatedAt: Date.now(),
+        };
+        save();
+        return { ...data.managedServer };
+      } catch {
+        return null;
+      }
+    },
     enableAgents,
     openAssistant,
     dshWeb: () => ({ url: dshWebUrl }),

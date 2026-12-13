@@ -26,7 +26,27 @@ const {
   uploadFileToServer,
 } = require("./server-provisioner.cjs");
 const { isNewerVersion, compareSemver } = require("./updater.cjs");
-const { DEFAULT_RELEASES_PAGE_URL } = require("./release-config.cjs");
+const { DEFAULT_RELEASES_PAGE_URL, normalizeMirrorPrefix } = require("./release-config.cjs");
+
+const NEEDS_AUTH_ERROR_CODES = new Set([
+  "E_SSH_AUTH",
+  "E_SSH_SUDO",
+  "E_SSH_CONFIG_REQUIRED",
+  "E_SSH_KEY_MISSING",
+  "E_SSH_KEY_PERMS",
+  "E_SSH_KEY_FORMAT",
+  "E_SSH_KEY_UNREADABLE",
+  "E_SSH_PASSWORD_REQUIRED",
+]);
+
+function isNeedsAuthErrorCode(code) {
+  return typeof code === "string" && NEEDS_AUTH_ERROR_CODES.has(code);
+}
+
+function isLoopbackHost(host) {
+  const h = String(host || "").trim().replace(/^\[|\]$/g, "").toLowerCase();
+  return h === "127.0.0.1" || h === "localhost" || h === "::1";
+}
 
 function shellQuote(s) {
   return "'" + String(s ?? "").replace(/'/g, "'\\''") + "'";
@@ -136,19 +156,229 @@ function buildSshContextCommand(cfg, remoteCmd, { useSudo = true } = {}) {
   };
 }
 
+function extractHostname(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return null;
+  try {
+    let candidate = s;
+    if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(candidate)) {
+      // Bracket bare IPv6 literals (e.g. "2001:db8::1") before parsing with URL
+      if (!candidate.startsWith("[") && (candidate.match(/:/g) || []).length >= 2 && !candidate.includes("/")) {
+        candidate = `https://[${candidate}]`;
+      } else {
+        candidate = `https://${candidate}`;
+      }
+    }
+    const u = new URL(candidate);
+    const h = u.hostname.replace(/^\[|\]$/g, "").trim().toLowerCase();
+    return h || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Verify that an SSH input's target host/alias actually corresponds to the connected remote server URL.
+ * Prevents read-only inspect/testing of another host from poisoning `managedServer.url`.
+ */
+function inputMatchesRemoteServer(input, serverUrl, sshHosts = []) {
+  const activeHost = extractHostname(serverUrl);
+  if (!activeHost || isLoopbackHost(activeHost) || !input || typeof input !== "object") return false;
+  const hostsList = Array.isArray(sshHosts) ? sshHosts : [];
+  if (input.authMode === "alias" && typeof input.sshAlias === "string" && input.sshAlias.trim()) {
+    const wantAlias = input.sshAlias.trim().toLowerCase();
+    if (wantAlias === activeHost) return true;
+    const entry = hostsList.find((h) => typeof h?.alias === "string" && h.alias.trim().toLowerCase() === wantAlias);
+    return Boolean(entry && extractHostname(entry.hostName) === activeHost);
+  }
+  const inputHost = extractHostname(input.host);
+  return Boolean(inputHost && inputHost === activeHost);
+}
+
+/**
+ * Determine whether the currently connected remote server can be inspected & upgraded
+ * automatically over SSH without prompting for a password.
+ *
+ * Safety invariants:
+ * - Fail closed when `serverUrl` is missing/loopback or an alias cannot be matched to `activeHost`.
+ * - Never reuse a saved `managedServer` whose URL belongs to a different server than `serverUrl`.
+ * - Never mark a keyless `keyFile` entry as auto-ready.
+ */
+function resolveAutoSshCandidate({ managedServer = null, serverUrl = null, sshHosts = [] } = {}) {
+  const activeHost = extractHostname(serverUrl);
+  if (!activeHost || isLoopbackHost(activeHost)) {
+    return {
+      ready: false,
+      source: null,
+      reason: "no_ssh_config",
+      input: null,
+      label: null,
+    };
+  }
+  const hostsList = Array.isArray(sshHosts) ? sshHosts : [];
+
+  const findSshConfigMatch = (targetHost) => {
+    if (!targetHost) return null;
+    const want = String(targetHost).trim().toLowerCase();
+    return (
+      hostsList.find((h) => extractHostname(h?.hostName) === want) ||
+      hostsList.find((h) => typeof h?.alias === "string" && h.alias.trim().toLowerCase() === want) ||
+      null
+    );
+  };
+
+  let managedMatchesActive = false;
+  if (managedServer && typeof managedServer === "object") {
+    const managedUrlHost = extractHostname(managedServer.url);
+    const managedHost = extractHostname(managedServer.host);
+    if (managedUrlHost && !isLoopbackHost(managedUrlHost)) {
+      managedMatchesActive = managedUrlHost === activeHost;
+    } else if (managedHost && !isLoopbackHost(managedHost)) {
+      managedMatchesActive = managedHost === activeHost;
+    } else if (managedServer.authMode === "alias" && managedServer.sshAlias) {
+      const aliasName = String(managedServer.sshAlias).trim().toLowerCase();
+      const aliasEntry = hostsList.find((h) => typeof h?.alias === "string" && h.alias.trim().toLowerCase() === aliasName);
+      managedMatchesActive = Boolean(aliasEntry && extractHostname(aliasEntry.hostName) === activeHost);
+    }
+  }
+
+  if (managedMatchesActive) {
+    if (managedServer.authMode === "alias" && typeof managedServer.sshAlias === "string" && managedServer.sshAlias.trim()) {
+      const alias = managedServer.sshAlias.trim();
+      return {
+        ready: true,
+        source: "managed",
+        input: { authMode: "alias", sshAlias: alias },
+        label: alias,
+      };
+    }
+    if (
+      (managedServer.authMode === "keyFile" || (!managedServer.authMode && managedServer.keyPath)) &&
+      typeof managedServer.host === "string" &&
+      managedServer.host.trim() &&
+      typeof managedServer.keyPath === "string" &&
+      managedServer.keyPath.trim()
+    ) {
+      const host = managedServer.host.trim();
+      const user = typeof managedServer.user === "string" && managedServer.user.trim() ? managedServer.user.trim() : "root";
+      const port = Number(managedServer.port) > 0 ? Math.floor(Number(managedServer.port)) : 22;
+      return {
+        ready: true,
+        source: "managed",
+        input: {
+          authMode: "keyFile",
+          host,
+          user,
+          port,
+          keyPath: managedServer.keyPath.trim(),
+        },
+        label: `${user}@${host}`,
+      };
+    }
+    // Saved managedServer used password auth or lacks keyPath — try an ~/.ssh/config alias match before asking.
+    const fallbackMatch = findSshConfigMatch(activeHost || managedServer.host);
+    if (fallbackMatch?.alias) {
+      return {
+        ready: true,
+        source: "ssh-config",
+        input: { authMode: "alias", sshAlias: String(fallbackMatch.alias).trim() },
+        label: String(fallbackMatch.alias).trim(),
+      };
+    }
+    const hostLabel = managedServer.host
+      ? `${managedServer.user || "root"}@${managedServer.host}`
+      : activeHost;
+    return {
+      ready: false,
+      source: "managed",
+      reason: managedServer.authMode === "password" ? "password_required" : "no_ssh_config",
+      input: null,
+      label: hostLabel || null,
+    };
+  }
+
+  const configMatch = findSshConfigMatch(activeHost);
+  if (configMatch?.alias) {
+    const alias = String(configMatch.alias).trim();
+    return {
+      ready: true,
+      source: "ssh-config",
+      input: { authMode: "alias", sshAlias: alias },
+      label: alias,
+    };
+  }
+
+  return {
+    ready: false,
+    source: null,
+    reason: "no_ssh_config",
+    input: null,
+    label: activeHost || null,
+  };
+}
+
+const INTERNAL_AUTO_CALL = Symbol("internalAutoCall");
+
 function createServerUpdater(deps = {}) {
   const {
     app,
     setup,
     appUpdater,
     onProgress,
+    onStateChange,
     hooks = {},
   } = deps;
 
-  let activeUpgradeAbort = null;
+  let activeManualAbort = null;
+  let activeAutoRun = null; // { id, ctl, promise }
+  let currentAutoRunId = 0;
   let upgrading = false;
+  let inspectingRunId = 0;
+  let autoStateServerUrl = null;
 
-  const emitProgress = (evt) => {
+  const makeIdleAutoState = () => ({
+    phase: "idle", // idle | inspecting | upgrading | done | needs_auth | needs_force | error
+    fromVersion: null,
+    toVersion: null,
+    target: null,
+    progress: null,
+    result: null,
+    error: null,
+    activeSessionsCount: 0,
+    alreadyUpToDate: false,
+    updatedAt: null,
+  });
+
+  let autoState = makeIdleAutoState();
+
+  const getAutoState = () => ({
+    ...autoState,
+    progress: autoState.progress ? { ...autoState.progress } : null,
+    result: autoState.result ? { ...autoState.result } : null,
+    error: autoState.error ? { ...autoState.error } : null,
+  });
+
+  const emitState = () => {
+    try {
+      onStateChange?.(getAutoState());
+    } catch {
+      /* ignore listener errors */
+    }
+  };
+
+  const setAutoState = (patch, serverUrlHint) => {
+    if (serverUrlHint !== undefined) {
+      autoStateServerUrl = serverUrlHint;
+    }
+    autoState = {
+      ...autoState,
+      ...patch,
+      updatedAt: Date.now(),
+    };
+    emitState();
+  };
+
+  const emitProgressOnly = (evt) => {
     try {
       onProgress?.(evt);
     } catch {
@@ -156,14 +386,99 @@ function createServerUpdater(deps = {}) {
     }
   };
 
+  const emitProgress = (evt) => {
+    // Only mutate autoState.progress while actively upgrading so trailing logs/events never overwrite terminal states.
+    if (evt && evt.phase !== "log" && evt.phase !== "done" && evt.phase !== "error" && autoState.phase === "upgrading") {
+      autoState = {
+        ...autoState,
+        progress: { ...evt },
+        updatedAt: Date.now(),
+      };
+      emitState();
+    }
+    emitProgressOnly(evt);
+  };
+
+  function maybeResetStaleAutoState({ mode, connected, serverUrl, latestVersion }) {
+    if (isUpgrading() || autoState.phase === "idle") return;
+    const normUrl = typeof serverUrl === "string" && serverUrl.trim() ? serverUrl.trim() : null;
+    const serverChanged = Boolean(autoStateServerUrl && normUrl && autoStateServerUrl !== normUrl);
+    const newerReleaseArrived = Boolean(
+      autoState.phase === "done" &&
+      latestVersion &&
+      autoState.toVersion &&
+      isNewerVersion(latestVersion, autoState.toVersion),
+    );
+    if (mode !== "remote" || !connected || serverChanged || newerReleaseArrived) {
+      autoState = makeIdleAutoState();
+      autoStateServerUrl = null;
+      emitState();
+    }
+  }
+
+  function persistManagedServerIfSafe(input, serverUrl, sshHosts = []) {
+    if (!setup?.saveManagedServer || !input || typeof input !== "object") return;
+    if (input.authMode === "keyPaste") return; // never persist pasted key mode
+    if (!inputMatchesRemoteServer(input, serverUrl, sshHosts)) return;
+    const hasCoords = Boolean(
+      (input.authMode === "alias" && typeof input.sshAlias === "string" && input.sshAlias.trim()) ||
+      (input.authMode === "keyFile" && typeof input.host === "string" && input.host.trim() && typeof input.keyPath === "string" && input.keyPath.trim()) ||
+      (input.authMode === "password" && typeof input.host === "string" && input.host.trim()),
+    );
+    if (!hasCoords) return;
+    try {
+      setup.saveManagedServer({
+        authMode: input.authMode,
+        ...(input.authMode === "alias"
+          ? { sshAlias: input.sshAlias }
+          : {
+              host: input.host,
+              ...(input.user ? { user: input.user } : {}),
+              ...(input.port ? { port: input.port } : {}),
+              ...(input.authMode === "keyFile" && input.keyPath ? { keyPath: input.keyPath } : {}),
+            }),
+        url: serverUrl,
+      });
+    } catch {
+      /* best-effort persistence */
+    }
+  }
+
   function resolveSshInput(rawInput = {}) {
-    const managed = setup?.getManagedServer?.() || null;
-    const merged = { ...(managed || {}), ...(rawInput || {}) };
-    // Never inherit stale authMode if user explicitly provided a different credential shape
-    if (rawInput?.sshAlias && !rawInput?.authMode) merged.authMode = "alias";
-    else if (rawInput?.keyContent && !rawInput?.authMode) merged.authMode = "keyPaste";
-    else if (rawInput?.keyPath && !rawInput?.authMode) merged.authMode = "keyFile";
-    else if (rawInput?.password && !rawInput?.authMode && !merged.keyPath && !merged.sshAlias) merged.authMode = "password";
+    const raw = rawInput && typeof rawInput === "object" ? rawInput : {};
+    const hasExplicitTarget = Boolean(
+      (typeof raw.sshAlias === "string" && raw.sshAlias.trim()) ||
+      (typeof raw.host === "string" && raw.host.trim()) ||
+      raw.authMode,
+    );
+    const managed = !hasExplicitTarget ? (setup?.getManagedServer?.() || null) : null;
+    const merged = { ...(managed || {}), ...raw };
+
+    if (!merged.authMode) {
+      if (merged.sshAlias) merged.authMode = "alias";
+      else if (merged.keyContent) merged.authMode = "keyPaste";
+      else if (merged.keyPath) merged.authMode = "keyFile";
+      else if (merged.password) merged.authMode = "password";
+    }
+
+    // Strip mutually exclusive target/credential fields to prevent stale cross-mode contamination
+    if (merged.authMode === "alias") {
+      delete merged.host;
+      delete merged.keyPath;
+      delete merged.keyContent;
+    } else if (merged.authMode === "keyFile") {
+      delete merged.sshAlias;
+      delete merged.keyContent;
+      delete merged.password;
+    } else if (merged.authMode === "keyPaste") {
+      delete merged.sshAlias;
+      delete merged.keyPath;
+      delete merged.password;
+    } else if (merged.authMode === "password") {
+      delete merged.sshAlias;
+      delete merged.keyPath;
+      delete merged.keyContent;
+    }
     return merged;
   }
 
@@ -176,34 +491,54 @@ function createServerUpdater(deps = {}) {
     }
     const managedServer = setup?.getManagedServer?.() || status?.managedServer || null;
     const updaterState = appUpdater?.getState?.() || null;
+    const mode = status?.mode || null;
+    const connected = Boolean(status?.hub?.url);
+    // Never fall back to loopback `status.hub.url` as remote server URL!
+    const serverUrl = mode === "remote" ? (status?.serverUrl || null) : (status?.serverUrl || status?.hub?.url || null);
+    const sshHosts = Array.isArray(status?.sshHosts) ? status.sshHosts : [];
+    const latestVersion = updaterState?.serverManifest?.version || updaterState?.latestVersion || null;
+    maybeResetStaleAutoState({ mode, connected, serverUrl, latestVersion });
+    const autoCandidate = mode === "remote" && connected
+      ? resolveAutoSshCandidate({ managedServer, serverUrl, sshHosts })
+      : { ready: false, source: null, reason: mode === "local" ? "local_mode" : "disconnected", input: null, label: null };
     return {
-      mode: status?.mode || null,
-      connected: Boolean(status?.hub?.url),
-      serverUrl: status?.serverUrl || status?.hub?.url || null,
+      mode,
+      connected,
+      serverUrl,
       managedServer,
-      sshHosts: Array.isArray(status?.sshHosts) ? status.sshHosts : [],
+      sshHosts,
       sshKeys: Array.isArray(status?.sshKeys) ? status.sshKeys : [],
       latestServerRelease: updaterState?.serverManifest || null,
       latestVersion: updaterState?.latestVersion || null,
-      upgrading,
+      upgrading: isUpgrading(),
+      canAutoSsh: Boolean(autoCandidate.ready),
+      autoSshLabel: autoCandidate.label || null,
+      autoSshReason: autoCandidate.ready ? null : (autoCandidate.reason || null),
+      autoState: getAutoState(),
     };
   }
 
   async function ensureLatestServerManifest(mirrorPrefix) {
+    const safeMirror = normalizeMirrorPrefix(mirrorPrefix || "");
     let manifest = appUpdater?.getLatestManifest?.() || null;
     if (!manifest) {
-      await appUpdater?.check?.({ silent: true, mirrorPrefix });
+      await appUpdater?.check?.({ silent: true, ...(safeMirror ? { mirrorPrefix: safeMirror } : {}) });
       manifest = appUpdater?.getLatestManifest?.() || null;
+    }
+    // Fail closed: never execute unsigned third-party mirror server payloads as root!
+    if (manifest?.manifestTrust === "mirror-unsigned") {
+      return null;
     }
     return manifest;
   }
 
-  async function inspectServer(rawInput = {}) {
+  async function inspectServer(rawInput = {}, opts = {}) {
     const input = resolveSshInput(rawInput);
+    const safeMirror = normalizeMirrorPrefix(input.mirror || "");
     const runFn = hooks.runSshCommand || runSshCommand;
     const res = await runFn(
       { ...input, command: INSPECT_SERVER_SCRIPT, sudo: true, timeoutSec: 30 },
-      { ...hooks, homeDir: hooks.homeDir || app?.getPath?.("home") || os.homedir() },
+      { ...hooks, homeDir: hooks.homeDir || app?.getPath?.("home") || os.homedir(), ...(opts?.signal ? { signal: opts.signal } : {}) },
     );
 
     if (!res.ok && !String(res.stdout || "").includes("AA_INSTALLED=")) {
@@ -221,7 +556,7 @@ function createServerUpdater(deps = {}) {
     const currentMigrations = Number(kv.AA_MIGRATION_COUNT || 0) || 0;
     const currentLatestMig = kv.AA_LATEST_MIGRATION || null;
 
-    const manifest = await ensureLatestServerManifest(input.mirror);
+    const manifest = await ensureLatestServerManifest(safeMirror);
     const latestVersion = manifest?.version || null;
     const serverAsset = manifest?.server?.[serverArch] || null;
     const targetMigrationCount = typeof manifest?.server?.migrationCount === "number" ? manifest.server.migrationCount : null;
@@ -234,6 +569,16 @@ function createServerUpdater(deps = {}) {
       (targetMigrationCount !== null && targetMigrationCount > currentMigrations) ||
         (targetLatestMig && currentLatestMig && targetLatestMig !== currentLatestMig),
     );
+
+    // Only persist non-sensitive SSH coordinates after verified installed remote inspection matching active serverUrl
+    if (!opts?.signal?.aborted && kv.AA_INSTALLED === "1" && rawInput && (rawInput.host || rawInput.sshAlias)) {
+      try {
+        const st = await setup?.status?.();
+        if (st?.mode === "remote" && st?.serverUrl) {
+          persistManagedServerIfSafe(input, st.serverUrl, st.sshHosts);
+        }
+      } catch { /* ignore */ }
+    }
 
     return {
       ok: true,
@@ -273,8 +618,9 @@ function createServerUpdater(deps = {}) {
     };
   }
 
-  async function upgradeServer(rawInput = {}) {
-    if (upgrading) {
+  async function upgradeServer(rawInput = {}, internalOpts = null) {
+    const isInternalAuto = Boolean(internalOpts && internalOpts[INTERNAL_AUTO_CALL]);
+    if (upgrading || (!isInternalAuto && (inspectingRunId !== 0 || (activeAutoRun && !activeAutoRun.ctl.signal.aborted)))) {
       const err = new Error("E_SERVER_UPGRADE_IN_PROGRESS");
       err.code = "E_SERVER_UPGRADE_IN_PROGRESS";
       throw err;
@@ -286,6 +632,7 @@ function createServerUpdater(deps = {}) {
     }
 
     const input = resolveSshInput(rawInput);
+    const safeMirror = normalizeMirrorPrefix(input.mirror || "");
     const homeDir = hooks.homeDir || app?.getPath?.("home") || os.homedir();
     const scriptPath =
       hooks.upgradeScriptPath ||
@@ -301,18 +648,75 @@ function createServerUpdater(deps = {}) {
     }
 
     upgrading = true;
-    const ctl = new AbortController();
-    activeUpgradeAbort = ctl;
+    const ctl = isInternalAuto && internalOpts.ctl ? internalOpts.ctl : new AbortController();
+    if (!isInternalAuto) {
+      activeManualAbort = ctl;
+    }
+    const owningAutoRunId = isInternalAuto ? internalOpts[INTERNAL_AUTO_CALL] : null;
+    const canMutateState = () => !isInternalAuto || owningAutoRunId === currentAutoRunId;
+
+    const targetLabel =
+      input.sshAlias ||
+      (input.host ? `${input.user || "root"}@${input.host}` : null) ||
+      autoState.target;
+    if (canMutateState()) {
+      setAutoState(
+        {
+          phase: "upgrading",
+          target: targetLabel,
+          fromVersion: isInternalAuto ? autoState.fromVersion : null,
+          toVersion: String(input.targetVersion || (isInternalAuto ? autoState.toVersion : "") || "").trim() || null,
+          progress: { phase: "preflight", percent: 3, message: "Connecting to server and verifying SSH host..." },
+          error: null,
+          result: null,
+          activeSessionsCount: 0,
+          alreadyUpToDate: false,
+        },
+        isInternalAuto ? internalOpts.serverUrl : undefined,
+      );
+    }
 
     try {
-      emitProgress({ phase: "preflight", percent: 3, message: "Connecting to server and verifying SSH host..." });
+      if (ctl.signal.aborted) {
+        if (canMutateState()) {
+          autoState = makeIdleAutoState();
+          autoStateServerUrl = null;
+          emitState();
+        }
+        return {
+          ok: false,
+          canceled: true,
+          code: "E_SERVER_UPGRADE_CANCELED",
+          message: "Server upgrade canceled",
+          rolledBack: false,
+          rollbackHealthy: false,
+        };
+      }
 
-      const manifest = await ensureLatestServerManifest(input.mirror);
+      emitProgressOnly({ phase: "preflight", percent: 3, message: "Connecting to server and verifying SSH host..." });
+
+      const manifest = await ensureLatestServerManifest(safeMirror);
       const targetVersion = String(input.targetVersion || manifest?.version || "").trim();
       const targetArch = input.serverArch === "linux-arm64" ? "linux-arm64" : "linux-x64";
       const asset = manifest?.server?.[targetArch] || null;
       const bundleUrl = String(input.bundleUrl || asset?.url || "").trim();
       const bundleSha256 = String(input.bundleSha256 || asset?.sha256 || "").trim();
+
+      if (ctl.signal.aborted) {
+        if (canMutateState()) {
+          autoState = makeIdleAutoState();
+          autoStateServerUrl = null;
+          emitState();
+        }
+        return {
+          ok: false,
+          canceled: true,
+          code: "E_SERVER_UPGRADE_CANCELED",
+          message: "Server upgrade canceled",
+          rolledBack: false,
+          rollbackHealthy: false,
+        };
+      }
 
       // Upload verified local upgrade-server.sh to a unique remote temp file
       const runId = crypto.randomBytes(6).toString("hex");
@@ -328,7 +732,7 @@ function createServerUpdater(deps = {}) {
       if (bundleUrl) flagParts.push("--bundle", shellQuote(bundleUrl));
       if (bundleSha256) flagParts.push("--sha256", shellQuote(bundleSha256));
       if (targetVersion) flagParts.push("--version", shellQuote(targetVersion));
-      if (input.mirror) flagParts.push("--mirror", shellQuote(String(input.mirror).trim()));
+      if (safeMirror) flagParts.push("--mirror", shellQuote(safeMirror));
       if (input.force === true) flagParts.push("--force");
 
       const remoteExec = `chmod 700 ${shellQuote(remoteScript)} && bash ${shellQuote(remoteScript)} ${flagParts.join(" ")}; RC=$?; rm -f ${shellQuote(remoteScript)} >/dev/null 2>&1 || true; exit $RC`;
@@ -349,7 +753,7 @@ function createServerUpdater(deps = {}) {
             if (parsed) {
               emitProgress(parsed);
             } else if (line.trim()) {
-              emitProgress({
+              emitProgressOnly({
                 phase: "log",
                 percent: -1,
                 message: scrubSecrets(line.trim(), []).slice(0, 300),
@@ -359,16 +763,80 @@ function createServerUpdater(deps = {}) {
         });
       }
 
+      if (ctl.signal.aborted) {
+        if (canMutateState()) {
+          autoState = makeIdleAutoState();
+          autoStateServerUrl = null;
+          emitState();
+        }
+        return {
+          ok: false,
+          canceled: true,
+          code: "E_SERVER_UPGRADE_CANCELED",
+          message: "Server upgrade canceled",
+          rolledBack: false,
+          rollbackHealthy: false,
+        };
+      }
+
       const parsedJson = parseUpgradeResultJson(result.stdout);
       if (parsedJson) {
         if (parsedJson.ok) {
-          emitProgress({
+          let activeRemoteUrl = isInternalAuto ? (internalOpts.serverUrl || null) : null;
+          try {
+            const st = await setup?.status?.();
+            if (st?.mode === "remote" && st?.serverUrl) {
+              activeRemoteUrl = st.serverUrl;
+              persistManagedServerIfSafe(input, st.serverUrl, st.sshHosts);
+            }
+          } catch { /* ignore */ }
+          const doneMsg = `Upgraded server from v${parsedJson.fromVersion} to v${parsedJson.toVersion}`;
+          if (canMutateState()) {
+            setAutoState(
+              {
+                phase: "done",
+                fromVersion: parsedJson.fromVersion || autoState.fromVersion,
+                toVersion: parsedJson.toVersion || targetVersion || autoState.toVersion,
+                progress: { phase: "done", percent: 100, message: doneMsg },
+                result: parsedJson,
+                error: null,
+                activeSessionsCount: 0,
+                alreadyUpToDate: false,
+              },
+              activeRemoteUrl,
+            );
+          }
+          emitProgressOnly({
             phase: "done",
             percent: 100,
-            message: `Upgraded server from v${parsedJson.fromVersion} to v${parsedJson.toVersion}`,
+            message: doneMsg,
           });
         } else {
-          emitProgress({
+          const failCode = parsedJson.code || "E_SERVER_UPGRADE_FAILED";
+          const nextPhase =
+            failCode === "E_SERVER_ACTIVE_SESSIONS"
+              ? "needs_force"
+              : isNeedsAuthErrorCode(failCode)
+                ? "needs_auth"
+                : "error";
+          const parsedActiveMatch = failCode === "E_SERVER_ACTIVE_SESSIONS"
+            ? /(\d+)\s+active/i.exec(String(parsedJson.message || ""))
+            : null;
+          const activeCnt = parsedActiveMatch ? Number(parsedActiveMatch[1]) || 1 : (failCode === "E_SERVER_ACTIVE_SESSIONS" ? Math.max(1, autoState.activeSessionsCount || 1) : 0);
+          if (canMutateState()) {
+            setAutoState({
+              phase: nextPhase,
+              progress: null,
+              result: parsedJson,
+              activeSessionsCount: activeCnt,
+              error: {
+                code: failCode,
+                message: parsedJson.message || failCode,
+                ...(parsedJson.detail ? { detail: parsedJson.detail } : {}),
+              },
+            });
+          }
+          emitProgressOnly({
             phase: "error",
             percent: 100,
             message: parsedJson.message || parsedJson.code || "Server upgrade failed",
@@ -379,7 +847,7 @@ function createServerUpdater(deps = {}) {
 
       // Non-JSON exit (e.g. SSH dropped mid-upgrade)
       const errCode = classifySshError(result.stderr, result.stdout, "E_SERVER_UPGRADE_FAILED");
-      return {
+      const fallbackResult = {
         ok: false,
         code: errCode,
         message: "Server upgrade did not return a completion status",
@@ -387,26 +855,389 @@ function createServerUpdater(deps = {}) {
         rolledBack: false,
         rollbackHealthy: false,
       };
+      if (canMutateState()) {
+        setAutoState({
+          phase: isNeedsAuthErrorCode(errCode) ? "needs_auth" : "error",
+          progress: null,
+          result: fallbackResult,
+          activeSessionsCount: 0,
+          error: { code: errCode, message: fallbackResult.message, detail: fallbackResult.detail },
+        });
+      }
+      emitProgressOnly({ phase: "error", percent: 100, message: fallbackResult.message });
+      return fallbackResult;
+    } catch (err) {
+      if (ctl.signal.aborted) {
+        if (canMutateState()) {
+          autoState = makeIdleAutoState();
+          autoStateServerUrl = null;
+          emitState();
+        }
+        return {
+          ok: false,
+          canceled: true,
+          code: "E_SERVER_UPGRADE_CANCELED",
+          message: "Server upgrade canceled",
+          rolledBack: false,
+          rollbackHealthy: false,
+        };
+      }
+      const errCode = typeof err?.code === "string" && /^E_/.test(err.code) ? err.code : "E_SERVER_UPGRADE_FAILED";
+      if (canMutateState()) {
+        setAutoState({
+          phase: isNeedsAuthErrorCode(errCode) ? "needs_auth" : "error",
+          progress: null,
+          result: null,
+          activeSessionsCount: 0,
+          error: {
+            code: errCode,
+            message: String(err?.message || errCode).slice(0, 300),
+            ...(typeof err?.detail === "string" && err.detail ? { detail: err.detail.slice(0, 600) } : {}),
+          },
+        });
+      }
+      throw err;
     } finally {
       upgrading = false;
-      if (activeUpgradeAbort === ctl) activeUpgradeAbort = null;
+      if (!isInternalAuto && activeManualAbort === ctl) activeManualAbort = null;
     }
   }
 
+  async function autoUpgradeServer(opts = {}) {
+    if (activeAutoRun && !activeAutoRun.ctl.signal.aborted) {
+      return activeAutoRun.promise;
+    }
+    if (upgrading || inspectingRunId !== 0) {
+      return { ok: false, inProgress: true, code: "E_SERVER_UPGRADE_IN_PROGRESS", state: getAutoState() };
+    }
+
+    const runId = ++currentAutoRunId;
+    const autoCtl = new AbortController();
+    const isActiveRun = () => runId === currentAutoRunId;
+    const cancelReturn = () => {
+      if (isActiveRun()) {
+        autoState = makeIdleAutoState();
+        autoStateServerUrl = null;
+        emitState();
+      }
+      return { ok: false, canceled: true, code: "E_SERVER_UPGRADE_CANCELED", state: getAutoState() };
+    };
+
+    const runObj = { id: runId, ctl: autoCtl, promise: null };
+    activeAutoRun = runObj;
+
+    const promise = (async () => {
+      const ctx = await getServerContext();
+      if (autoCtl.signal.aborted) return cancelReturn();
+
+      if (ctx.mode !== "remote" || !ctx.connected) {
+        return {
+          ok: true,
+          skipped: true,
+          reason: ctx.mode === "local" ? "local_mode" : "disconnected",
+          state: getAutoState(),
+        };
+      }
+
+      const candidate = resolveAutoSshCandidate({
+        managedServer: ctx.managedServer,
+        serverUrl: ctx.serverUrl,
+        sshHosts: ctx.sshHosts,
+      });
+
+      if (!candidate.ready || !candidate.input) {
+        const code = candidate.reason === "password_required" ? "E_SSH_AUTH" : "E_SSH_CONFIG_REQUIRED";
+        if (isActiveRun()) {
+          setAutoState(
+            {
+              phase: "needs_auth",
+              fromVersion: null,
+              toVersion: ctx.latestVersion || null,
+              target: candidate.label || null,
+              progress: null,
+              result: null,
+              activeSessionsCount: 0,
+              alreadyUpToDate: false,
+              error: {
+                code,
+                message: candidate.reason === "password_required"
+                  ? "SSH password is required to upgrade the remote server."
+                  : "SSH connection details are required to upgrade the remote server.",
+              },
+            },
+            ctx.serverUrl,
+          );
+        }
+        return { ok: false, needsAuth: true, code, state: getAutoState() };
+      }
+
+      const safeMirror = normalizeMirrorPrefix(opts?.mirrorPrefix || opts?.mirror || appUpdater?.getState?.()?.mirrorPrefix || "");
+      inspectingRunId = runId;
+      if (isActiveRun()) {
+        setAutoState(
+          {
+            phase: "inspecting",
+            target: candidate.label || null,
+            fromVersion: null,
+            toVersion: ctx.latestVersion || null,
+            progress: { phase: "preflight", percent: 5, message: "Inspecting remote server over SSH..." },
+            result: null,
+            error: null,
+            activeSessionsCount: 0,
+            alreadyUpToDate: false,
+          },
+          ctx.serverUrl,
+        );
+      }
+
+      let insp;
+      try {
+        insp = await inspectServer(
+          {
+            ...candidate.input,
+            ...(safeMirror ? { mirror: safeMirror } : {}),
+          },
+          { signal: autoCtl.signal },
+        );
+      } catch (err) {
+        if (autoCtl.signal.aborted) return cancelReturn();
+        const code = typeof err?.code === "string" && /^E_/.test(err.code) ? err.code : "E_SSH_UNREACHABLE";
+        const needsAuth = isNeedsAuthErrorCode(code);
+        if (isActiveRun()) {
+          setAutoState(
+            {
+              phase: needsAuth ? "needs_auth" : "error",
+              progress: null,
+              result: null,
+              activeSessionsCount: 0,
+              error: {
+                code,
+                message: String(err?.message || code).slice(0, 300),
+                ...(typeof err?.detail === "string" && err.detail ? { detail: err.detail.slice(0, 600) } : {}),
+              },
+            },
+            ctx.serverUrl,
+          );
+        }
+        return { ok: false, needsAuth, code, state: getAutoState() };
+      } finally {
+        if (inspectingRunId === runId) inspectingRunId = 0;
+      }
+
+      if (autoCtl.signal.aborted) return cancelReturn();
+
+      if (!insp.installed) {
+        if (isActiveRun()) {
+          setAutoState(
+            {
+              phase: "error",
+              target: insp.target || candidate.label || null,
+              progress: null,
+              result: null,
+              error: { code: "E_SERVER_NOT_INSTALLED", message: "No AnywhereAI server installation found on remote host." },
+            },
+            ctx.serverUrl,
+          );
+        }
+        return { ok: false, code: "E_SERVER_NOT_INSTALLED", state: getAutoState() };
+      }
+
+      if (!insp.latestVersion) {
+        if (isActiveRun()) {
+          setAutoState(
+            {
+              phase: "error",
+              fromVersion: insp.currentVersion,
+              target: insp.target || candidate.label || null,
+              progress: null,
+              result: null,
+              error: { code: "E_UPDATE_CHECK_FAILED", message: "Could not resolve verified server release manifest." },
+            },
+            ctx.serverUrl,
+          );
+        }
+        return { ok: false, code: "E_UPDATE_CHECK_FAILED", state: getAutoState() };
+      }
+
+      if (insp.alreadyUpToDate || !insp.updateAvailable) {
+        const ver = insp.currentVersion || insp.latestVersion;
+        if (isActiveRun()) {
+          setAutoState(
+            {
+              phase: "done",
+              fromVersion: ver,
+              toVersion: ver,
+              target: insp.target || candidate.label || null,
+              progress: { phase: "done", percent: 100, message: `Server is already up to date (v${ver})` },
+              result: { ok: true, fromVersion: ver, toVersion: ver },
+              error: null,
+              activeSessionsCount: 0,
+              alreadyUpToDate: true,
+            },
+            ctx.serverUrl,
+          );
+        }
+        return { ok: true, alreadyUpToDate: true, fromVersion: ver, toVersion: ver, state: getAutoState() };
+      }
+
+      if (!insp.bundleAsset?.url || !insp.bundleAsset?.sha256 || !/^[0-9a-f]{64}$/i.test(insp.bundleAsset.sha256)) {
+        if (isActiveRun()) {
+          setAutoState(
+            {
+              phase: "error",
+              fromVersion: insp.currentVersion,
+              toVersion: insp.latestVersion,
+              target: insp.target || candidate.label || null,
+              progress: null,
+              result: null,
+              error: {
+                code: "E_SERVER_ASSET_MISSING",
+                message: `Verified server bundle for ${insp.serverArch} is not available in v${insp.latestVersion}.`,
+              },
+            },
+            ctx.serverUrl,
+          );
+        }
+        return { ok: false, code: "E_SERVER_ASSET_MISSING", state: getAutoState() };
+      }
+
+      if (insp.activeSessionsCount > 0 && opts?.force !== true) {
+        if (isActiveRun()) {
+          setAutoState(
+            {
+              phase: "needs_force",
+              fromVersion: insp.currentVersion,
+              toVersion: insp.latestVersion,
+              target: insp.target || candidate.label || null,
+              progress: null,
+              result: null,
+              activeSessionsCount: insp.activeSessionsCount,
+              alreadyUpToDate: false,
+              error: {
+                code: "E_SERVER_ACTIVE_SESSIONS",
+                message: `Server has ${insp.activeSessionsCount} active running session(s).`,
+              },
+            },
+            ctx.serverUrl,
+          );
+        }
+        return {
+          ok: false,
+          needsForce: true,
+          activeSessionsCount: insp.activeSessionsCount,
+          code: "E_SERVER_ACTIVE_SESSIONS",
+          state: getAutoState(),
+        };
+      }
+
+      if (isActiveRun()) {
+        setAutoState(
+          {
+            phase: "upgrading",
+            fromVersion: insp.currentVersion,
+            toVersion: insp.latestVersion,
+            target: insp.target || candidate.label || null,
+            progress: { phase: "preflight", percent: 8, message: "Starting remote server upgrade..." },
+            result: null,
+            error: null,
+            activeSessionsCount: insp.activeSessionsCount || 0,
+            alreadyUpToDate: false,
+          },
+          ctx.serverUrl,
+        );
+      }
+
+      try {
+        const res = await upgradeServer(
+          {
+            ...candidate.input,
+            confirmed: true,
+            serverArch: insp.serverArch,
+            targetVersion: insp.latestVersion,
+            bundleUrl: insp.bundleAsset.url,
+            bundleSha256: insp.bundleAsset.sha256,
+            ...(safeMirror ? { mirror: safeMirror } : {}),
+            force: opts?.force === true,
+          },
+          { [INTERNAL_AUTO_CALL]: runId, ctl: autoCtl, serverUrl: ctx.serverUrl },
+        );
+        if (res.canceled || autoCtl.signal.aborted) {
+          return cancelReturn();
+        }
+        if (res.ok) {
+          return {
+            ok: true,
+            fromVersion: res.fromVersion || insp.currentVersion,
+            toVersion: res.toVersion || insp.latestVersion,
+            result: res,
+            state: getAutoState(),
+          };
+        }
+        const failCode = res.code || "E_SERVER_UPGRADE_FAILED";
+        return {
+          ok: false,
+          code: failCode,
+          needsAuth: isNeedsAuthErrorCode(failCode),
+          needsForce: failCode === "E_SERVER_ACTIVE_SESSIONS",
+          result: res,
+          state: getAutoState(),
+        };
+      } catch (err) {
+        if (autoCtl.signal.aborted) return cancelReturn();
+        const code = typeof err?.code === "string" && /^E_/.test(err.code) ? err.code : "E_SERVER_UPGRADE_FAILED";
+        const needsAuth = isNeedsAuthErrorCode(code);
+        return { ok: false, needsAuth, code, state: getAutoState() };
+      }
+    })().finally(() => {
+      if (activeAutoRun === runObj) activeAutoRun = null;
+    });
+
+    runObj.promise = promise;
+    return promise;
+  }
+
+  function resetAutoState() {
+    if (isUpgrading()) return getAutoState();
+    autoState = makeIdleAutoState();
+    autoStateServerUrl = null;
+    emitState();
+    return getAutoState();
+  }
+
   function cancelUpgrade() {
-    if (activeUpgradeAbort) {
-      activeUpgradeAbort.abort();
-      activeUpgradeAbort = null;
+    let canceled = false;
+    if (activeAutoRun && !activeAutoRun.ctl.signal.aborted) {
+      activeAutoRun.ctl.abort();
+      if (inspectingRunId === activeAutoRun.id) inspectingRunId = 0;
+      canceled = true;
+    }
+    if (activeManualAbort && !activeManualAbort.signal.aborted) {
+      activeManualAbort.abort();
+      activeManualAbort = null;
+      canceled = true;
+    }
+    if (canceled) {
+      autoState = makeIdleAutoState();
+      autoStateServerUrl = null;
+      emitState();
       return { canceled: true };
     }
     return { canceled: false };
+  }
+
+  function isUpgrading() {
+    return Boolean(upgrading || inspectingRunId !== 0 || (activeAutoRun && !activeAutoRun.ctl.signal.aborted));
   }
 
   return {
     getServerContext,
     inspectServer,
     upgradeServer,
+    autoUpgradeServer,
+    getAutoState,
+    resetAutoState,
     cancelUpgrade,
+    isUpgrading,
   };
 }
 
@@ -416,6 +1247,9 @@ function createServerUpdater(deps = {}) {
  * `server-provisioner.cjs`.
  */
 async function runStreamingSshUpgrade(input, remoteExec, opts = {}) {
+  if (opts.signal?.aborted) {
+    return { code: 1, stdout: "", stderr: "Aborted before SSH check" };
+  }
   const homeDir = opts.homeDir || os.homedir();
   const cfg = validateServerInput(input, homeDir);
   const hostCheck = await checkHostKeyFingerprint(cfg, opts);
@@ -471,6 +1305,10 @@ async function runStreamingSshUpgrade(input, remoteExec, opts = {}) {
 
     const { cmd, stdinData } = buildSshContextCommand(cfg, remoteExec, { useSudo: true });
 
+    if (opts.signal?.aborted) {
+      return { code: 1, stdout: "", stderr: "Aborted before SSH spawn" };
+    }
+
     return await new Promise((resolve, reject) => {
       const child = spawn(opts.sshBin || "ssh", [...sshArgs, cfg.target, cmd], {
         env,
@@ -481,24 +1319,42 @@ async function runStreamingSshUpgrade(input, remoteExec, opts = {}) {
       let stdout = "";
       let stderr = "";
       let stderrLineBuf = "";
-      const timeoutMs = 12 * 60 * 1000;
-      const timer = setTimeout(() => {
-        try {
-          child.kill("SIGTERM");
-        } catch {
-          /* ignore */
+      let killTimer = null;
+      const killChildTree = () => {
+        const sendSig = (sig) => {
+          try {
+            if (detached && child.pid) {
+              process.kill(-child.pid, sig);
+              return;
+            }
+          } catch {
+            /* fall back to direct child signal */
+          }
+          try {
+            child.kill(sig);
+          } catch {
+            /* ignore */
+          }
+        };
+        sendSig("SIGTERM");
+        if (!killTimer) {
+          killTimer = setTimeout(() => sendSig("SIGKILL"), 1500);
+          killTimer.unref?.();
         }
-      }, timeoutMs);
+      };
+
+      const timeoutMs = 12 * 60 * 1000;
+      const timer = setTimeout(killChildTree, timeoutMs);
       timer.unref?.();
 
       const onAbort = () => {
-        try {
-          child.kill("SIGTERM");
-        } catch {
-          /* ignore */
-        }
+        killChildTree();
       };
-      opts.signal?.addEventListener?.("abort", onAbort, { once: true });
+      if (opts.signal?.aborted) {
+        killChildTree();
+      } else {
+        opts.signal?.addEventListener?.("abort", onAbort, { once: true });
+      }
 
       child.stdout.on("data", (chunk) => {
         stdout += chunk.toString("utf8");
@@ -522,11 +1378,13 @@ async function runStreamingSshUpgrade(input, remoteExec, opts = {}) {
 
       child.on("error", (err) => {
         clearTimeout(timer);
+        if (killTimer) clearTimeout(killTimer);
         opts.signal?.removeEventListener?.("abort", onAbort);
         reject(err);
       });
       child.on("close", (code) => {
         clearTimeout(timer);
+        if (killTimer) clearTimeout(killTimer);
         opts.signal?.removeEventListener?.("abort", onAbort);
         if (stderrLineBuf.trim()) {
           try {
@@ -565,6 +1423,10 @@ async function runStreamingSshUpgrade(input, remoteExec, opts = {}) {
 }
 
 module.exports = {
+  extractHostname,
+  inputMatchesRemoteServer,
+  isNeedsAuthErrorCode,
+  resolveAutoSshCandidate,
   parseKeyValueOutput,
   parseUpgradeProgressLine,
   parseUpgradeResultJson,

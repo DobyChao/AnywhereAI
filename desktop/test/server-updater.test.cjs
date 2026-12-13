@@ -428,3 +428,376 @@ test("createServerUpdater: enforces confirmation guard, inspects remote version/
   assert.ok(progressEvents.some((e) => e.phase === "backup"));
   assert.ok(progressEvents.some((e) => e.phase === "done"));
 });
+
+test("server-updater: resolveAutoSshCandidate matches active server safely and refuses stale managedServer for another host", () => {
+  // 1. Matching managedServer with keyFile
+  const r1 = serverUpdater.resolveAutoSshCandidate({
+    managedServer: { authMode: "keyFile", host: "203.0.113.10", user: "root", port: 22, keyPath: "~/.ssh/id_ed25519", url: "https://203.0.113.10" },
+    serverUrl: "https://203.0.113.10",
+    sshHosts: [],
+  });
+  assert.equal(r1.ready, true);
+  assert.equal(r1.source, "managed");
+  assert.equal(r1.label, "root@203.0.113.10");
+
+  // 2. Stale managedServer for a DIFFERENT server must NOT be reused!
+  const r2 = serverUpdater.resolveAutoSshCandidate({
+    managedServer: { authMode: "keyFile", host: "1.1.1.1", user: "root", url: "https://old.example.com" },
+    serverUrl: "https://new.example.com",
+    sshHosts: [{ alias: "new-vps", hostName: "new.example.com", user: "ubuntu" }],
+  });
+  assert.equal(r2.ready, true);
+  assert.equal(r2.source, "ssh-config");
+  assert.deepEqual(r2.input, { authMode: "alias", sshAlias: "new-vps" });
+
+  // 3. Password-based managedServer falls back to ~/.ssh/config alias if present, else reports password_required
+  const r3 = serverUpdater.resolveAutoSshCandidate({
+    managedServer: { authMode: "password", host: "203.0.113.10", user: "root", url: "https://203.0.113.10" },
+    serverUrl: "https://203.0.113.10",
+    sshHosts: [],
+  });
+  assert.equal(r3.ready, false);
+  assert.equal(r3.reason, "password_required");
+
+  // 4. Unknown server with no matching ~/.ssh/config reports no_ssh_config
+  const r4 = serverUpdater.resolveAutoSshCandidate({
+    managedServer: null,
+    serverUrl: "https://unknown.example.com",
+    sshHosts: [{ alias: "other", hostName: "198.51.100.2" }],
+  });
+  assert.equal(r4.ready, false);
+  assert.equal(r4.reason, "no_ssh_config");
+  assert.equal(r4.label, "unknown.example.com");
+
+  // 5. Fail closed on missing/loopback serverUrl, missing sshAlias entry, and keyless keyFile
+  assert.equal(
+    serverUpdater.resolveAutoSshCandidate({
+      managedServer: { authMode: "alias", sshAlias: "prod-vps", url: "https://203.0.113.10" },
+      serverUrl: null,
+      sshHosts: [{ alias: "prod-vps", hostName: "203.0.113.10" }],
+    }).ready,
+    false,
+  );
+  assert.equal(
+    serverUpdater.resolveAutoSshCandidate({
+      managedServer: { authMode: "alias", sshAlias: "prod-vps", url: "https://127.0.0.1:47921" },
+      serverUrl: "http://127.0.0.1:47921",
+      sshHosts: [],
+    }).ready,
+    false,
+  );
+  assert.equal(
+    serverUpdater.resolveAutoSshCandidate({
+      managedServer: { authMode: "alias", sshAlias: "missing-alias" },
+      serverUrl: "https://203.0.113.10",
+      sshHosts: [{ alias: "other", hostName: "203.0.113.10" }],
+    }).source,
+    "ssh-config",
+  );
+  assert.equal(
+    serverUpdater.resolveAutoSshCandidate({
+      managedServer: { authMode: "keyFile", host: "203.0.113.10", user: "root", url: "https://203.0.113.10" },
+      serverUrl: "https://203.0.113.10",
+      sshHosts: [],
+    }).ready,
+    false,
+  );
+
+  // 6. Bare IPv6 host in ~/.ssh/config matches bracketed IPv6 serverUrl
+  const r6 = serverUpdater.resolveAutoSshCandidate({
+    managedServer: null,
+    serverUrl: "https://[2001:db8::1]:8443",
+    sshHosts: [{ alias: "ipv6-vps", hostName: "2001:db8::1" }],
+  });
+  assert.equal(r6.ready, true);
+  assert.equal(r6.label, "ipv6-vps");
+});
+
+test("createServerUpdater: review regressions — no stale managedServer bleed, no wrong-host poisoning, mirror-unsigned rejection, concurrency & cancel retry, auto-reset across server/release changes", async () => {
+  const savedManaged = [];
+  const seenSshInputs = [];
+  let manifestTrust = "signed";
+  let manifestVer = "0.1.4";
+  let includeAsset = true;
+  let activeServerUrl = "https://new.example.com";
+  let inspectDelay = null;
+  let installedFlag = "1";
+
+  const fakeAppUpdater = {
+    getState: () => ({ latestVersion: manifestVer, mirrorPrefix: "", serverManifest: manifestTrust === "mirror-unsigned" ? null : { version: manifestVer, tag: `v${manifestVer}` } }),
+    getLatestManifest: () => ({
+      version: manifestVer,
+      tag: `v${manifestVer}`,
+      manifestTrust,
+      releaseNotes: "notes",
+      releaseUrl: `https://github.com/Fanzy27/AnywhereAI/releases/tag/v${manifestVer}`,
+      server: includeAsset
+        ? {
+            "linux-x64": {
+              filename: "anywhereai-server-linux-x64.tar.gz",
+              url: `https://github.com/Fanzy27/AnywhereAI/releases/download/v${manifestVer}/anywhereai-server-linux-x64.tar.gz`,
+              sha256: "c".repeat(64),
+            },
+          }
+        : {},
+    }),
+    check: async () => ({}),
+  };
+
+  // Stale managedServer pointing at Server A (old.example.com) with keyFile + custom port
+  const staleManaged = {
+    authMode: "keyFile",
+    host: "1.1.1.1",
+    user: "olduser",
+    port: 2222,
+    keyPath: "~/.ssh/old_key",
+    url: "https://old.example.com",
+  };
+
+  let installedVer = "0.1.3";
+  const su = serverUpdater.createServerUpdater({
+    setup: {
+      getManagedServer: () => ({ ...staleManaged }),
+      saveManagedServer: (info) => {
+        savedManaged.push(info);
+        return info;
+      },
+      status: async () => ({
+        mode: "remote",
+        serverUrl: activeServerUrl,
+        hub: { url: "http://127.0.0.1:47921" }, // loopback gateway — must NEVER poison managedServer.url!
+        sshHosts: [
+          { alias: "new-vps", hostName: "new.example.com" },
+          { alias: "server-c", hostName: "c.example.com" },
+        ],
+        sshKeys: [],
+      }),
+    },
+    appUpdater: fakeAppUpdater,
+    hooks: {
+      runSshCommand: async (input, hookOpts) => {
+        seenSshInputs.push({ ...input });
+        if (inspectDelay) {
+          await new Promise((resolve) => {
+            const t = setTimeout(resolve, inspectDelay);
+            hookOpts?.signal?.addEventListener?.("abort", () => {
+              clearTimeout(t);
+              resolve();
+            }, { once: true });
+          });
+        }
+        return {
+          ok: true,
+          exitCode: 0,
+          target: input.sshAlias || input.host,
+          stdout: [
+            "AA_OS=Linux",
+            "AA_ARCH=x86_64",
+            `AA_INSTALLED=${installedFlag}`,
+            "AA_SERVICE_MANAGER=systemd",
+            `AA_VERSION=${installedVer}`,
+            "AA_ACTIVE_SESSIONS=0",
+            "AA_DB_MODE=embedded",
+            "AA_DISK_FREE_MB=4000",
+            "AA_CORE_STATUS=active",
+            "AA_HEALTH_OK=1",
+          ].join("\n"),
+          stderr: "",
+        };
+      },
+      uploadFileToServer: async (input) => {
+        seenSshInputs.push({ upload: true, ...input });
+        return { ok: true };
+      },
+      runUpgradeCommand: async ({ input }) => {
+        seenSshInputs.push({ upgrade: true, ...input });
+        installedVer = manifestVer;
+        return {
+          code: 0,
+          stdout: JSON.stringify({ ok: true, fromVersion: "0.1.3", toVersion: manifestVer, backedUp: true }) + "\n",
+          stderr: "",
+        };
+      },
+    },
+  });
+
+  // 1. Read-only inspect on a DIFFERENT host (staging.example.com) or uninstalled host MUST NOT poison managedServer!
+  await su.inspectServer({ host: "staging.example.com", user: "root", password: "pw" });
+  assert.equal(savedManaged.length, 0, "inspecting unrelated host must not overwrite managedServer");
+  assert.equal(seenSshInputs[0].host, "staging.example.com");
+  assert.equal(seenSshInputs[0].sshAlias, undefined, "explicit host must not inherit stale managedServer alias/key");
+  assert.equal(seenSshInputs[0].keyPath, undefined);
+  assert.equal(seenSshInputs[0].port, undefined);
+
+  installedFlag = "0";
+  await su.inspectServer({ authMode: "alias", sshAlias: "new-vps" });
+  assert.equal(savedManaged.length, 0, "inspecting host with AA_INSTALLED=0 must not save managedServer");
+  installedFlag = "1";
+
+  // 2. Unsigned 3rd-party mirror manifest MUST be rejected fail-closed
+  manifestTrust = "mirror-unsigned";
+  const untrustedRes = await su.autoUpgradeServer();
+  assert.equal(untrustedRes.ok, false);
+  assert.equal(untrustedRes.code, "E_UPDATE_CHECK_FAILED");
+  manifestTrust = "signed";
+
+  // 3. Missing verified server asset MUST abort before calling upgradeServer
+  includeAsset = false;
+  const missingAssetRes = await su.autoUpgradeServer();
+  assert.equal(missingAssetRes.ok, false);
+  assert.equal(missingAssetRes.code, "E_SERVER_ASSET_MISSING");
+  includeAsset = true;
+
+  // 4. Cancel during inspecting + concurrent external upgradeServer rejection + immediate retry succeeds cleanly!
+  inspectDelay = 120;
+  const pCanceled = su.autoUpgradeServer();
+  assert.equal(su.isUpgrading(), true, "isUpgrading must be true synchronously from start of autoUpgradeServer");
+  await assert.rejects(
+    () => su.upgradeServer({ confirmed: true, authMode: "alias", sshAlias: "new-vps" }),
+    { code: "E_SERVER_UPGRADE_IN_PROGRESS" },
+  );
+  await new Promise((r) => setTimeout(r, 15));
+  const cancelRes = su.cancelUpgrade();
+  assert.equal(cancelRes.canceled, true);
+  assert.equal(su.getAutoState().phase, "idle");
+
+  // Retry immediately after cancel while old promise settles -> must NOT coalesce onto canceled promise!
+  inspectDelay = null;
+  const [rOld, rRetry] = await Promise.all([pCanceled, su.autoUpgradeServer()]);
+  assert.equal(rOld.canceled, true);
+  assert.equal(rOld.code, "E_SERVER_UPGRADE_CANCELED");
+  assert.equal(rRetry.ok, true, JSON.stringify(rRetry));
+  assert.equal(rRetry.toVersion, "0.1.4");
+  assert.equal(su.getAutoState().phase, "done");
+
+  // Verify Server A's stale keyPath/port/host NEVER leaked into Server B's alias upgrade!
+  const lastUpgradeInput = seenSshInputs.findLast((x) => x.upgrade);
+  assert.equal(lastUpgradeInput.authMode, "alias");
+  assert.equal(lastUpgradeInput.sshAlias, "new-vps");
+  assert.equal(lastUpgradeInput.host, undefined);
+  assert.equal(lastUpgradeInput.keyPath, undefined);
+  assert.equal(lastUpgradeInput.port, undefined);
+
+  // Verify saved managedServer recorded real remote URL (NOT loopback 127.0.0.1!)
+  assert.ok(savedManaged.length >= 1);
+  assert.equal(savedManaged.at(-1).url, "https://new.example.com");
+
+  // 5. Auto-state resets to idle when a newer release (v0.1.5) arrives or user switches servers
+  manifestVer = "0.1.5";
+  const ctxNewRel = await su.getServerContext();
+  assert.equal(ctxNewRel.autoState.phase, "idle", "newer release must clear stale done state");
+
+  // Upgrade to 0.1.5, then switch to Server C -> stale done state must reset to idle!
+  const upg015 = await su.autoUpgradeServer();
+  assert.equal(upg015.ok, true);
+  assert.equal(su.getAutoState().phase, "done");
+  activeServerUrl = "https://c.example.com";
+  const ctxServerC = await su.getServerContext();
+  assert.equal(ctxServerC.autoState.phase, "idle", "switching servers must clear stale done state");
+});
+
+test("createServerUpdater: autoUpgradeServer handles happy path, alreadyUpToDate, active-session guard, missing SSH config, and non-sensitive persistence", async () => {
+  const savedManaged = [];
+  const stateTransitions = [];
+  let activeSessions = 2;
+  let installedVer = "0.1.3";
+
+  const fakeAppUpdater = {
+    getState: () => ({ latestVersion: "0.1.4", mirrorPrefix: "https://ghfast.top/", serverManifest: { version: "0.1.4", tag: "v0.1.4" } }),
+    getLatestManifest: () => ({
+      version: "0.1.4",
+      tag: "v0.1.4",
+      releaseNotes: "notes",
+      releaseUrl: "https://github.com/Fanzy27/AnywhereAI/releases/tag/v0.1.4",
+      server: {
+        "linux-x64": { filename: "anywhereai-server-linux-x64.tar.gz", url: "https://github.com/Fanzy27/AnywhereAI/releases/download/v0.1.4/anywhereai-server-linux-x64.tar.gz", sha256: "b".repeat(64) },
+      },
+    }),
+    check: async () => ({}),
+  };
+
+  let sshHosts = [{ alias: "prod-vps", hostName: "203.0.113.10" }];
+  const su = serverUpdater.createServerUpdater({
+    setup: {
+      getManagedServer: () => null,
+      saveManagedServer: (info) => {
+        savedManaged.push(info);
+        return info;
+      },
+      status: async () => ({
+        mode: "remote",
+        serverUrl: "https://203.0.113.10",
+        hub: { url: "https://203.0.113.10" },
+        sshHosts,
+        sshKeys: [],
+      }),
+    },
+    appUpdater: fakeAppUpdater,
+    onStateChange: (st) => stateTransitions.push(st.phase),
+    hooks: {
+      runSshCommand: async () => ({
+        ok: true,
+        exitCode: 0,
+        target: "prod-vps",
+        stdout: [
+          "AA_OS=Linux",
+          "AA_ARCH=x86_64",
+          "AA_INSTALLED=1",
+          "AA_SERVICE_MANAGER=systemd",
+          `AA_VERSION=${installedVer}`,
+          `AA_ACTIVE_SESSIONS=${activeSessions}`,
+          "AA_DB_MODE=embedded",
+          "AA_DISK_FREE_MB=4000",
+          "AA_CORE_STATUS=active",
+          "AA_HEALTH_OK=1",
+        ].join("\n"),
+        stderr: "",
+      }),
+      uploadFileToServer: async () => ({ ok: true }),
+      runUpgradeCommand: async ({ emitProgress }) => {
+        emitProgress({ phase: "backup", percent: 50, message: "Backing up DB" });
+        installedVer = "0.1.4";
+        return {
+          code: 0,
+          stdout: '{"ok":true,"fromVersion":"0.1.3","toVersion":"0.1.4","backedUp":true}\n',
+          stderr: "",
+        };
+      },
+    },
+  });
+
+  // 1. Active sessions pause safely in needs_force (never silently force-interrupts work!)
+  const blocked = await su.autoUpgradeServer();
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.needsForce, true);
+  assert.equal(blocked.activeSessionsCount, 2);
+  assert.equal(su.getAutoState().phase, "needs_force");
+
+  // 2. Explicit force succeeds and persists non-sensitive SSH coordinates
+  const forced = await su.autoUpgradeServer({ force: true });
+  assert.equal(forced.ok, true);
+  assert.equal(forced.toVersion, "0.1.4");
+  assert.equal(su.getAutoState().phase, "done");
+  assert.equal(su.isUpgrading(), false);
+  assert.ok(savedManaged.length >= 1);
+  assert.equal(savedManaged[0].sshAlias, "prod-vps");
+  assert.equal(savedManaged[0].password, undefined);
+
+  // 3. Re-running once already on 0.1.4 reports alreadyUpToDate
+  activeSessions = 0;
+  const upToDate = await su.autoUpgradeServer();
+  assert.equal(upToDate.ok, true);
+  assert.equal(upToDate.alreadyUpToDate, true);
+  assert.equal(su.getAutoState().alreadyUpToDate, true);
+
+  // 4. Without any matching SSH config, transitions cleanly to needs_auth
+  sshHosts = [];
+  const needAuth = await su.autoUpgradeServer();
+  assert.equal(needAuth.ok, false);
+  assert.equal(needAuth.needsAuth, true);
+  assert.equal(needAuth.code, "E_SSH_CONFIG_REQUIRED");
+  assert.equal(su.getAutoState().phase, "needs_auth");
+  assert.ok(stateTransitions.includes("inspecting"));
+  assert.ok(stateTransitions.includes("upgrading"));
+  assert.ok(stateTransitions.includes("done"));
+});

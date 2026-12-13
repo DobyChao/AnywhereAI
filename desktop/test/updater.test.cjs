@@ -922,3 +922,53 @@ test("updater: review hardening — Ed25519 manifest trust, codesign fail-closed
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("createAppUpdater: installAndRestart refuses to quit while a real serverUpdater.autoUpgradeServer is running (even during setup.status)", async () => {
+  const serverUpdater = require("../src/server-updater.cjs");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "aa-upd-srv-guard-"));
+  const fakeApp = path.join(tmp, "AnywhereAI.app");
+  const fakeExec = path.join(fakeApp, "Contents", "MacOS", "AnywhereAI");
+  fs.mkdirSync(path.dirname(fakeExec), { recursive: true });
+  fs.writeFileSync(fakeExec, "#!/bin/sh\n");
+
+  let releaseStatus;
+  let quitCalls = 0;
+  let su = null;
+
+  const upd = updater.createAppUpdater({
+    userDataDir: path.join(tmp, "userData"),
+    currentVersion: "0.1.3",
+    platform: "darwin",
+    arch: "arm64",
+    isPackaged: true,
+    execPath: fakeExec,
+    env: {},
+    isServerUpgrading: () => Boolean(su?.isUpgrading?.()),
+    requestGracefulQuit: () => { quitCalls += 1; },
+  });
+
+  su = serverUpdater.createServerUpdater({
+    setup: {
+      getManagedServer: () => null,
+      status: () => new Promise((resolve) => {
+        releaseStatus = () => resolve({ mode: "local", hub: null, sshHosts: [], sshKeys: [] });
+      }),
+    },
+    appUpdater: upd,
+  });
+
+  try {
+    const autoPromise = su.autoUpgradeServer();
+    assert.equal(su.isUpgrading(), true);
+    await assert.rejects(() => upd.installAndRestart(), { code: "E_SERVER_UPGRADE_IN_PROGRESS" });
+    assert.equal(quitCalls, 0);
+
+    releaseStatus();
+    await autoPromise;
+    assert.equal(su.isUpgrading(), false);
+    await assert.rejects(() => upd.installAndRestart(), { code: "E_UPDATE_NOT_READY" });
+    upd.shutdown();
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
