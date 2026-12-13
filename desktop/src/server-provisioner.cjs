@@ -2082,7 +2082,7 @@ async function mintServerCode(input, hooks = {}) {
       'const out={ok:true,mode,url,ttlSeconds:ttl};',
       'if(mode==="desktop"||mode==="both"){const r=await post("/api/v1/pairing",{role:"device",scope:"full",ttlSeconds:ttl,label:"agent mint"},tok);out.deviceCode=r.pairingCode;out.deepLink="anywhereai://connect?url="+encodeURIComponent(url)+"&code="+encodeURIComponent(r.pairingCode);}',
       'if(mode==="mobile"||mode==="both"){const r=await post("/api/v1/pairing",{role:"client",scope:"full",ttlSeconds:ttl,label:"agent mint"},tok);out.clientCode=r.pairingCode;}',
-      'if(mode==="token"){const r=await post("/api/v1/pairing",{role:"client",scope:"full",ttlSeconds:300,label:"agent token"},tok);const j=await post("/api/v1/join",{code:r.pairingCode,deviceName:"Agent Client Token",platform:"web",appVersion:"0.1.3"});out.clientToken=j.deviceToken;out.deviceId=j.deviceId||"";delete out.ttlSeconds;}',
+      'if(mode==="token"){const r=await post("/api/v1/pairing",{role:"client",scope:"full",ttlSeconds:300,label:"agent token"},tok);const j=await post("/api/v1/join",{code:r.pairingCode,deviceName:"Agent Client Token",platform:"web",appVersion:"0.1.4"});out.clientToken=j.deviceToken;out.deviceId=j.deviceId||"";delete out.ttlSeconds;}',
       'process.stdout.write(JSON.stringify(out)+"\\n");',
       '})().catch(e=>{console.error(e.message);process.exit(1);});',
     ].join("");

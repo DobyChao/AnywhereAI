@@ -1,15 +1,14 @@
-## AnywhereAI v0.1.3
+## AnywhereAI v0.1.4
 
 Personal, self-hosted AI chief of staff for work and life — across macOS, Windows, Linux, Android, iOS, and 24/7 Linux servers.
 
 ---
 
-### What's New in v0.1.3 / 更新内容
+### What's New in v0.1.4 / 更新内容
 
-- **Per-Bot Permission Modes (`permissionMode` / `permissionModeId`)**: Added first-class permission mode persistence and executor propagation across Protocol, Core (`0087_bot_permission_mode.sql`, `0089_bot_permission_mode_id.sql`), Node adapters (Claude, Codex, ACP), and Bot Settings / Executor UI.
-- **Persistent SSH Relay Bridge (`ssh-persistent-bridge.ts`)**: Introduced a persistent SSH bridge for remote relay hosts to reduce per-operation SSH overhead and improve remote session/file stability.
-- **Cross-Device Session Unread Sync (`0088_session_last_unread.sql`)**: Added server-backed session unread tracking and synchronized unread indicators across desktop, web, and mobile chat views.
-- **Codex Pool & Runtime Policy Improvements**: Refined `codex-pool` / adapter in-place configuration, host command plans, and Bot runtime policies.
+- **Silent Turn Folding & Transcript Hygiene**: Added `OrcaSilentDivider` and silent-turn collapsing so `[NO_REPLY]` / internal automation turns stay cleanly tucked away without cluttering chat timelines.
+- **Queue Control, Reconnect & Streaming Resilience**: Improved session queue RPC controls, link reconnect handling, nginx proxy configuration, and Bot handoff / hello-revision synchronization across Core, Node, and Agents.
+- **macOS Release Packaging Verification Fix**: Fixed `ENOBUFS` in `desktop/scripts/verify-package.mjs` when verifying large macOS `.zip` update archives so both `arm64` and `x64` macOS installers publish cleanly.
 
 ---
 

@@ -1,6 +1,6 @@
 {
   "name": "@anywhereai/node",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "description": "AnywhereAI device node: hub link, agent adapters, session discovery, write leases, DSH host, data locations.",
   "private": true,
   "license": "Apache-2.0",
@@ -29,7 +29,7 @@
   },
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "^0.2.141",
-    "@anywhereai/protocol": "0.1.3",
+    "@anywhereai/protocol": "0.1.4",
     "@botiverse/oar": "0.120.0",
     "@modelcontextprotocol/sdk": "^1.32.2",
     "node-pty": "1.1.0",

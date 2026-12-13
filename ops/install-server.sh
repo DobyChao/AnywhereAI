@@ -2049,7 +2049,11 @@ write_nginx_proxy_snippet() {
         proxy_set_header X-Forwarded-Host \$host;
         proxy_set_header Upgrade \$http_upgrade;
         proxy_set_header Connection \"upgrade\";
-        gzip off;
+        gzip on;
+        gzip_min_length 1024;
+        gzip_comp_level 5;
+        gzip_vary on;
+        gzip_types application/json text/plain text/css application/javascript text/javascript application/xml image/svg+xml;
         proxy_buffering off;
         proxy_read_timeout 3600s;
         proxy_send_timeout 600s;
@@ -2097,7 +2101,11 @@ server {
         proxy_set_header X-Forwarded-Host \$host;
         proxy_set_header Upgrade \$http_upgrade;
         proxy_set_header Connection "upgrade";
-        gzip off;
+        gzip on;
+        gzip_min_length 1024;
+        gzip_comp_level 5;
+        gzip_vary on;
+        gzip_types application/json text/plain text/css application/javascript text/javascript application/xml image/svg+xml;
         proxy_buffering off;
         proxy_read_timeout 3600s;
         proxy_send_timeout 600s;
@@ -2758,7 +2766,7 @@ function postJson(port, path, body, bearer) {
       code: r.pairingCode,
       deviceName: label,
       platform: "web",
-      appVersion: "0.1.3",
+      appVersion: "0.1.4",
     });
     if (!joined.deviceToken) throw new Error("Server returned empty clientToken");
     out.clientToken = joined.deviceToken;
