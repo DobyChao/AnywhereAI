@@ -4,18 +4,25 @@ import zhUpdate from '../src/i18n/zh/update.ts'
 import enUpdate from '../src/i18n/en/update.ts'
 import {
   compareSemver,
+  deriveCombinedUpdateStatus,
   evaluateReminderCadence,
   formatBytes,
   formatSpeed,
   hasVisibleUpdateBadge,
   isNewerVersion,
+  isRemoteServerOutdated,
   isSafeHttpsUrl,
+  makeIdleServerAutoState,
+  managedServerMatchesUrl,
   nextSnoozePrefs,
   normalizeClientRelease,
   parseReleaseNotesBlocks,
   quotePosixShellUrl,
+  resolveClientAutoSshCandidate,
+  shouldOfferLinkedServerUpgrade,
   REMINDER_BACKOFF_MS,
   DEFAULT_RELEASES_PAGE_URL,
+  type RemoteServerUpdateSummary,
 } from '../src/features/update/updateModel.ts'
 
 test('updateModel: semver comparison & badge visibility auto-clear once upgraded', () => {
@@ -211,4 +218,159 @@ test('updateModel: badge visibility includes webHotUpdate, normalizeClientReleas
     assert.ok(enUpdate[`update.err.${e}` as keyof typeof enUpdate], `en missing update.err.${e}`)
   }
   assert.deepEqual(Object.keys(zhUpdate).sort(), Object.keys(enUpdate).sort(), 'zh and en update i18n keys must match')
+})
+
+test('updateModel: linked remote server upgrade visibility, restart blocking, and safe SSH host resolution', () => {
+  const remoteOutdated: RemoteServerUpdateSummary = {
+    mode: 'remote',
+    connected: true,
+    serverUrl: 'https://203.0.113.10',
+    currentVersion: '0.1.3',
+    latestVersion: '0.1.4',
+    canAutoSsh: true,
+    autoSshLabel: 'prod-vps',
+    autoSshReason: null,
+    autoState: makeIdleServerAutoState(),
+  }
+
+  // 1. Even when desktop client is already on 0.1.4, outdated remote server (0.1.3) keeps badge visible as server-only update
+  assert.equal(isRemoteServerOutdated(remoteOutdated, '0.1.4'), true)
+  assert.equal(shouldOfferLinkedServerUpgrade(remoteOutdated, '0.1.4'), true)
+  assert.equal(
+    hasVisibleUpdateBadge(
+      { phase: 'up-to-date', currentVersion: '0.1.4', latestVersion: '0.1.4', webHotUpdate: null },
+      remoteOutdated,
+    ),
+    true,
+  )
+  const serverOnly = deriveCombinedUpdateStatus(
+    { phase: 'up-to-date', currentVersion: '0.1.4', latestVersion: '0.1.4', webHotUpdate: null },
+    remoteOutdated,
+  )
+  assert.equal(serverOnly.serverOnlyUpdate, true)
+  assert.equal(serverOnly.serverOutdated, true)
+  assert.equal(serverOnly.restartBlockedByServer, false)
+
+  // 2. While server is actively upgrading, restartBlockedByServer is true so desktop will not quit mid-SSH
+  const upgradingServer: RemoteServerUpdateSummary = {
+    ...remoteOutdated,
+    autoState: {
+      ...makeIdleServerAutoState(),
+      phase: 'upgrading',
+      fromVersion: '0.1.3',
+      toVersion: '0.1.4',
+      progress: { phase: 'backup', percent: 45, message: 'Backing up DB' },
+    },
+  }
+  const combinedUpgrading = deriveCombinedUpdateStatus(
+    { phase: 'downloaded', currentVersion: '0.1.3', latestVersion: '0.1.4', webHotUpdate: null },
+    upgradingServer,
+  )
+  assert.equal(combinedUpgrading.restartBlockedByServer, true)
+  assert.equal(combinedUpgrading.serverBusy, true)
+
+  // 3. Once server finishes upgrading to 0.1.4 and client is on 0.1.4, badge clears automatically
+  const doneServer: RemoteServerUpdateSummary = {
+    ...remoteOutdated,
+    autoState: {
+      ...makeIdleServerAutoState(),
+      phase: 'done',
+      fromVersion: '0.1.3',
+      toVersion: '0.1.4',
+    },
+  }
+  assert.equal(isRemoteServerOutdated(doneServer, '0.1.4'), false)
+  assert.equal(shouldOfferLinkedServerUpgrade(doneServer, '0.1.4'), false)
+  assert.equal(
+    hasVisibleUpdateBadge(
+      { phase: 'up-to-date', currentVersion: '0.1.4', latestVersion: '0.1.4', webHotUpdate: null },
+      doneServer,
+    ),
+    false,
+  )
+
+  // 4. Staged Web UI hot-update keeps badge visible until reloaded
+  assert.equal(
+    hasVisibleUpdateBadge({
+      phase: 'up-to-date',
+      currentVersion: '0.1.3',
+      latestVersion: '0.1.4',
+      webHotUpdate: {
+        phase: 'staged',
+        nativeVersion: '0.1.3',
+        activeWebVersion: '0.1.4',
+        usingHotBundle: true,
+        pendingConfirm: true,
+        pendingReload: true,
+        available: false,
+        availableVersion: null,
+        minNativeVersion: '0.1.2',
+        downloadSize: 0,
+        unavailableReason: null,
+        progress: null,
+        error: null,
+        lastAppliedAt: Date.now(),
+        lastRollbackReason: null,
+      },
+    }),
+    true,
+  )
+
+  // 5. Local mode never offers remote SSH server upgrade
+  const localServer: RemoteServerUpdateSummary = {
+    ...remoteOutdated,
+    mode: 'local',
+    serverUrl: 'http://127.0.0.1:8787',
+  }
+  assert.equal(shouldOfferLinkedServerUpgrade(localServer, '0.1.4'), false)
+
+  // 6. Client SSH fallback matcher rejects stale managedServer for another host and matches ~/.ssh/config safely
+  const matched = resolveClientAutoSshCandidate({
+    serverUrl: 'https://203.0.113.10',
+    managedServer: { authMode: 'keyFile', host: '10.0.0.9', keyPath: '~/.ssh/id_ed25519', url: 'https://other.example.com' },
+    sshHosts: [{ alias: 'my-prod', hostName: '203.0.113.10', user: 'root' }],
+  })
+  assert.equal(matched.ready, true)
+  assert.equal(matched.source, 'ssh-config')
+  assert.equal(matched.label, 'my-prod')
+
+  // 7. New release (0.1.5) arriving after previous server upgrade done (0.1.4) clears serverDone & offers linked upgrade again
+  const newReleaseAfterDone = deriveCombinedUpdateStatus(
+    { phase: 'available', currentVersion: '0.1.4', latestVersion: '0.1.5', webHotUpdate: null },
+    { ...doneServer, latestVersion: '0.1.5' },
+  )
+  assert.equal(newReleaseAfterDone.serverOutdated, true)
+  assert.equal(newReleaseAfterDone.serverDone, false)
+  assert.equal(newReleaseAfterDone.serverOfferLinked, true)
+
+  // 8. Local / disconnected mode never surfaces stale remote server error/needs_auth state
+  const localWithStaleErr = deriveCombinedUpdateStatus(
+    { phase: 'available', currentVersion: '0.1.3', latestVersion: '0.1.4', webHotUpdate: null },
+    {
+      ...localServer,
+      autoState: { ...makeIdleServerAutoState(), phase: 'needs_auth', error: { code: 'E_SSH_AUTH', message: 'auth' } },
+    },
+  )
+  assert.equal(localWithStaleErr.serverNeedsAction, false)
+  assert.equal(localWithStaleErr.serverBusy, false)
+  assert.equal(localWithStaleErr.serverDone, false)
+
+  // 9. managedServerMatchesUrl & resolveClientAutoSshCandidate fail closed on missing URL, loopback, keyless keyFile, and match IPv6
+  assert.equal(managedServerMatchesUrl({ authMode: 'alias', sshAlias: 'missing' }, 'https://203.0.113.10', []), false)
+  assert.equal(managedServerMatchesUrl({ authMode: 'keyFile', host: '127.0.0.1', url: 'http://127.0.0.1:47921' }, 'http://127.0.0.1:47921', []), false)
+  assert.equal(
+    resolveClientAutoSshCandidate({
+      serverUrl: 'https://203.0.113.10',
+      managedServer: { authMode: 'keyFile', host: '203.0.113.10', url: 'https://203.0.113.10' },
+      sshHosts: [],
+    }).ready,
+    false,
+  )
+  const ipv6Match = resolveClientAutoSshCandidate({
+    serverUrl: 'https://[2001:db8::1]',
+    managedServer: null,
+    sshHosts: [{ alias: 'v6', hostName: '2001:db8::1' }],
+  })
+  assert.equal(ipv6Match.ready, true)
+  assert.equal(ipv6Match.label, 'v6')
 })

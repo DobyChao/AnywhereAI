@@ -210,6 +210,10 @@ export function errText(t: TFn, code: string, details?: unknown, message?: strin
       return t('live.err.fork.notPersisted')
     }
   }
+  if (code === 'E_FORK_UNSUPPORTED') {
+    if (reason === 'historical_fork_unsupported') return t('live.err.fork.historicalUnsupported')
+    if (reason === 'fork_point_unresolved') return t('live.err.fork.pointUnresolved')
+  }
   if (code === 'E_PAYLOAD_TOO_LARGE' || reason === 'exceeds_max_bytes') {
     const maxBytes = typeof d?.maxBytes === 'number' && Number.isFinite(d.maxBytes) ? d.maxBytes : undefined
     const sizeBytes = typeof d?.sizeBytes === 'number' && Number.isFinite(d.sizeBytes) ? d.sizeBytes : undefined

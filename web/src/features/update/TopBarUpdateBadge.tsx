@@ -1,7 +1,7 @@
 import './top-bar-update.css'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { createPortal } from 'react-dom'
-import { AlertTriangle, ArrowUpCircle, CheckCircle2, Clock, Copy, Download, ExternalLink, RefreshCw, RotateCcw, ShieldCheck, Sparkles, X } from 'lucide-react'
+import { AlertTriangle, ArrowUpCircle, CheckCircle2, Clock, Copy, Download, ExternalLink, RefreshCw, RotateCcw, ServerCog, ShieldCheck, Sparkles, X } from 'lucide-react'
 import { Button, Pill, cx } from '../../ui'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
@@ -9,32 +9,43 @@ import { useLiveMode } from '../../lib/api'
 import { nativePlatform } from '../../lib/native'
 import { copyText } from '../../lib/clipboard'
 import {
+  deriveCombinedUpdateStatus,
   formatBytes,
   formatSpeed,
   hasVisibleUpdateBadge,
-  isNewerVersion,
   parseReleaseNotesBlocks,
   quotePosixShellUrl,
   type ReleaseNoteBlock,
 } from './updateModel'
 import {
   applyWebHotUpdate,
+  applyWebHotUpdateWithServer,
   cancelAppUpdateDownload,
+  cancelAutoServerUpgrade,
   cancelWebHotUpdate,
   clearJustUpdatedNotice,
   dismissBannerForSession,
+  dismissServerAutoError,
   dismissUpdateReminder,
-  downloadAppUpdate,
+  downloadAppUpdateWithServer,
   fetchRunningSessionsCount,
   installAndRestartUpdate,
+  markServerDoneToastShown,
   openAndroidInstallPermission,
   openUpdateDownload,
+  refreshServerUpdateInfo,
+  reloadStagedWebBundle,
+  retryOrForceAutoServerUpgrade,
+  runAutoServerUpgrade,
+  setIncludeServerUpgrade,
   setInstallWhenIdle,
   useAppUpdate,
 } from './useAppUpdate'
+import { ServerUpgradeModal } from './ServerUpgradeModal'
 
-const POPOVER_WIDTH = 388
+const POPOVER_WIDTH = 412
 const REMIND_WIDTH = 340
+const SERVER_UPGRADE_STEPS = ['preflight', 'download', 'backup', 'switch', 'verify'] as const
 
 interface AnchorGeometry {
   top: number
@@ -136,13 +147,15 @@ export function TopBarUpdateBadge({
   const t = useT()
   const live = useLiveMode()
   const { agents, toast } = useStore()
-  const { state, waitForIdle, bannerDismissedThisSession } = useAppUpdate()
+  const { state, serverSummary, includeServerUpgrade, waitForIdle, bannerDismissedThisSession, isElectron } = useAppUpdate()
   const triggerRef = useRef<HTMLButtonElement>(null)
   const popoverRef = useRef<HTMLDivElement>(null)
   const [open, setOpen] = useState(false)
+  const [serverModalOpen, setServerModalOpen] = useState(false)
   const [liveRunningSessions, setLiveRunningSessions] = useState(0)
 
-  const visible = hasVisibleUpdateBadge(state)
+  const visible = hasVisibleUpdateBadge(state, serverSummary)
+  const combined = useMemo(() => deriveCombinedUpdateStatus(state, serverSummary), [state, serverSummary])
   const localWorkingAgents = useMemo(
     () => agents.filter((a) => a.state === 'working').length,
     [agents],
@@ -155,6 +168,24 @@ export function TopBarUpdateBadge({
     toast(t('update.justUpdatedToast', { version: state.justUpdated.toVersion }), { tone: 'ok' })
     void clearJustUpdatedNotice()
   }, [state.justUpdated, toast, t])
+
+  // One-time confirmation toast right after an automatic remote server upgrade succeeds.
+  // Suppressed while ServerUpgradeModal is open (it displays its own toast & result card).
+  useEffect(() => {
+    if (serverModalOpen) return
+    const auto = serverSummary.autoState
+    if (auto.phase !== 'done' || auto.alreadyUpToDate || !auto.updatedAt) return
+    const ver = auto.toVersion || combined.latestServerVersion || ''
+    if (!ver) return
+    if (!markServerDoneToastShown(`${ver}:${auto.updatedAt}`)) return
+    toast(t('update.server.upgradedToast', { version: ver }), { tone: 'ok' })
+  }, [serverSummary.autoState, combined.latestServerVersion, serverModalOpen, toast, t])
+
+  // Refresh remote server version & SSH readiness whenever the update popover opens.
+  useEffect(() => {
+    if (!open || !isElectron) return
+    void refreshServerUpdateInfo()
+  }, [open, isElectron])
 
   // Close popover when shell overlays (Cmd+K / Quick Capture / Guide) open.
   useEffect(() => {
@@ -202,30 +233,39 @@ export function TopBarUpdateBadge({
     }
   }, [shouldWatchTasks, live])
 
-  // Auto-trigger install & restart once all active tasks complete when user chose "Update after tasks finish".
+  // Auto-trigger install & restart once all active tasks AND any in-flight server upgrade complete.
+  // Pauses if server upgrade requires user intervention (`needs_auth` / `needs_force` / `error`).
   const autoRestartFiredRef = useRef(false)
   useEffect(() => {
     if (!waitForIdle || state.phase !== 'downloaded') {
       autoRestartFiredRef.current = false
       return
     }
-    if (activeTaskCount === 0 && !autoRestartFiredRef.current) {
+    if (activeTaskCount === 0 && !combined.restartBlockedByServer && !combined.serverNeedsAction && !autoRestartFiredRef.current) {
       autoRestartFiredRef.current = true
       void installAndRestartUpdate()
     }
-  }, [waitForIdle, state.phase, activeTaskCount])
+  }, [waitForIdle, state.phase, activeTaskCount, combined.restartBlockedByServer, combined.serverNeedsAction])
 
   const showPacedReminder = Boolean(
     visible
+    && !combined.serverOnlyUpdate
     && state.mode === 'remind'
     && state.phase === 'available'
     && state.reminder.shouldPrompt
     && !bannerDismissedThisSession
     && !open
+    && !serverModalOpen
     && !externalOverlayOpen,
   )
 
-  const popoverGeo = useAnchorGeometry(triggerRef, visible && open, POPOVER_WIDTH, [panelWidth, state.phase, state.progress?.percent])
+  const popoverGeo = useAnchorGeometry(triggerRef, visible && open, POPOVER_WIDTH, [
+    panelWidth,
+    state.phase,
+    state.progress?.percent,
+    serverSummary.autoState.phase,
+    serverSummary.autoState.progress?.percent,
+  ])
   const remindGeo = useAnchorGeometry(triggerRef, showPacedReminder, REMIND_WIDTH, [panelWidth, state.latestVersion])
 
   const notesBlocks = useMemo(() => parseReleaseNotesBlocks(state.releaseNotes), [state.releaseNotes])
@@ -241,17 +281,51 @@ export function TopBarUpdateBadge({
     if (ok) toast(t('update.action.copiedCmd'), { tone: 'ok' })
   }, [debCurlCmd, toast, t])
 
-  if (!visible) return null
+  const openServerSshModal = useCallback(() => {
+    setOpen(false)
+    setServerModalOpen(true)
+  }, [])
+
+  if (!visible && !serverModalOpen) return null
 
   const plat = nativePlatform()
   const webHot = state.webHotUpdate || null
-  const hotAvailable = Boolean(webHot?.available)
-  const hotBusy = webHot?.phase === 'downloading' || webHot?.phase === 'verifying' || webHot?.phase === 'applying'
+  const {
+    nativeHasNewer,
+    hotAvailable,
+    hotStaged,
+    hotBusy,
+    latestServerVersion,
+    effectiveServerVersion,
+    serverOutdated,
+    serverUpToDate,
+    serverOfferLinked,
+    serverBusy,
+    serverNeedsAction,
+    serverDone,
+    serverOnlyUpdate,
+    restartBlockedByServer,
+  } = combined
   const hotError = webHot?.phase === 'error' ? webHot.error : null
-  const nativeHasNewer = Boolean(state.latestVersion && isNewerVersion(state.latestVersion, state.currentVersion))
-  const hotOnlyUpdate = hotAvailable && !nativeHasNewer
-  const displayFromVersion = hotOnlyUpdate && webHot?.activeWebVersion ? webHot.activeWebVersion : state.currentVersion
-  const displayTargetVersion = (hotOnlyUpdate ? webHot?.availableVersion : state.latestVersion) ?? webHot?.availableVersion ?? state.currentVersion
+  const hotOnlyUpdate = (hotAvailable || hotStaged) && !nativeHasNewer
+  const stagedHotVersion = webHot?.stagedVersion || webHot?.activeWebVersion || state.latestVersion || state.currentVersion
+  const serverAuto = serverSummary.autoState
+  const isRemoteDesktop = Boolean(isElectron && serverSummary.mode === 'remote' && serverSummary.connected)
+  const isLocalDesktop = Boolean(isElectron && serverSummary.mode === 'local')
+  const hasInAppClientAction = Boolean(state.canInstallInApp || hotAvailable)
+  const willUpgradeServerWithAction = Boolean(
+    isRemoteDesktop && includeServerUpgrade && serverOfferLinked && !serverBusy && !serverDone && !serverNeedsAction,
+  )
+  const displayFromVersion = serverOnlyUpdate
+    ? (effectiveServerVersion ?? state.currentVersion)
+    : hotOnlyUpdate && webHot?.activeWebVersion
+      ? webHot.activeWebVersion
+      : state.currentVersion
+  const displayTargetVersion = serverOnlyUpdate
+    ? (latestServerVersion ?? state.latestVersion ?? state.currentVersion)
+    : hotOnlyUpdate
+      ? (hotStaged ? stagedHotVersion : (webHot?.availableVersion ?? state.latestVersion ?? state.currentVersion))
+      : (state.latestVersion ?? webHot?.availableVersion ?? latestServerVersion ?? state.currentVersion)
   const isReady = state.phase === 'downloaded'
   const isDownloading = state.phase === 'downloading'
   const isVerifying = state.phase === 'verifying'
@@ -260,21 +334,56 @@ export function TopBarUpdateBadge({
   const isWindowsInstaller = state.installKind === 'installer'
   const isAndroidApk = state.installKind === 'apk'
 
-  let pillLabel = t(phone ? 'update.pill.availableShort' : 'update.pill.available')
+  let pillLabel = t(
+    serverOnlyUpdate
+      ? (phone ? 'update.pill.availableShort' : 'update.pill.serverAvailable')
+      : (phone ? 'update.pill.availableShort' : 'update.pill.available'),
+  )
   if (isDownloading) pillLabel = t('update.pill.downloading', { pct: state.progress?.percent ?? 0 })
   else if (hotBusy && webHot?.phase === 'downloading') pillLabel = t('update.pill.downloading', { pct: webHot.progress?.percent ?? 0 })
   else if (isVerifying || webHot?.phase === 'verifying') pillLabel = t('update.pill.verifying')
   else if (isInstalling || webHot?.phase === 'applying') pillLabel = t('update.pill.installing')
+  else if (serverBusy) {
+    const spct = serverAuto.progress?.percent ?? 0
+    pillLabel = spct > 0 && !phone
+      ? t('update.pill.serverUpgrading', { pct: spct })
+      : t('update.pill.serverUpgradingShort')
+  }
+  else if (serverAuto.phase === 'needs_auth' || serverAuto.phase === 'needs_force') pillLabel = t('update.pill.serverNeedsAction')
+  else if (isError || serverAuto.phase === 'error') pillLabel = t('update.pill.error')
   else if (isReady) pillLabel = t(waitForIdle ? 'update.pill.waitingIdle' : 'update.pill.ready')
-  else if (isError) pillLabel = t('update.pill.error')
+  else if (hotStaged) pillLabel = t('update.pill.reloadHot')
 
-  const strategyLabel = hotAvailable && !state.canInstallInApp
-    ? t('update.pop.strategy.hotReload')
-    : state.canInstallInApp
-      ? t('update.pop.strategy.inApp')
-      : plat === 'ios'
-        ? t('update.pop.strategy.testflight')
-        : t('update.pop.strategy.remind')
+  const strategyLabel = serverOnlyUpdate
+    ? t('update.pop.strategy.server')
+    : (hotAvailable || hotStaged) && !state.canInstallInApp
+      ? t('update.pop.strategy.hotReload')
+      : state.canInstallInApp
+        ? t('update.pop.strategy.inApp')
+        : plat === 'ios'
+          ? t('update.pop.strategy.testflight')
+          : t('update.pop.strategy.remind')
+
+  const formatServerErr = (code?: string): string => {
+    if (!code) return t('serverUpgrade.err.generic')
+    const key = `serverUpgrade.err.${code}`
+    const translated = t(key)
+    return translated === key ? t('serverUpgrade.err.generic') : translated
+  }
+
+  const serverStepLabel = serverAuto.progress?.phase
+    ? (() => {
+        const key = `serverUpgrade.step.${serverAuto.progress.phase}`
+        const tr = t(key)
+        return tr === key ? serverAuto.progress.message : tr
+      })()
+    : t('serverUpgrade.step.preflight')
+  const serverActiveStepIdx = serverAuto.progress
+    ? SERVER_UPGRADE_STEPS.indexOf(serverAuto.progress.phase as (typeof SERVER_UPGRADE_STEPS)[number])
+    : -1
+  const showRemoteServerSection = Boolean(
+    isRemoteDesktop && (serverOfferLinked || serverBusy || serverNeedsAction || serverDone || serverUpToDate),
+  )
 
   const downloadActionLabel = plat === 'ios'
     ? t('update.action.openTestFlight')
@@ -306,29 +415,37 @@ export function TopBarUpdateBadge({
 
   return (
     <>
-      <button
-        ref={triggerRef}
-        type="button"
-        className={cx(
-          'strip-action strip-update no-drag',
-          isReady && 'is-ready',
-          isError && 'is-error',
-          open && 'is-open',
-        )}
-        onClick={() => setOpen((v) => !v)}
-        aria-label={t('update.pill.aria', { version: displayTargetVersion })}
-        title={t('update.pill.aria', { version: displayTargetVersion })}
-        aria-expanded={open}
-        aria-haspopup="dialog"
-        data-testid="topbar-update-pill"
-        data-phase={state.phase}
-        data-version={displayTargetVersion}
-      >
-        <span className="strip-update-ic" aria-hidden>
-          {isReady ? <RotateCcw size={12} strokeWidth={2} /> : isDownloading || isVerifying || hotBusy ? <Download size={12} strokeWidth={2} /> : <ArrowUpCircle size={13} strokeWidth={1.9} />}
-        </span>
-        <span>{pillLabel}</span>
-      </button>
+      {visible && (
+        <button
+          ref={triggerRef}
+          type="button"
+          className={cx(
+            'strip-action strip-update no-drag',
+            (isReady && !restartBlockedByServer && !serverNeedsAction) && 'is-ready',
+            (isError || serverAuto.phase === 'error') && 'is-error',
+            open && 'is-open',
+          )}
+          onClick={() => setOpen((v) => !v)}
+          aria-label={t('update.pill.aria', { version: displayTargetVersion })}
+          title={t('update.pill.aria', { version: displayTargetVersion })}
+          aria-expanded={open}
+          aria-haspopup="dialog"
+          data-testid="topbar-update-pill"
+          data-phase={serverBusy ? 'server-upgrading' : state.phase}
+          data-version={displayTargetVersion}
+        >
+          <span className="strip-update-ic" aria-hidden>
+            {isReady && !restartBlockedByServer
+              ? <RotateCcw size={12} strokeWidth={2} />
+              : isDownloading || isVerifying || hotBusy || serverBusy
+                ? <Download size={12} strokeWidth={2} />
+                : serverOnlyUpdate
+                  ? <ServerCog size={12} strokeWidth={2} />
+                  : <ArrowUpCircle size={13} strokeWidth={1.9} />}
+          </span>
+          <span>{pillLabel}</span>
+        </button>
+      )}
 
       {/* Non-intrusive paced reminder banner for remind-only platforms (Linux .deb, Windows unsigned, iOS, Android) */}
       {showPacedReminder && remindGeo && createPortal(
@@ -375,13 +492,13 @@ export function TopBarUpdateBadge({
         document.body,
       )}
 
-      {/* Full Update Popover: version delta, release notes, download progress, handoff checks & actions */}
-      {open && popoverGeo && createPortal(
+      {/* Full Update Popover: version delta, release notes, download progress, linked server upgrade & actions */}
+      {visible && open && popoverGeo && createPortal(
         <div
           ref={popoverRef}
           className="aa-upd-popover"
           role="dialog"
-          aria-label={t('update.pop.title')}
+          aria-label={t(serverOnlyUpdate ? 'update.pop.serverTitle' : 'update.pop.title')}
           data-testid="topbar-update-popover"
           style={{
             top: `${popoverGeo.top}px`,
@@ -396,17 +513,25 @@ export function TopBarUpdateBadge({
             <div className="aa-upd-head-copy">
               <div className="aa-upd-title-row">
                 <h3 className="aa-upd-title">
-                  {t(isInstalling ? 'update.pop.installingTitle' : isReady ? 'update.pop.readyTitle' : 'update.pop.title')}
+                  {t(
+                    isInstalling
+                      ? 'update.pop.installingTitle'
+                      : isReady && !restartBlockedByServer
+                        ? 'update.pop.readyTitle'
+                        : serverOnlyUpdate
+                          ? 'update.pop.serverTitle'
+                          : 'update.pop.title',
+                  )}
                 </h3>
-                <Pill tone={isReady ? 'ok' : 'accent'}>{strategyLabel}</Pill>
+                <Pill tone={isReady && !restartBlockedByServer ? 'ok' : 'accent'}>{strategyLabel}</Pill>
               </div>
               <div className="aa-upd-meta-row">
                 <span className="aa-upd-ver">
                   {t('update.pop.versionArrow', { from: displayFromVersion, to: displayTargetVersion })}
                 </span>
                 {publishedDate && <span>· {t('update.pop.publishedAt', { date: publishedDate })}</span>}
-                {!hotOnlyUpdate && state.downloadSize > 0 && <span>· {formatBytes(state.downloadSize)}</span>}
-                {hotOnlyUpdate && (webHot?.downloadSize || 0) > 0 && <span>· {formatBytes(webHot?.downloadSize || 0)}</span>}
+                {!serverOnlyUpdate && !hotOnlyUpdate && state.downloadSize > 0 && <span>· {formatBytes(state.downloadSize)}</span>}
+                {!serverOnlyUpdate && hotOnlyUpdate && (webHot?.downloadSize || 0) > 0 && <span>· {formatBytes(webHot?.downloadSize || 0)}</span>}
               </div>
             </div>
             <button
@@ -425,6 +550,14 @@ export function TopBarUpdateBadge({
             <div className="aa-upd-notes" data-testid="update-release-notes">
               {renderReleaseNotes(notesBlocks, t('update.pop.notesEmpty'))}
             </div>
+
+            {/* Clarify when Web UI is already hot-updated while native shell still has an update */}
+            {webHot?.usingHotBundle && nativeHasNewer && !hotAvailable && !hotStaged && !isReady && (
+              <div className="aa-upd-callout" data-testid="update-hot-already-active-hint">
+                <Sparkles size={14} className="aa-upd-callout-ic" aria-hidden />
+                <span>{t('update.hot.alreadyActiveHint', { webVersion: webHot.activeWebVersion })}</span>
+              </div>
+            )}
 
             {/* Download / Verify / Install progress */}
             {(isDownloading || isVerifying || isInstalling) && (
@@ -461,28 +594,303 @@ export function TopBarUpdateBadge({
               </div>
             )}
 
+            {/* Linked Remote Server Auto-Upgrade Section (Electron remote mode) */}
+            {showRemoteServerSection && (
+              <>
+                {serverBusy && (
+                  <div className="aa-upd-progress-card" data-testid="update-server-progress-card">
+                    <div className="aa-upd-progress-top">
+                      <span>
+                        {serverAuto.phase === 'inspecting'
+                          ? t('update.server.inspecting')
+                          : t('update.server.upgrading', { step: serverStepLabel })}
+                      </span>
+                      <div className="row gap-2" style={{ alignItems: 'center', flexShrink: 0 }}>
+                        {serverAuto.progress && serverAuto.progress.percent > 0 && (
+                          <span>{serverAuto.progress.percent}%</span>
+                        )}
+                        <Button size="sm" variant="ghost" onClick={() => void cancelAutoServerUpgrade()}>
+                          {t('serverUpgrade.action.cancel')}
+                        </Button>
+                      </div>
+                    </div>
+                    <div
+                      className="aa-upd-bar-track"
+                      role="progressbar"
+                      aria-valuenow={serverAuto.progress?.percent ?? 0}
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                    >
+                      <div
+                        className={cx('aa-upd-bar-fill', (serverAuto.phase === 'inspecting' || !serverAuto.progress || serverAuto.progress.percent <= 0) && 'is-indeterminate')}
+                        style={serverAuto.phase === 'upgrading' && serverAuto.progress && serverAuto.progress.percent > 0
+                          ? { width: `${Math.max(4, serverAuto.progress.percent)}%` }
+                          : undefined}
+                      />
+                    </div>
+                    {serverAuto.phase === 'upgrading' && (
+                      <div className="aa-upd-server-steps">
+                        {SERVER_UPGRADE_STEPS.map((st, idx) => {
+                          const done = serverActiveStepIdx > idx
+                          const active = serverAuto.progress?.phase === st
+                          return (
+                            <Pill key={st} tone={done ? 'ok' : active ? 'accent' : undefined}>
+                              {t(`serverUpgrade.step.${st}`)}
+                            </Pill>
+                          )
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {serverDone && (
+                  <div className="aa-upd-callout is-safe" data-testid="update-server-done-banner">
+                    <ShieldCheck size={15} className="aa-upd-callout-ic" aria-hidden />
+                    <span>
+                      {serverAuto.alreadyUpToDate
+                        ? t('update.server.alreadyUpToDate', { version: serverAuto.toVersion || effectiveServerVersion || latestServerVersion || '' })
+                        : t('update.server.upgradedInline', { to: serverAuto.toVersion || latestServerVersion || '' })}
+                    </span>
+                  </div>
+                )}
+
+                {serverAuto.phase === 'needs_auth' && (
+                  <div className="aa-upd-callout is-warn" data-testid="update-server-needs-auth-banner">
+                    <AlertTriangle size={15} className="aa-upd-callout-ic" aria-hidden />
+                    <div className="stack gap-1" style={{ flex: 1, minWidth: 0 }}>
+                      <span>{t('update.server.needsAuthBanner')}</span>
+                      <div className="aa-upd-inline-actions">
+                        <Button size="sm" variant="primary" icon={ServerCog} data-testid="update-open-ssh-modal-btn" onClick={openServerSshModal}>
+                          {t('update.action.configureSshUpgrade')}
+                        </Button>
+                        {hotAvailable && !hotStaged && !hotBusy && (
+                          <Button size="sm" variant="ghost" onClick={() => void applyWebHotUpdate()}>
+                            {t('update.action.hotReloadOnly')}
+                          </Button>
+                        )}
+                        {!serverOnlyUpdate && (nativeHasNewer || isReady) && (
+                          <Button size="sm" variant="ghost" onClick={() => void dismissServerAutoError({ uncheckServer: true })}>
+                            {t('update.action.skipServerNow')}
+                          </Button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {serverAuto.phase === 'needs_force' && (
+                  <div className="aa-upd-callout is-warn" data-testid="update-server-needs-force-banner">
+                    <AlertTriangle size={15} className="aa-upd-callout-ic" aria-hidden />
+                    <div className="stack gap-1" style={{ flex: 1, minWidth: 0 }}>
+                      <span>{t('update.server.needsForceBanner', { n: serverAuto.activeSessionsCount || 1 })}</span>
+                      <div className="aa-upd-inline-actions">
+                        <Button
+                          size="sm"
+                          variant="primary"
+                          icon={ServerCog}
+                          data-testid="update-force-server-btn"
+                          onClick={() => void retryOrForceAutoServerUpgrade({ force: true })}
+                        >
+                          {t('update.action.forceServerUpgrade')}
+                        </Button>
+                        <Button size="sm" variant="ghost" onClick={openServerSshModal}>
+                          {t('update.action.openServerDetails')}
+                        </Button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {serverAuto.phase === 'error' && (
+                  <div className="aa-upd-callout is-err" role="alert" data-testid="update-server-error-banner">
+                    <AlertTriangle size={15} className="aa-upd-callout-ic" aria-hidden />
+                    <div className="stack gap-1" style={{ flex: 1, minWidth: 0 }}>
+                      <span>{formatServerErr(serverAuto.error?.code || serverAuto.result?.code)}</span>
+                      {serverAuto.result?.rolledBack && serverAuto.result?.rollbackHealthy && (
+                        <span>
+                          {t('serverUpgrade.result.rolledBackOk', {
+                            version: serverAuto.result.restoredVersion || effectiveServerVersion || '?',
+                          })}
+                        </span>
+                      )}
+                      {serverAuto.error?.detail && (
+                        <span style={{ opacity: 0.85, wordBreak: 'break-word' }}>{serverAuto.error.detail}</span>
+                      )}
+                      <div className="aa-upd-inline-actions">
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          icon={RefreshCw}
+                          data-testid="update-retry-server-btn"
+                          onClick={() => void retryOrForceAutoServerUpgrade()}
+                        >
+                          {t('update.action.retryServerUpgrade')}
+                        </Button>
+                        <Button size="sm" variant="ghost" onClick={openServerSshModal}>
+                          {t('update.action.openServerDetails')}
+                        </Button>
+                        {!serverOnlyUpdate && (nativeHasNewer || hotAvailable || isReady) && (
+                          <Button size="sm" variant="ghost" onClick={() => void dismissServerAutoError({ uncheckServer: true })}>
+                            {t('update.action.skipServerNow')}
+                          </Button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {!serverBusy && !serverNeedsAction && !serverDone && serverOfferLinked && !serverOnlyUpdate && (
+                  <div className="aa-upd-server-card" data-testid="update-linked-server-card">
+                    <div className="aa-upd-server-head">
+                      {hasInAppClientAction ? (
+                        <label className="aa-upd-server-check">
+                          <input
+                            type="checkbox"
+                            checked={includeServerUpgrade}
+                            disabled={isDownloading || isVerifying || isInstalling || hotBusy}
+                            data-testid="update-include-server-checkbox"
+                            onChange={(e) => setIncludeServerUpgrade(e.target.checked)}
+                          />
+                          <span>
+                            {effectiveServerVersion && latestServerVersion
+                              ? t('update.server.linkedToggle', { from: effectiveServerVersion, to: latestServerVersion })
+                              : t('update.server.linkedToggleUnknown', { to: latestServerVersion || displayTargetVersion })}
+                          </span>
+                        </label>
+                      ) : (
+                        <span style={{ fontWeight: 500, color: 'var(--text)' }}>
+                          {effectiveServerVersion && latestServerVersion
+                            ? t('update.server.onlySummary', { from: effectiveServerVersion, to: latestServerVersion })
+                            : t('update.server.linkedToggleUnknown', { to: latestServerVersion || displayTargetVersion })}
+                        </span>
+                      )}
+                      <Button size="sm" variant="ghost" onClick={openServerSshModal}>
+                        {t('update.action.configureSshShort')}
+                      </Button>
+                    </div>
+                    <span className="aa-upd-server-sub">
+                      {serverSummary.canAutoSsh && serverSummary.autoSshLabel
+                        ? t('update.server.autoSshHint', { target: serverSummary.autoSshLabel })
+                        : t('update.server.needSshHint')}
+                    </span>
+                    {((!hasInAppClientAction && !hotStaged) || (webHot?.usingHotBundle && nativeHasNewer)) && !isDownloading && !isVerifying && !isInstalling && !isReady && (
+                      <div className="aa-upd-inline-actions">
+                        <Button
+                          size="sm"
+                          variant={hasInAppClientAction ? 'secondary' : 'primary'}
+                          icon={ServerCog}
+                          data-testid="update-upgrade-server-only-btn"
+                          onClick={() => {
+                            if (serverSummary.canAutoSsh) void runAutoServerUpgrade()
+                            else openServerSshModal()
+                          }}
+                        >
+                          {t(hasInAppClientAction ? 'update.action.upgradeServerOnly' : 'update.action.upgradeServerNow')}
+                        </Button>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {!serverBusy && !serverNeedsAction && !serverDone && serverOnlyUpdate && serverOutdated && (
+                  <div className="aa-upd-server-card" data-testid="update-server-only-card">
+                    <div className="aa-upd-server-head">
+                      <span style={{ fontWeight: 500, color: 'var(--text)' }}>
+                        {t('update.server.onlySummary', {
+                          from: effectiveServerVersion || '?',
+                          to: latestServerVersion || displayTargetVersion,
+                        })}
+                      </span>
+                      <Button size="sm" variant="ghost" onClick={openServerSshModal}>
+                        {t('update.action.configureSshShort')}
+                      </Button>
+                    </div>
+                    <span className="aa-upd-server-sub">
+                      {serverSummary.canAutoSsh && serverSummary.autoSshLabel
+                        ? t('update.server.autoSshHint', { target: serverSummary.autoSshLabel })
+                        : t('update.server.needSshHint')}
+                    </span>
+                  </div>
+                )}
+
+                {serverAuto.phase === 'idle' && serverUpToDate && !serverOfferLinked && (
+                  <div className="aa-upd-callout is-safe" data-testid="update-server-up-to-date">
+                    <CheckCircle2 size={14} className="aa-upd-callout-ic" aria-hidden />
+                    <span>{t('update.server.alreadyUpToDate', { version: effectiveServerVersion || latestServerVersion || '' })}</span>
+                  </div>
+                )}
+              </>
+            )}
+
+            {/* Local Edition embedded server auto-update note */}
+            {isLocalDesktop && nativeHasNewer && !isReady && !isInstalling && (
+              <div className="aa-upd-callout" data-testid="update-local-server-note">
+                <ServerCog size={14} className="aa-upd-callout-ic" aria-hidden />
+                <span>{t('update.server.localAutoNote', { version: state.latestVersion ?? displayTargetVersion })}</span>
+              </div>
+            )}
+
             {/* Lightweight Web UI Hot-Update fast-path (when compatible with running native shell) */}
-            {hotAvailable && !hotBusy && !isDownloading && !isVerifying && !isInstalling && !isReady && (
+            {hotAvailable && !hotBusy && !hotStaged && !isDownloading && !isVerifying && !isInstalling && !isReady && (
               <div className="aa-upd-callout is-safe" data-testid="update-hot-reload-banner">
                 <Sparkles size={15} className="aa-upd-callout-ic" aria-hidden />
                 <div className="stack gap-2" style={{ flex: 1 }}>
                   <span>
-                    {t('update.hot.banner', {
-                      version: webHot?.availableVersion ?? state.latestVersion ?? '',
-                      size: formatBytes(webHot?.downloadSize || 0),
-                    })}
+                    {t(
+                      willUpgradeServerWithAction
+                        ? 'update.hot.bannerWithServer'
+                        : isLocalDesktop
+                          ? 'update.hot.bannerLocalNote'
+                          : 'update.hot.banner',
+                      {
+                        version: webHot?.availableVersion ?? state.latestVersion ?? '',
+                        size: formatBytes(webHot?.downloadSize || 0),
+                      },
+                    )}
                   </span>
                   <div>
                     <Button
                       size="sm"
                       variant="primary"
                       icon={Sparkles}
+                      disabled={serverBusy}
                       data-testid="update-hot-reload-btn"
-                      onClick={() => void applyWebHotUpdate()}
+                      onClick={() => void applyWebHotUpdateWithServer({ includeServer: includeServerUpgrade })}
                     >
-                      {t('update.action.hotReload', { size: formatBytes(webHot?.downloadSize || 0) })}
+                      {willUpgradeServerWithAction
+                        ? t('update.action.hotReloadWithServer')
+                        : t('update.action.hotReload', { size: formatBytes(webHot?.downloadSize || 0) })}
                     </Button>
                   </div>
+                </div>
+              </div>
+            )}
+
+            {/* Staged Web UI Hot-Update waiting for server upgrade or user reload */}
+            {hotStaged && !hotBusy && (
+              <div className="aa-upd-callout is-safe" data-testid="update-hot-staged-banner">
+                <Sparkles size={15} className="aa-upd-callout-ic" aria-hidden />
+                <div className="stack gap-2" style={{ flex: 1 }}>
+                  <span>
+                    {t(
+                      serverBusy ? 'update.hot.stagedWaitingServer' : 'update.hot.stagedReady',
+                      { version: stagedHotVersion },
+                    )}
+                  </span>
+                  {!serverBusy && (
+                    <div>
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        icon={RotateCcw}
+                        data-testid="update-hot-reload-now-btn"
+                        onClick={() => void reloadStagedWebBundle()}
+                      >
+                        {t('update.action.hotReloadOnly')}
+                      </Button>
+                    </div>
+                  )}
                 </div>
               </div>
             )}
@@ -532,7 +940,12 @@ export function TopBarUpdateBadge({
             {/* Pre-restart handoff checks when update is downloaded & verified */}
             {isReady && (
               <>
-                {isAndroidApk && state.needsInstallPermission ? (
+                {restartBlockedByServer ? (
+                  <div className="aa-upd-callout is-warn" data-testid="update-waiting-server-banner">
+                    <ServerCog size={15} className="aa-upd-callout-ic" aria-hidden />
+                    <span>{t('update.server.waitBeforeRestart')}</span>
+                  </div>
+                ) : isAndroidApk && state.needsInstallPermission ? (
                   <div className="aa-upd-callout is-warn" data-testid="update-android-perm-callout">
                     <AlertTriangle size={15} className="aa-upd-callout-ic" aria-hidden />
                     <span>{t('update.android.needPerm')}</span>
@@ -543,7 +956,7 @@ export function TopBarUpdateBadge({
                     <span>{t('update.handoff.safe')}</span>
                   </div>
                 )}
-                {!isAndroidApk && activeTaskCount > 0 && (
+                {!isAndroidApk && !restartBlockedByServer && activeTaskCount > 0 && (
                   <div className="aa-upd-callout is-warn" data-testid="update-active-tasks-warn">
                     <AlertTriangle size={15} className="aa-upd-callout-ic" aria-hidden />
                     <span>
@@ -557,14 +970,14 @@ export function TopBarUpdateBadge({
             )}
 
             {/* Remind-only explanation & optional .deb helper */}
-            {!state.canInstallInApp && !hotOnlyUpdate && !isError && hasUnavailableReason && (
+            {!state.canInstallInApp && !hotOnlyUpdate && !serverOnlyUpdate && !isError && hasUnavailableReason && (
               <div className="aa-upd-callout">
                 <CheckCircle2 size={14} className="aa-upd-callout-ic" aria-hidden />
                 <span>{unavailableReasonText}</span>
               </div>
             )}
 
-            {!state.canInstallInApp && !hotOnlyUpdate && state.platformKey === 'linux-x64-deb' && debCurlCmd && (
+            {!state.canInstallInApp && !hotOnlyUpdate && !serverOnlyUpdate && state.platformKey === 'linux-x64-deb' && debCurlCmd && (
               <div className="aa-upd-cmd-row">
                 <code>{debCurlCmd}</code>
                 <Button size="sm" variant="ghost" icon={Copy} onClick={() => void onCopyDebCommand()}>
@@ -593,7 +1006,7 @@ export function TopBarUpdateBadge({
               <Button size="sm" variant="ghost" onClick={() => openUpdateDownload(true)}>
                 {t('update.action.openReleases')}
               </Button>
-              {!isDownloading && !isVerifying && !isInstalling && !isReady && (
+              {!serverOnlyUpdate && !isDownloading && !isVerifying && !isInstalling && !isReady && (
                 <Button
                   size="sm"
                   variant="ghost"
@@ -620,7 +1033,13 @@ export function TopBarUpdateBadge({
                 </Button>
               )}
 
-              {isReady && isAndroidApk && state.needsInstallPermission && (
+              {isReady && restartBlockedByServer && (
+                <Button size="sm" variant="primary" icon={Clock} disabled data-testid="update-waiting-server-btn">
+                  {t('update.action.waitingServer')}
+                </Button>
+              )}
+
+              {isReady && !restartBlockedByServer && isAndroidApk && state.needsInstallPermission && (
                 <Button
                   size="sm"
                   variant="primary"
@@ -632,7 +1051,7 @@ export function TopBarUpdateBadge({
                 </Button>
               )}
 
-              {isReady && !isAndroidApk && activeTaskCount > 0 && !waitForIdle && (
+              {isReady && !restartBlockedByServer && !isAndroidApk && activeTaskCount > 0 && !waitForIdle && (
                 <>
                   <Button
                     size="sm"
@@ -655,13 +1074,13 @@ export function TopBarUpdateBadge({
                 </>
               )}
 
-              {isReady && !isAndroidApk && activeTaskCount > 0 && waitForIdle && (
+              {isReady && !restartBlockedByServer && !isAndroidApk && activeTaskCount > 0 && waitForIdle && (
                 <Button size="sm" variant="secondary" onClick={() => setInstallWhenIdle(false)}>
                   {t('update.action.cancelWait')}
                 </Button>
               )}
 
-              {isReady && ((isAndroidApk && !state.needsInstallPermission) || (!isAndroidApk && activeTaskCount === 0)) && (
+              {isReady && !restartBlockedByServer && ((isAndroidApk && !state.needsInstallPermission) || (!isAndroidApk && activeTaskCount === 0)) && (
                 <Button
                   size="sm"
                   variant="primary"
@@ -673,7 +1092,7 @@ export function TopBarUpdateBadge({
                 </Button>
               )}
 
-              {state.canInstallInApp && !hotBusy && (state.phase === 'available' || isError) && (
+              {state.canInstallInApp && !hotBusy && !serverOnlyUpdate && (state.phase === 'available' || isError) && (
                 <>
                   {!isError && (
                     <Button
@@ -692,14 +1111,38 @@ export function TopBarUpdateBadge({
                     variant="primary"
                     icon={isError ? RefreshCw : Download}
                     data-testid="update-download-btn"
-                    onClick={() => void downloadAppUpdate()}
+                    onClick={() => void downloadAppUpdateWithServer({ includeServer: includeServerUpgrade })}
                   >
-                    {t(isError ? 'update.action.retry' : 'update.action.downloadInstall')}
+                    {t(
+                      isError
+                        ? 'update.action.retry'
+                        : willUpgradeServerWithAction
+                          ? 'update.action.downloadInstallWithServer'
+                          : 'update.action.downloadInstall',
+                    )}
                   </Button>
                 </>
               )}
 
-              {!state.canInstallInApp && !hotOnlyUpdate && !hotBusy && !isDownloading && !isVerifying && !isInstalling && (
+              {serverOnlyUpdate && !serverBusy && !serverNeedsAction && !isDownloading && !isVerifying && !isInstalling && (
+                <Button
+                  size="sm"
+                  variant="primary"
+                  icon={ServerCog}
+                  data-testid="update-server-only-btn"
+                  onClick={() => {
+                    if (!serverSummary.canAutoSsh) {
+                      openServerSshModal()
+                    } else {
+                      void runAutoServerUpgrade()
+                    }
+                  }}
+                >
+                  {t('update.action.upgradeServerNow')}
+                </Button>
+              )}
+
+              {!state.canInstallInApp && !hotOnlyUpdate && !serverOnlyUpdate && !hotBusy && !isDownloading && !isVerifying && !isInstalling && (
                 <>
                   <Button
                     size="sm"
@@ -726,6 +1169,13 @@ export function TopBarUpdateBadge({
           </div>
         </div>,
         document.body,
+      )}
+
+      {isElectron && window.aaUpdater && (
+        <ServerUpgradeModal
+          open={serverModalOpen}
+          onClose={() => setServerModalOpen(false)}
+        />
       )}
     </>
   )

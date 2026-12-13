@@ -56,7 +56,7 @@ import { QuickApiModal } from './QuickApiModal'
 import { SetupAgentModal } from './SetupAgentModal'
 import { ServerUpgradeModal } from '../../features/update/ServerUpgradeModal'
 import { useAppUpdate } from '../../features/update/useAppUpdate'
-import { isNewerVersion, parseSemver } from '../../features/update/updateModel'
+import { isNewerVersion, parseSemver, resolveEffectiveServerVersion } from '../../features/update/updateModel'
 import { getAppVersion } from '../../lib/appVersion'
 import { getPrefs, setPrefs } from './prefs'
 import { resolveMobileFallbackUrl, validateMobileTargetUrl } from './MobileOnboarding'
@@ -117,8 +117,9 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
   const [agentModalMode, setAgentModalMode] = useState<BootstrapAgentMode>('manage-server')
   const [agentEngine, setAgentEngine] = useState<'api' | 'cli'>('api')
   const [agentCliId, setAgentCliId] = useState<'claude' | 'codex'>('claude')
-  const { state: updateState } = useAppUpdate()
+  const { state: updateState, serverSummary } = useAppUpdate()
   const [remoteServerVersion, setRemoteServerVersion] = useState<string | null>(null)
+  const effectiveRemoteServerVersion = resolveEffectiveServerVersion(serverSummary) ?? remoteServerVersion
 
   const abort = useRef<AbortController | null>(null)
 
@@ -679,7 +680,7 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
 
           {desktop && window.aaUpdater && desktopMode !== 'local' && (() => {
             const latestServerVer = updateState.serverManifest?.version || updateState.latestVersion || null
-            const validRemoteVer = remoteServerVersion && parseSemver(remoteServerVersion) ? remoteServerVersion : null
+            const validRemoteVer = effectiveRemoteServerVersion && parseSemver(effectiveRemoteServerVersion) ? effectiveRemoteServerVersion : null
             const validLatestVer = latestServerVer && parseSemver(latestServerVer) ? latestServerVer : null
             const serverOutdated = Boolean(validRemoteVer && validLatestVer && isNewerVersion(validLatestVer, validRemoteVer))
             const serverUpToDate = Boolean(validRemoteVer && validLatestVer && !serverOutdated)
@@ -696,17 +697,17 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
                   <div className="row gap-2 wrap" style={{ alignItems: 'center' }}>
                     <strong>{t('serverUpgrade.card.title')}</strong>
                     {serverOutdated && latestServerVer && (
-                      <Pill tone="accent">v{remoteServerVersion} → v{latestServerVer}</Pill>
+                      <Pill tone="accent">v{effectiveRemoteServerVersion} → v{latestServerVer}</Pill>
                     )}
-                    {serverUpToDate && remoteServerVersion && (
-                      <Pill tone="ok">v{remoteServerVersion}</Pill>
+                    {serverUpToDate && effectiveRemoteServerVersion && (
+                      <Pill tone="ok">v{effectiveRemoteServerVersion}</Pill>
                     )}
                   </div>
                   <span className="settings-hint">
-                    {serverOutdated && latestServerVer && remoteServerVersion
-                      ? t('serverUpgrade.card.versionOutdated', { current: remoteServerVersion, latest: latestServerVer })
-                      : serverUpToDate && remoteServerVersion
-                        ? t('serverUpgrade.card.versionUpToDate', { current: remoteServerVersion })
+                    {serverOutdated && latestServerVer && effectiveRemoteServerVersion
+                      ? t('serverUpgrade.card.versionOutdated', { current: effectiveRemoteServerVersion, latest: latestServerVer })
+                      : serverUpToDate && effectiveRemoteServerVersion
+                        ? t('serverUpgrade.card.versionUpToDate', { current: effectiveRemoteServerVersion })
                         : t('serverUpgrade.card.sub')}
                   </span>
                 </div>

@@ -148,6 +148,8 @@ export default {
   "live.err.fork.busy": "该智能体正在执行当前回合，请等待完成后再分叉",
   "live.err.fork.notPersisted": "该会话还没有可分叉的对话记录，请先发送一条消息",
   "live.err.fork.empty": "当前会话记录暂无法分叉，请稍后重试",
+  "live.err.fork.historicalUnsupported": "该 Agent 暂不支持从历史节点分叉，请在最新已完成轮次分叉",
+  "live.err.fork.pointUnresolved": "未能定位所选轮次的历史记录，已取消分叉以避免带入后续轮次",
   "live.err.turnActive.generic": "当前轮次运行中，结束后才能修改会话配置",
   "live.err.turnActive.field": "当前轮次运行中，结束后才能修改{field}",
   "live.err.turnActive.field.permissionMode": "权限",

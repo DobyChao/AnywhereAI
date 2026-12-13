@@ -1,6 +1,6 @@
 /** Settings > About: real runtime version, software update checker/installer, hub URL, device ID, and open-source notices. */
 import { useEffect, useState } from 'react'
-import { ArrowUpCircle, CheckCircle2, Copy, Download, ExternalLink, FolderOpen, RefreshCw, RotateCcw, Sparkles, Terminal, Trash2 } from 'lucide-react'
+import { AlertTriangle, ArrowUpCircle, CheckCircle2, Copy, Download, ExternalLink, FolderOpen, RefreshCw, RotateCcw, ServerCog, ShieldCheck, Sparkles, Terminal, Trash2 } from 'lucide-react'
 import { Button, Card, Pill, Switch } from '../../ui'
 import { useLang, useT } from '../../lib/i18n'
 import { useHub } from '../../lib/api'
@@ -16,26 +16,32 @@ import {
 } from '../../lib/diagnostics'
 import { LICENSES } from './data'
 import {
-  applyWebHotUpdate,
+  applyWebHotUpdateWithServer,
   cancelAppUpdateDownload,
+  cancelAutoServerUpgrade,
   cancelWebHotUpdate,
   checkForUpdates,
-  downloadAppUpdate,
+  dismissServerAutoError,
+  downloadAppUpdateWithServer,
   installAndRestartUpdate,
   openAndroidInstallPermission,
   openUpdateDownload,
+  reloadStagedWebBundle,
+  retryOrForceAutoServerUpgrade,
   rollbackWebHotUpdate,
+  runAutoServerUpgrade,
   setUpdateMirrorPrefix,
   useAppUpdate,
 } from '../../features/update/useAppUpdate'
-import { formatBytes, formatSpeed, hasVisibleUpdateBadge, isNewerVersion } from '../../features/update/updateModel'
+import { ServerUpgradeModal } from '../../features/update/ServerUpgradeModal'
+import { deriveCombinedUpdateStatus, formatBytes, formatSpeed } from '../../features/update/updateModel'
 
 export function About() {
   const t = useT()
   const lang = useLang()
   const hub = useHub()
   const { toast } = useStore()
-  const { state, isElectron } = useAppUpdate()
+  const { state, serverSummary, isElectron } = useAppUpdate()
   const [deviceId, setDeviceId] = useState<string | null>(null)
   const [mode, setMode] = useState<'local' | 'remote' | null>(null)
   const [serverUrl, setServerUrl] = useState<string | null>(null)
@@ -44,6 +50,7 @@ export function About() {
   const [clientErrorCount, setClientErrorCount] = useState(() => getRecentClientErrors().length)
   const [copyingDiag, setCopyingDiag] = useState(false)
   const [togglingVerbose, setTogglingVerbose] = useState(false)
+  const [serverModalOpen, setServerModalOpen] = useState(false)
 
   useEffect(() => {
     setMirrorInput(state.mirrorPrefix || '')
@@ -84,18 +91,38 @@ export function About() {
     : t('settings.about.runtime.web')
   const hubAddress = hub ? (serverUrl || hub.url || window.location.origin) : null
 
-  const updateAvailable = hasVisibleUpdateBadge(state)
+  const combined = deriveCombinedUpdateStatus(state, serverSummary)
   const checking = state.phase === 'checking'
   const downloading = state.phase === 'downloading'
   const verifying = state.phase === 'verifying'
   const downloaded = state.phase === 'downloaded'
   const installing = state.phase === 'installing'
   const webHot = state.webHotUpdate || null
-  const hotAvailable = Boolean(webHot?.available)
-  const hotBusy = webHot?.phase === 'downloading' || webHot?.phase === 'verifying' || webHot?.phase === 'applying'
+  const {
+    hotAvailable,
+    hotStaged,
+    hotBusy,
+    nativeHasNewer,
+    restartBlockedByServer,
+    serverOutdated,
+    serverOfferLinked,
+    serverBusy,
+    serverNeedsAction,
+    serverDone,
+    effectiveServerVersion,
+    latestServerVersion,
+  } = combined
+  const clientUpdateAvailable = nativeHasNewer || hotAvailable || hotStaged
+  const isRemoteDesktop = Boolean(isElectron && serverSummary.mode === 'remote' && serverSummary.connected)
+  const serverAuto = serverSummary.autoState
   const hotError = webHot?.phase === 'error' ? webHot.error : null
-  const nativeHasNewer = Boolean(state.latestVersion && isNewerVersion(state.latestVersion, state.currentVersion))
-  const badgeTargetVersion = nativeHasNewer ? state.latestVersion : (hotAvailable ? webHot?.availableVersion : null)
+  const badgeTargetVersion = nativeHasNewer ? state.latestVersion : (hotAvailable ? webHot?.availableVersion : hotStaged ? (webHot?.stagedVersion ?? webHot?.activeWebVersion) : null)
+  const formatServerErr = (code?: string): string => {
+    if (!code) return t('serverUpgrade.err.generic')
+    const key = `serverUpgrade.err.${code}`
+    const translated = t(key)
+    return translated === key ? t('serverUpgrade.err.generic') : translated
+  }
   const readyLabel = state.installKind === 'installer'
     ? t('update.action.launchInstaller')
     : state.installKind === 'apk'
@@ -210,9 +237,9 @@ export function About() {
                 {' '}
               </>
             )}
-            {updateAvailable && badgeTargetVersion
+            {clientUpdateAvailable && badgeTargetVersion
               ? <Pill tone={downloaded ? 'ok' : 'accent'}>{t('update.availableHint', { version: badgeTargetVersion })}</Pill>
-              : state.phase === 'up-to-date' && !hotAvailable
+              : state.phase === 'up-to-date' && !hotAvailable && !hotStaged
                 ? <Pill tone="ok">{t('update.devices.upToDate')}</Pill>
                 : null}
           </dd>
@@ -258,13 +285,18 @@ export function About() {
                 {t('update.action.cancel')}
               </Button>
             )}
-            {hotAvailable && !hotBusy && !downloading && !verifying && !installing && (
-              <Button size="sm" variant="primary" icon={Sparkles} onClick={() => void applyWebHotUpdate()}>
+            {hotAvailable && !hotBusy && !hotStaged && !downloading && !verifying && !installing && (
+              <Button size="sm" variant="primary" icon={Sparkles} disabled={combined.serverBusy} onClick={() => void applyWebHotUpdateWithServer()}>
                 {t('update.action.hotReloadShort')}
               </Button>
             )}
+            {hotStaged && !hotBusy && !combined.serverBusy && (
+              <Button size="sm" variant="primary" icon={RotateCcw} onClick={() => void reloadStagedWebBundle()}>
+                {t('update.action.hotReloadOnly')}
+              </Button>
+            )}
             {state.canInstallInApp && !hotBusy && (state.phase === 'available' || state.phase === 'error') && (
-              <Button size="sm" variant={hotAvailable ? 'secondary' : 'primary'} icon={state.phase === 'error' ? RefreshCw : Download} onClick={() => void downloadAppUpdate()}>
+              <Button size="sm" variant={hotAvailable ? 'secondary' : 'primary'} icon={state.phase === 'error' ? RefreshCw : Download} onClick={() => void downloadAppUpdateWithServer()}>
                 {t(state.phase === 'error' ? 'update.action.retry' : 'update.action.downloadInstall')}
               </Button>
             )}
@@ -274,11 +306,11 @@ export function About() {
               </Button>
             )}
             {downloaded && !(state.installKind === 'apk' && state.needsInstallPermission) && (
-              <Button size="sm" variant="primary" icon={RotateCcw} onClick={() => void installAndRestartUpdate()}>
-                {readyLabel}
+              <Button size="sm" variant="primary" icon={RotateCcw} disabled={restartBlockedByServer} onClick={() => void installAndRestartUpdate()}>
+                {restartBlockedByServer ? t('update.action.waitingServer') : readyLabel}
               </Button>
             )}
-            {!state.canInstallInApp && updateAvailable && !hotAvailable && (
+            {!state.canInstallInApp && clientUpdateAvailable && !hotAvailable && !hotStaged && (
               <Button size="sm" variant="primary" icon={ExternalLink} onClick={() => openUpdateDownload(false)}>
                 {t('update.action.openDownload')}
               </Button>
@@ -342,11 +374,134 @@ export function About() {
           </div>
         )}
 
-        {state.phase === 'up-to-date' && !hotAvailable && (
+        {state.phase === 'up-to-date' && !hotAvailable && !hotStaged && (
           <p className="settings-hint" style={{ margin: '8px 0 0', display: 'flex', alignItems: 'center', gap: 6 }}>
             <CheckCircle2 size={14} aria-hidden />
             <span>{t('update.upToDate', { version: state.currentVersion })}</span>
           </p>
+        )}
+
+        {isRemoteDesktop && (serverBusy || serverNeedsAction || serverDone || serverOutdated || serverOfferLinked) && (
+          <div style={{ marginTop: 10 }}>
+            {serverBusy && (
+              <div className="aa-upd-progress-card">
+                <div className="aa-upd-progress-top">
+                  <span>
+                    {serverAuto.phase === 'inspecting'
+                      ? t('update.server.inspecting')
+                      : t('update.server.upgrading', {
+                          step: serverAuto.progress?.phase
+                            ? (t(`serverUpgrade.step.${serverAuto.progress.phase}`) === `serverUpgrade.step.${serverAuto.progress.phase}`
+                                ? serverAuto.progress.message
+                                : t(`serverUpgrade.step.${serverAuto.progress.phase}`))
+                            : t('serverUpgrade.step.preflight'),
+                        })}
+                  </span>
+                  <div className="row gap-2" style={{ alignItems: 'center', flexShrink: 0 }}>
+                    {serverAuto.progress && serverAuto.progress.percent > 0 && <span>{serverAuto.progress.percent}%</span>}
+                    <Button size="sm" variant="ghost" onClick={() => void cancelAutoServerUpgrade()}>
+                      {t('serverUpgrade.action.cancel')}
+                    </Button>
+                  </div>
+                </div>
+                <div className="aa-upd-bar-track">
+                  <div
+                    className={serverAuto.phase === 'upgrading' && serverAuto.progress && serverAuto.progress.percent > 0 ? 'aa-upd-bar-fill' : 'aa-upd-bar-fill is-indeterminate'}
+                    style={serverAuto.phase === 'upgrading' && serverAuto.progress && serverAuto.progress.percent > 0
+                      ? { width: `${Math.max(4, serverAuto.progress.percent)}%` }
+                      : undefined}
+                  />
+                </div>
+              </div>
+            )}
+
+            {serverDone && (
+              <div className="aa-upd-callout is-safe">
+                <ShieldCheck size={15} className="aa-upd-callout-ic" aria-hidden />
+                <span>
+                  {serverAuto.alreadyUpToDate
+                    ? t('update.server.alreadyUpToDate', { version: serverAuto.toVersion || effectiveServerVersion || latestServerVersion || '' })
+                    : t('update.server.upgradedInline', { to: serverAuto.toVersion || latestServerVersion || '' })}
+                </span>
+              </div>
+            )}
+
+            {serverAuto.phase === 'needs_auth' && (
+              <div className="aa-upd-callout is-warn">
+                <AlertTriangle size={15} className="aa-upd-callout-ic" aria-hidden />
+                <div className="stack gap-1" style={{ flex: 1 }}>
+                  <span>{t('update.server.needsAuthBanner')}</span>
+                  <div className="aa-upd-inline-actions">
+                    <Button size="sm" variant="primary" icon={ServerCog} onClick={() => setServerModalOpen(true)}>
+                      {t('update.action.configureSshUpgrade')}
+                    </Button>
+                    <Button size="sm" variant="ghost" onClick={() => void dismissServerAutoError({ uncheckServer: true })}>
+                      {t('update.action.skipServerNow')}
+                    </Button>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {serverAuto.phase === 'needs_force' && (
+              <div className="aa-upd-callout is-warn">
+                <AlertTriangle size={15} className="aa-upd-callout-ic" aria-hidden />
+                <div className="stack gap-1" style={{ flex: 1 }}>
+                  <span>{t('update.server.needsForceBanner', { n: serverAuto.activeSessionsCount || 1 })}</span>
+                  <div className="aa-upd-inline-actions">
+                    <Button size="sm" variant="primary" icon={ServerCog} onClick={() => void retryOrForceAutoServerUpgrade({ force: true })}>
+                      {t('update.action.forceServerUpgrade')}
+                    </Button>
+                    <Button size="sm" variant="ghost" onClick={() => setServerModalOpen(true)}>
+                      {t('update.action.openServerDetails')}
+                    </Button>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {serverAuto.phase === 'error' && (
+              <div className="aa-upd-callout is-err" role="alert">
+                <AlertTriangle size={15} className="aa-upd-callout-ic" aria-hidden />
+                <div className="stack gap-1" style={{ flex: 1 }}>
+                  <span>{formatServerErr(serverAuto.error?.code || serverAuto.result?.code)}</span>
+                  <div className="aa-upd-inline-actions">
+                    <Button size="sm" variant="secondary" icon={RefreshCw} onClick={() => void retryOrForceAutoServerUpgrade()}>
+                      {t('update.action.retryServerUpgrade')}
+                    </Button>
+                    <Button size="sm" variant="ghost" onClick={() => setServerModalOpen(true)}>
+                      {t('update.action.openServerDetails')}
+                    </Button>
+                    <Button size="sm" variant="ghost" onClick={() => void dismissServerAutoError({ uncheckServer: true })}>
+                      {t('update.action.skipServerNow')}
+                    </Button>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {!serverBusy && !serverNeedsAction && !serverDone && serverOutdated && effectiveServerVersion && latestServerVersion && (
+              <div className="aa-upd-callout">
+                <ServerCog size={15} className="aa-upd-callout-ic" aria-hidden />
+                <div className="stack gap-1" style={{ flex: 1 }}>
+                  <span>{t('update.server.onlySummary', { from: effectiveServerVersion, to: latestServerVersion })}</span>
+                  <div className="aa-upd-inline-actions">
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      icon={ServerCog}
+                      onClick={() => {
+                        if (serverSummary.canAutoSsh) void runAutoServerUpgrade()
+                        else setServerModalOpen(true)
+                      }}
+                    >
+                      {t('update.action.upgradeServerNow')}
+                    </Button>
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
         )}
 
         {state.phase === 'error' && state.error && (
@@ -500,6 +655,13 @@ export function About() {
         <h3>{t('settings.about.licenses')}</h3>
         <ul className="settings-licenses">{LICENSES.map((l) => <li key={l}>{l}</li>)}</ul>
       </Card>
+
+      {isElectron && window.aaUpdater && (
+        <ServerUpgradeModal
+          open={serverModalOpen}
+          onClose={() => setServerModalOpen(false)}
+        />
+      )}
     </div>
   )
 }

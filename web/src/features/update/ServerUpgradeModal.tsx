@@ -1,8 +1,15 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { AlertTriangle, ArrowUpCircle, CheckCircle2, FolderKey, RefreshCw, RotateCcw, ServerCog, ShieldCheck } from 'lucide-react'
 import { Button, Overlay, Pill, cx } from '../../ui'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
+import { extractHostnameSafe, isServerUpgradeBusy, managedServerMatchesUrl } from './updateModel'
+import {
+  completePendingHotReloadIfArmed,
+  onManualServerUpgradeCompleted,
+  reloadStagedWebBundle,
+  useAppUpdate,
+} from './useAppUpdate'
 import type {
   ServerInspectResult,
   ServerUpgradeContext,
@@ -22,8 +29,10 @@ export interface ServerUpgradeModalProps {
 export function ServerUpgradeModal({ open, onClose, onUpgraded }: ServerUpgradeModalProps) {
   const t = useT()
   const { toast } = useStore()
+  const { state: appUpdateState, serverSummary, pendingHotReloadAfterServer } = useAppUpdate()
   const bridge = window.aaUpdater
 
+  const lastHydratedServerUrlRef = useRef<string | null>(null)
   const [ctx, setCtx] = useState<ServerUpgradeContext | null>(null)
   const [authMode, setAuthMode] = useState<AuthMode>('keyFile')
   const [host, setHost] = useState('')
@@ -46,7 +55,8 @@ export function ServerUpgradeModal({ open, onClose, onUpgraded }: ServerUpgradeM
   const [logLines, setLogLines] = useState<string[]>([])
   const [result, setResult] = useState<ServerUpgradeResult | null>(null)
 
-  // Hydrate saved non-sensitive SSH coordinates from setup when opening modal
+  // Hydrate saved non-sensitive SSH coordinates from setup when opening modal.
+  // Safety invariant: only prefill from `managedServer` when it matches the currently connected `serverUrl`.
   useEffect(() => {
     if (!open || !bridge) return
     let alive = true
@@ -57,7 +67,18 @@ export function ServerUpgradeModal({ open, onClose, onUpgraded }: ServerUpgradeM
       if (!alive || !r.ok) return
       const v = r.value
       setCtx(v)
-      const ms = v.managedServer
+      const serverChanged = Boolean(lastHydratedServerUrlRef.current && v.serverUrl && lastHydratedServerUrlRef.current !== v.serverUrl)
+      lastHydratedServerUrlRef.current = v.serverUrl
+      if (serverChanged) {
+        setInspected(null)
+        setProgress(null)
+        setLogLines([])
+        setHost('')
+        setSshAlias('')
+      }
+      const ms = v.managedServer && managedServerMatchesUrl(v.managedServer, v.serverUrl, v.sshHosts)
+        ? v.managedServer
+        : null
       if (ms) {
         if (ms.authMode === 'alias' && ms.sshAlias) {
           setAuthMode('alias')
@@ -71,15 +92,25 @@ export function ServerUpgradeModal({ open, onClose, onUpgraded }: ServerUpgradeM
         if (ms.user) setUser(ms.user)
         if (ms.port) setPort(String(ms.port))
         if (ms.keyPath) setKeyPath(ms.keyPath)
-      } else if (v.serverUrl && !host) {
+      } else if (v.serverUrl && (serverChanged || !host)) {
         try {
           const parsed = new URL(v.serverUrl)
           if (parsed.hostname && parsed.hostname !== '127.0.0.1' && parsed.hostname !== 'localhost') {
-            setHost(parsed.hostname)
+            const want = extractHostnameSafe(parsed.hostname)
+            const matchedAlias = want
+              ? v.sshHosts.find((h) => extractHostnameSafe(h.hostName) === want || h.alias.trim().toLowerCase() === want)
+              : undefined
+            if (matchedAlias?.alias) {
+              setAuthMode('alias')
+              setSshAlias(matchedAlias.alias)
+            } else {
+              setAuthMode('keyFile')
+              setHost(parsed.hostname)
+            }
           }
         } catch { /* ignore */ }
       }
-      if (!ms?.keyPath && v.sshKeys.length > 0 && !keyPath) {
+      if (!ms?.keyPath && v.sshKeys.length > 0 && (serverChanged || !keyPath)) {
         setKeyPath(`~/.ssh/${v.sshKeys[0]}`)
       }
     }).catch(() => undefined)
@@ -178,6 +209,7 @@ export function ServerUpgradeModal({ open, onClose, onUpgraded }: ServerUpgradeM
           setInspected((prev) => prev
             ? { ...prev, currentVersion: res.value.toVersion || prev.latestVersion, updateAvailable: false, alreadyUpToDate: true }
             : prev)
+          void onManualServerUpgradeCompleted(res.value.toVersion || inspected.latestVersion)
           onUpgraded?.()
         }
       } else {
@@ -208,6 +240,20 @@ export function ServerUpgradeModal({ open, onClose, onUpgraded }: ServerUpgradeM
     return translated === key ? t('serverUpgrade.err.generic') : translated
   }
 
+  const bgUpgrading = !upgrading && Boolean(ctx?.upgrading || isServerUpgradeBusy(serverSummary.autoState))
+  const hasStagedHotReload = Boolean(
+    appUpdateState.webHotUpdate?.phase === 'staged' || appUpdateState.webHotUpdate?.pendingReload || pendingHotReloadAfterServer,
+  )
+
+  const handleClose = () => {
+    if (upgrading) return
+    const shouldFinishHotReload = Boolean(result?.ok && pendingHotReloadAfterServer)
+    onClose()
+    if (shouldFinishHotReload) {
+      void completePendingHotReloadIfArmed()
+    }
+  }
+
   const activeStepIdx = progress
     ? UPGRADE_STEPS.indexOf(progress.phase as (typeof UPGRADE_STEPS)[number])
     : -1
@@ -217,6 +263,7 @@ export function ServerUpgradeModal({ open, onClose, onUpgraded }: ServerUpgradeM
     && inspected.installed
     && inspected.latestVersion
     && !upgrading
+    && !bgUpgrading
     && inspected.updateAvailable
     && !inspected.alreadyUpToDate
     && (inspected.activeSessionsCount === 0 || forceActive),
@@ -225,12 +272,19 @@ export function ServerUpgradeModal({ open, onClose, onUpgraded }: ServerUpgradeM
   return (
     <Overlay
       open={open}
-      onClose={() => { if (!upgrading) onClose() }}
+      onClose={handleClose}
       title={t('serverUpgrade.modal.title')}
       wide
     >
       <div className="stack gap-4" data-testid="server-upgrade-modal">
         <p className="settings-hint" style={{ margin: 0 }}>{t('serverUpgrade.modal.lead')}</p>
+
+        {bgUpgrading && (
+          <div className="aa-upd-callout is-warn" data-testid="server-upgrade-bg-busy">
+            <AlertTriangle size={15} className="aa-upd-callout-ic" aria-hidden />
+            <span>{t('serverUpgrade.status.bgUpgrading')}</span>
+          </div>
+        )}
 
         {/* SSH Connection Form */}
         <div className="stack gap-3" style={{ padding: '12px 14px', borderRadius: 10, background: 'var(--surface-2)', border: '1px solid var(--line)' }}>
@@ -381,7 +435,7 @@ export function ServerUpgradeModal({ open, onClose, onUpgraded }: ServerUpgradeM
               size="sm"
               variant="secondary"
               icon={RefreshCw}
-              disabled={!canConnectSsh || inspectBusy || upgrading}
+              disabled={!canConnectSsh || inspectBusy || upgrading || bgUpgrading}
               data-testid="server-upgrade-inspect-btn"
               onClick={() => void runInspect()}
             >
@@ -548,8 +602,22 @@ export function ServerUpgradeModal({ open, onClose, onUpgraded }: ServerUpgradeM
                 {t('serverUpgrade.action.cancel')}
               </Button>
             ) : (
-              <Button size="sm" variant="ghost" onClick={onClose}>
+              <Button size="sm" variant="ghost" onClick={handleClose}>
                 {t('serverUpgrade.action.close')}
+              </Button>
+            )}
+            {result?.ok && hasStagedHotReload && (
+              <Button
+                size="sm"
+                variant="primary"
+                icon={RotateCcw}
+                data-testid="server-upgrade-reload-ui-btn"
+                onClick={() => {
+                  onClose()
+                  void reloadStagedWebBundle()
+                }}
+              >
+                {t('serverUpgrade.action.reloadUi')}
               </Button>
             )}
             {inspected && inspected.installed && inspected.latestVersion && inspected.updateAvailable && !inspected.alreadyUpToDate && !result?.ok && (

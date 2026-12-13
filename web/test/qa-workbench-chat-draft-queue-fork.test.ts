@@ -415,3 +415,40 @@ test('QueueDock commits edited text on steer, uses Save button while editing, an
   assert.equal(res.afterCommitSameRevPrompt, 0, 'rollback + rev=0 empty queue must clear optimistic item')
   assert.equal(res.truncatedEditable, false, 'truncated >40k-char or legacy >200-char items must disable inline edit rather than corrupting text')
 })
+
+test('errText renders localized messages for E_FORK_UNSUPPORTED historical_fork_unsupported and fork_point_unresolved reasons', async () => {
+  const mod = await loadInlineTsx<{
+    check: () => {
+      zhHist: string
+      zhUnresolved: string
+      zhFallback: string
+      enHist: string
+      enUnresolved: string
+      enFallback: string
+    }
+  }>(`
+    import { errText } from './src/features/live/errors'
+    import zhLive from './src/i18n/zh/live'
+    import enLive from './src/i18n/en/live'
+    const makeT = (dict: Record<string, string>) => (k: string) => dict[k] ?? k
+    const tZh = makeT(zhLive)
+    const tEn = makeT(enLive)
+    export function check() {
+      return {
+        zhHist: errText(tZh, 'E_FORK_UNSUPPORTED', { reason: 'historical_fork_unsupported' }),
+        zhUnresolved: errText(tZh, 'E_FORK_UNSUPPORTED', { reason: 'fork_point_unresolved' }),
+        zhFallback: errText(tZh, 'E_FORK_UNSUPPORTED', {}),
+        enHist: errText(tEn, 'E_FORK_UNSUPPORTED', { reason: 'historical_fork_unsupported' }),
+        enUnresolved: errText(tEn, 'E_FORK_UNSUPPORTED', { reason: 'fork_point_unresolved' }),
+        enFallback: errText(tEn, 'E_FORK_UNSUPPORTED', {}),
+      }
+    }
+  `)
+  const res = mod.check()
+  assert.equal(res.zhHist.includes('最新一轮') || res.zhHist.includes('历史节点'), true)
+  assert.equal(res.zhUnresolved.includes('定位') || res.zhUnresolved.includes('节点'), true)
+  assert.notEqual(res.zhFallback, res.zhHist)
+  assert.match(res.enHist, /latest|earlier|historical/i)
+  assert.match(res.enUnresolved, /locate|resolve|selected/i)
+  assert.notEqual(res.enFallback, res.enHist)
+})

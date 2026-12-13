@@ -148,6 +148,8 @@ export default {
   "live.err.fork.busy": "This agent is still finishing the current turn — try forking again once it finishes",
   "live.err.fork.notPersisted": "No persisted conversation to fork yet — send a message first",
   "live.err.fork.empty": "This session transcript cannot be forked yet — try again shortly",
+  "live.err.fork.historicalUnsupported": "This agent only supports forking from the latest completed turn",
+  "live.err.fork.pointUnresolved": "Could not locate the selected turn in the agent history — cancelled to avoid leaking later turns",
   "live.err.turnActive.generic": "Finish the active turn before changing session settings",
   "live.err.turnActive.field": "Finish the active turn before changing {field}",
   "live.err.turnActive.field.permissionMode": "permissions",

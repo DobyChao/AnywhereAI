@@ -23,6 +23,7 @@ export type WebHotUpdatePhase =
   | 'available'
   | 'downloading'
   | 'verifying'
+  | 'staged'
   | 'applying'
   | 'applied'
   | 'rolled-back'
@@ -32,8 +33,10 @@ export interface WebHotUpdateState {
   phase: WebHotUpdatePhase
   nativeVersion: string
   activeWebVersion: string
+  stagedVersion?: string | null
   usingHotBundle: boolean
   pendingConfirm: boolean
+  pendingReload?: boolean
   available: boolean
   availableVersion: string | null
   minNativeVersion: string | null
@@ -121,6 +124,57 @@ export interface UpdaterState {
   webHotUpdate?: WebHotUpdateState | null
 }
 
+export type ServerAutoUpgradePhase =
+  | 'idle'
+  | 'inspecting'
+  | 'upgrading'
+  | 'done'
+  | 'needs_auth'
+  | 'needs_force'
+  | 'error'
+
+export interface ServerAutoUpgradeState {
+  phase: ServerAutoUpgradePhase
+  fromVersion: string | null
+  toVersion: string | null
+  target: string | null
+  progress: ServerUpgradeProgressEvent | null
+  result: ServerUpgradeResult | null
+  error: UpdateError | null
+  activeSessionsCount: number
+  alreadyUpToDate: boolean
+  updatedAt: number | null
+}
+
+export interface ServerAutoUpgradeOutcome {
+  ok: boolean
+  skipped?: boolean
+  reason?: string
+  canceled?: boolean
+  inProgress?: boolean
+  alreadyUpToDate?: boolean
+  needsAuth?: boolean
+  needsForce?: boolean
+  activeSessionsCount?: number
+  fromVersion?: string | null
+  toVersion?: string | null
+  code?: string
+  result?: ServerUpgradeResult | null
+  state?: ServerAutoUpgradeState
+}
+
+export interface RemoteServerUpdateSummary {
+  mode: 'local' | 'remote' | null
+  connected: boolean
+  serverUrl: string | null
+  currentVersion: string | null
+  latestVersion: string | null
+  canAutoSsh: boolean
+  autoSshLabel: string | null
+  autoSshReason: string | null
+  autoState: ServerAutoUpgradeState
+}
+
 export interface ServerUpgradeContext {
   mode: 'local' | 'remote' | null
   connected: boolean
@@ -139,6 +193,10 @@ export interface ServerUpgradeContext {
   latestServerRelease: ServerReleaseManifest | null
   latestVersion: string | null
   upgrading: boolean
+  canAutoSsh?: boolean
+  autoSshLabel?: string | null
+  autoSshReason?: string | null
+  autoState?: ServerAutoUpgradeState | null
 }
 
 export interface ServerInspectResult {
@@ -208,7 +266,8 @@ export interface ElectronUpdaterBridge {
   cancelDownload(): Promise<UpdaterIpcResult<UpdaterState>>
   installAndRestart(): Promise<UpdaterIpcResult<UpdaterState>>
   setMirrorPrefix?(mirrorPrefix: string): Promise<UpdaterIpcResult<UpdaterState>>
-  applyWebHotUpdate?(opts?: { mirrorPrefix?: string }): Promise<UpdaterIpcResult<UpdaterState>>
+  applyWebHotUpdate?(opts?: { mirrorPrefix?: string; deferReload?: boolean }): Promise<UpdaterIpcResult<UpdaterState>>
+  reloadWebBundle?(): Promise<UpdaterIpcResult<UpdaterState>>
   cancelWebHotUpdate?(): Promise<UpdaterIpcResult<UpdaterState>>
   confirmWebBundle?(): Promise<UpdaterIpcResult<UpdaterState>>
   rollbackWebHotUpdate?(): Promise<UpdaterIpcResult<UpdaterState>>
@@ -219,8 +278,12 @@ export interface ElectronUpdaterBridge {
   getServerContext(): Promise<UpdaterIpcResult<ServerUpgradeContext>>
   inspectServer(input?: Record<string, unknown>): Promise<UpdaterIpcResult<ServerInspectResult>>
   upgradeServer(input: Record<string, unknown>): Promise<UpdaterIpcResult<ServerUpgradeResult>>
+  autoUpgradeServer?(input?: { force?: boolean; mirrorPrefix?: string }): Promise<UpdaterIpcResult<ServerAutoUpgradeOutcome>>
+  getServerAutoState?(): Promise<UpdaterIpcResult<ServerAutoUpgradeState>>
+  resetServerAutoState?(): Promise<UpdaterIpcResult<ServerAutoUpgradeState>>
   cancelServerUpgrade(): Promise<UpdaterIpcResult<{ canceled: boolean }>>
   onServerProgress(cb: (ev: ServerUpgradeProgressEvent) => void): () => void
+  onServerAutoState?(cb: (state: ServerAutoUpgradeState) => void): () => void
 }
 
 declare global {
@@ -525,8 +588,267 @@ export function formatSpeed(bytesPerSecond: number): string {
   return `${formatBytes(bytesPerSecond)}/s`
 }
 
+export function makeIdleServerAutoState(): ServerAutoUpgradeState {
+  return {
+    phase: 'idle',
+    fromVersion: null,
+    toVersion: null,
+    target: null,
+    progress: null,
+    result: null,
+    error: null,
+    activeSessionsCount: 0,
+    alreadyUpToDate: false,
+    updatedAt: null,
+  }
+}
+
+const NEEDS_AUTH_SERVER_ERROR_CODES = new Set([
+  'E_SSH_AUTH',
+  'E_SSH_SUDO',
+  'E_SSH_CONFIG_REQUIRED',
+  'E_SSH_KEY_MISSING',
+  'E_SSH_KEY_PERMS',
+  'E_SSH_KEY_FORMAT',
+  'E_SSH_KEY_UNREADABLE',
+  'E_SSH_PASSWORD_REQUIRED',
+])
+
+export function isNeedsAuthServerErrorCode(code: string | null | undefined): boolean {
+  return typeof code === 'string' && NEEDS_AUTH_SERVER_ERROR_CODES.has(code)
+}
+
+export function isLoopbackHostname(host: string | null | undefined): boolean {
+  const h = String(host ?? '').trim().replace(/^\[|\]$/g, '').toLowerCase()
+  return h === '127.0.0.1' || h === 'localhost' || h === '::1'
+}
+
+export function extractHostnameSafe(raw: string | null | undefined): string | null {
+  const s = String(raw ?? '').trim()
+  if (!s) return null
+  try {
+    let candidate = s
+    if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(candidate)) {
+      if (!candidate.startsWith('[') && (candidate.match(/:/g) || []).length >= 2 && !candidate.includes('/')) {
+        candidate = `https://[${candidate}]`
+      } else {
+        candidate = `https://${candidate}`
+      }
+    }
+    const h = new URL(candidate).hostname.replace(/^\[|\]$/g, '').trim().toLowerCase()
+    return h || null
+  } catch {
+    return null
+  }
+}
+
+export function managedServerMatchesUrl(
+  ms: ServerUpgradeContext['managedServer'],
+  serverUrl: string | null | undefined,
+  sshHosts: ServerUpgradeContext['sshHosts'] = [],
+): boolean {
+  const activeHost = extractHostnameSafe(serverUrl)
+  if (!ms || !activeHost || isLoopbackHostname(activeHost)) return false
+  const managedUrlHost = extractHostnameSafe(ms.url)
+  const managedHost = extractHostnameSafe(ms.host)
+  if (managedUrlHost && !isLoopbackHostname(managedUrlHost)) {
+    return managedUrlHost === activeHost
+  }
+  if (managedHost && !isLoopbackHostname(managedHost)) {
+    return managedHost === activeHost
+  }
+  if (ms.authMode === 'alias' && ms.sshAlias?.trim()) {
+    const aliasName = ms.sshAlias.trim().toLowerCase()
+    const entry = (Array.isArray(sshHosts) ? sshHosts : []).find(
+      (h) => h.alias.trim().toLowerCase() === aliasName,
+    )
+    return Boolean(entry && extractHostnameSafe(entry.hostName) === activeHost)
+  }
+  return false
+}
+
+export interface AutoSshCandidate {
+  ready: boolean
+  source: 'managed' | 'ssh-config' | null
+  reason: 'password_required' | 'no_ssh_config' | null
+  input: Record<string, unknown> | null
+  label: string | null
+}
+
+/**
+ * Pure mirror of main-process SSH target resolution (used as fallback when running
+ * a hot-updated Web UI inside an older native Electron shell that lacks `autoUpgradeServer`).
+ */
+export function resolveClientAutoSshCandidate(ctx: Pick<ServerUpgradeContext, 'managedServer' | 'serverUrl' | 'sshHosts'> | null | undefined): AutoSshCandidate {
+  const activeHost = extractHostnameSafe(ctx?.serverUrl)
+  if (!activeHost || isLoopbackHostname(activeHost)) {
+    return { ready: false, source: null, reason: 'no_ssh_config', input: null, label: null }
+  }
+  const hostsList = Array.isArray(ctx?.sshHosts) ? ctx.sshHosts : []
+  const ms = ctx?.managedServer || null
+
+  const findSshConfigMatch = (targetHost: string | null) => {
+    if (!targetHost) return null
+    const want = targetHost.trim().toLowerCase()
+    return (
+      hostsList.find((h) => extractHostnameSafe(h?.hostName) === want) ||
+      hostsList.find((h) => typeof h?.alias === 'string' && h.alias.trim().toLowerCase() === want) ||
+      null
+    )
+  }
+
+  const managedMatchesActive = managedServerMatchesUrl(ms, ctx?.serverUrl, hostsList)
+
+  if (managedMatchesActive && ms) {
+    if (ms.authMode === 'alias' && ms.sshAlias?.trim()) {
+      const alias = ms.sshAlias.trim()
+      return { ready: true, source: 'managed', reason: null, input: { authMode: 'alias', sshAlias: alias }, label: alias }
+    }
+    if ((ms.authMode === 'keyFile' || (!ms.authMode && ms.keyPath)) && ms.host?.trim() && ms.keyPath?.trim()) {
+      const host = ms.host.trim()
+      const user = ms.user?.trim() || 'root'
+      const port = ms.port && ms.port > 0 ? Math.floor(ms.port) : 22
+      return {
+        ready: true,
+        source: 'managed',
+        reason: null,
+        input: { authMode: 'keyFile', host, user, port, keyPath: ms.keyPath.trim() },
+        label: `${user}@${host}`,
+      }
+    }
+    const fallbackMatch = findSshConfigMatch(activeHost || extractHostnameSafe(ms.host))
+    if (fallbackMatch?.alias) {
+      const alias = fallbackMatch.alias.trim()
+      return { ready: true, source: 'ssh-config', reason: null, input: { authMode: 'alias', sshAlias: alias }, label: alias }
+    }
+    return {
+      ready: false,
+      source: 'managed',
+      reason: ms.authMode === 'password' ? 'password_required' : 'no_ssh_config',
+      input: null,
+      label: ms.host ? `${ms.user || 'root'}@${ms.host}` : activeHost,
+    }
+  }
+
+  const configMatch = findSshConfigMatch(activeHost)
+  if (configMatch?.alias) {
+    const alias = configMatch.alias.trim()
+    return { ready: true, source: 'ssh-config', reason: null, input: { authMode: 'alias', sshAlias: alias }, label: alias }
+  }
+
+  return { ready: false, source: null, reason: 'no_ssh_config', input: null, label: activeHost }
+}
+
+export function isServerUpgradeBusy(autoState: ServerAutoUpgradeState | null | undefined): boolean {
+  return autoState?.phase === 'inspecting' || autoState?.phase === 'upgrading'
+}
+
+export function resolveEffectiveServerVersion(server: RemoteServerUpdateSummary | null | undefined): string | null {
+  if (!server) return null
+  const isRemoteConnected = server.mode === 'remote' && server.connected
+  const doneVer = isRemoteConnected && server.autoState?.phase === 'done' ? server.autoState.toVersion : null
+  if (doneVer && parseSemver(doneVer)) {
+    if (!server.currentVersion || !parseSemver(server.currentVersion)) return doneVer
+    return compareSemver(doneVer, server.currentVersion) >= 0 ? doneVer : server.currentVersion
+  }
+  return server.currentVersion && parseSemver(server.currentVersion) ? server.currentVersion : null
+}
+
+export function isRemoteServerOutdated(
+  server: RemoteServerUpdateSummary | null | undefined,
+  latestReleaseVersion?: string | null,
+): boolean {
+  if (!server || server.mode !== 'remote' || !server.connected) return false
+  const target = server.latestVersion || latestReleaseVersion || null
+  const current = resolveEffectiveServerVersion(server)
+  if (!target || !current) return false
+  return isNewerVersion(target, current)
+}
+
+export function shouldOfferLinkedServerUpgrade(
+  server: RemoteServerUpdateSummary | null | undefined,
+  latestReleaseVersion?: string | null,
+): boolean {
+  if (!server || server.mode !== 'remote' || !server.connected) return false
+  const target = server.latestVersion || latestReleaseVersion || null
+  if (!target || !parseSemver(target)) return false
+  const effectiveCurrent = resolveEffectiveServerVersion(server)
+  if (effectiveCurrent) {
+    return isNewerVersion(target, effectiveCurrent)
+  }
+  // Connected remote server did not report a semver version (e.g. older server release): still offer linked SSH upgrade
+  // unless we already confirmed it's done in this session.
+  return server.autoState?.phase !== 'done'
+}
+
+export interface CombinedUpdateStatus {
+  nativeHasNewer: boolean
+  hotAvailable: boolean
+  hotStaged: boolean
+  hotBusy: boolean
+  latestServerVersion: string | null
+  effectiveServerVersion: string | null
+  serverOutdated: boolean
+  serverUpToDate: boolean
+  serverOfferLinked: boolean
+  serverBusy: boolean
+  serverNeedsAction: boolean
+  serverDone: boolean
+  serverOnlyUpdate: boolean
+  restartBlockedByServer: boolean
+}
+
+export function deriveCombinedUpdateStatus(
+  st: Pick<UpdaterState, 'phase' | 'latestVersion' | 'currentVersion' | 'webHotUpdate'> & {
+    serverManifest?: UpdaterState['serverManifest']
+  },
+  server?: RemoteServerUpdateSummary | null,
+): CombinedUpdateStatus {
+  const webHot = st.webHotUpdate || null
+  const nativeHasNewer = Boolean(st.latestVersion && isNewerVersion(st.latestVersion, st.currentVersion))
+  const hotAvailable = Boolean(webHot?.available)
+  const hotStaged = webHot?.phase === 'staged' || Boolean(webHot?.pendingReload)
+  const hotBusy = webHot?.phase === 'downloading' || webHot?.phase === 'verifying' || webHot?.phase === 'applying'
+  const isRemoteConnected = Boolean(server?.mode === 'remote' && server?.connected)
+  const latestServerVersion = server?.latestVersion || st.serverManifest?.version || st.latestVersion || null
+  const effectiveServerVersion = resolveEffectiveServerVersion(server)
+  const serverOutdated = isRemoteServerOutdated(server, latestServerVersion)
+  const serverUpToDate = Boolean(
+    isRemoteConnected &&
+      latestServerVersion &&
+      effectiveServerVersion &&
+      !isNewerVersion(latestServerVersion, effectiveServerVersion),
+  )
+  const serverOfferLinked = shouldOfferLinkedServerUpgrade(server, latestServerVersion)
+  const autoPhase = isRemoteConnected ? (server?.autoState?.phase ?? 'idle') : 'idle'
+  const serverBusy = isRemoteConnected && (autoPhase === 'inspecting' || autoPhase === 'upgrading')
+  const serverNeedsAction = isRemoteConnected && (autoPhase === 'needs_auth' || autoPhase === 'needs_force' || autoPhase === 'error')
+  const serverDone = isRemoteConnected && autoPhase === 'done' && !serverOutdated
+  const serverOnlyUpdate = !nativeHasNewer && !hotAvailable && !hotStaged && (serverOutdated || serverBusy || serverNeedsAction)
+
+  return {
+    nativeHasNewer,
+    hotAvailable,
+    hotStaged,
+    hotBusy,
+    latestServerVersion,
+    effectiveServerVersion,
+    serverOutdated,
+    serverUpToDate,
+    serverOfferLinked,
+    serverBusy,
+    serverNeedsAction,
+    serverDone,
+    serverOnlyUpdate,
+    restartBlockedByServer: serverBusy,
+  }
+}
+
 export function hasVisibleUpdateBadge(
-  st: Pick<UpdaterState, 'phase' | 'latestVersion' | 'currentVersion' | 'webHotUpdate'>,
+  st: Pick<UpdaterState, 'phase' | 'latestVersion' | 'currentVersion' | 'webHotUpdate'> & {
+    serverManifest?: UpdaterState['serverManifest']
+  },
+  server?: RemoteServerUpdateSummary | null,
 ): boolean {
   if (st.phase === 'downloading' || st.phase === 'verifying' || st.phase === 'downloaded' || st.phase === 'installing') {
     return true
@@ -535,12 +857,32 @@ export function hasVisibleUpdateBadge(
     st.webHotUpdate?.available ||
     st.webHotUpdate?.phase === 'downloading' ||
     st.webHotUpdate?.phase === 'verifying' ||
-    st.webHotUpdate?.phase === 'applying'
+    st.webHotUpdate?.phase === 'staged' ||
+    st.webHotUpdate?.phase === 'applying' ||
+    st.webHotUpdate?.pendingReload
   ) {
     return true
   }
   if (st.phase === 'available' || st.phase === 'error') {
-    return Boolean(st.latestVersion && isNewerVersion(st.latestVersion, st.currentVersion))
+    if (Boolean(st.latestVersion && isNewerVersion(st.latestVersion, st.currentVersion))) {
+      return true
+    }
+  }
+  if (server && server.mode === 'remote' && server.connected) {
+    const autoPhase = server.autoState?.phase ?? 'idle'
+    if (
+      autoPhase === 'inspecting' ||
+      autoPhase === 'upgrading' ||
+      autoPhase === 'needs_auth' ||
+      autoPhase === 'needs_force' ||
+      autoPhase === 'error'
+    ) {
+      return true
+    }
+    const latestServerVer = server.latestVersion || st.serverManifest?.version || st.latestVersion || null
+    if (isRemoteServerOutdated(server, latestServerVer)) {
+      return true
+    }
   }
   return false
 }
