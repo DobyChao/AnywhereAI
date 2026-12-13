@@ -40,7 +40,7 @@ export function isProjectBotRecord(bot: BotRecord | undefined, knownProjectBotId
   if (bot === undefined || bot === null) return false
   const id = str(bot.id)
   if (id !== undefined && knownProjectBotIds?.has(id) === true) return true
-  if (bot.brief === PROJECT_BOT_BRIEF || bot.role === PROJECT_BOT_ROLE) return true
+  if (bot.brief === PROJECT_BOT_BRIEF || bot.role === PROJECT_BOT_ROLE || bot.role === PROJECT_BOT_BRIEF) return true
   if (str(bot.projectId) !== undefined) return true
   if (typeof bot.instructions === 'string' && bot.instructions.includes(`职责：${PROJECT_BOT_BRIEF}`)) return true
   return false

@@ -72,6 +72,17 @@ export function stripContextEnvelopePrefix(text: string): string {
   return text.replace(PRE_TURN_CONTEXT_RE, '')
 }
 
+/** Split leading `[Anywhere Pre-Turn Context]...[/Anywhere Pre-Turn Context]` prefix from clean user body text. */
+export function splitContextEnvelopePrefix(text: string): { prefix: string; body: string } {
+  if (!text.startsWith('[Anywhere Pre-Turn Context]')) return { prefix: '', body: text }
+  const match = PRE_TURN_CONTEXT_RE.exec(text)
+  if (!match) return { prefix: '', body: text }
+  return {
+    prefix: match[0].trimEnd(),
+    body: text.slice(match[0].length),
+  }
+}
+
 export interface BotRuntimeClientOptions {
   /** Core Hub base URL, e.g. `http://127.0.0.1:4310`. */
   hubUrl: string

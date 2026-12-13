@@ -200,3 +200,183 @@ test('node.session.queue_steer handles steer success, steer_rejected, unsupporte
     await s.node.stop(); await s.hub.close(); rmSync(s.root, { recursive: true, force: true })
   }
 })
+
+test('queue_edit clears stale preview & preserves Pre-Turn Context; queue_steer applies atomic text; send returns inline queue', async () => {
+  const steerStub = makeStubAdapter({ canSteer: true, steerResult: true })
+  const noSteerStub = makeStubAdapter({ canSteer: false })
+  const s = await setup([
+    { id: 'steer-ok', adapter: steerStub.adapter },
+    { id: 'no-steer', adapter: noSteerStub.adapter },
+  ])
+  try {
+    // 1. Queued item with Hub-set explicit preview + [Anywhere Pre-Turn Context] prefix:
+    //    queue_edit must replace the stale preview AND preserve the Pre-Turn Context prefix on flush.
+    await s.hub.call('node.session.open', { agentId: 'no-steer', mode: 'new', cwd: s.work, writes: false, sessionId: 'QCTX1' })
+    await s.hub.call('node.session.send', { sessionId: 'QCTX1', inputId: U(50), text: 'turn 1', when: 'now' })
+    const prefix = '[Anywhere Pre-Turn Context]\nSub-agent handback summary\n[/Anywhere Pre-Turn Context]\n\n'
+    const sendRes = await s.hub.call('node.session.send', {
+      sessionId: 'QCTX1',
+      inputId: U(51),
+      text: `${prefix}old user message`,
+      preview: 'old user message',
+      origin: { kind: 'user' },
+      when: 'after_turn',
+    })
+    assert.equal(sendRes.landed, 'queue')
+    assert.equal(sendRes.queue?.items?.length, 1, 'node.session.send must return updated queue inline')
+    assert.equal(sendRes.queue.items[0].preview, 'old user message')
+
+    const longEditedBody = 'Updated body '.repeat(25) + 'END_MARKER'
+    const editRes = await s.hub.call('node.session.queue_edit', { sessionId: 'QCTX1', inputId: U(51), text: longEditedBody })
+    assert.equal(editRes.updated, true)
+    assert.equal(editRes.queue.items[0].preview, longEditedBody.slice(0, 200), 'stale explicit preview must be cleared on edit')
+    assert.equal(editRes.queue.items[0].text, longEditedBody, 'queueSnapshot must expose full text for >200-char user items')
+
+    noSteerStub.finishTurn()
+    await waitFor(() => noSteerStub.prompts.length === 2, 4000, 'flushed edited prompt with preserved context')
+    assert.equal(noSteerStub.prompts[1], `${prefix}${longEditedBody}`)
+
+    // 2. Atomic edit + steer on steer=true agent
+    await s.hub.call('node.session.open', { agentId: 'steer-ok', mode: 'new', cwd: s.work, writes: false, sessionId: 'QAT1' })
+    await s.hub.call('node.session.send', { sessionId: 'QAT1', inputId: U(60), text: 'turn 1', when: 'now' })
+    await s.hub.call('node.session.send', { sessionId: 'QAT1', inputId: U(61), text: 'stale queued', origin: { kind: 'user' }, when: 'after_turn' })
+    const atomicSteer = await s.hub.call('node.session.queue_steer', {
+      sessionId: 'QAT1',
+      inputId: U(61),
+      text: 'fresh atomic steer text',
+    })
+    assert.equal(atomicSteer.steered, true)
+    assert.equal(atomicSteer.landed, 'steer')
+    assert.deepEqual(steerStub.steers, ['fresh atomic steer text'])
+
+    // 3. Atomic edit + stop_and_send on steer=false agent
+    await s.hub.call('node.session.open', { agentId: 'no-steer', mode: 'new', cwd: s.work, writes: false, sessionId: 'QAT2' })
+    await s.hub.call('node.session.send', { sessionId: 'QAT2', inputId: U(70), text: 'turn 1', when: 'now' })
+    await s.hub.call('node.session.send', { sessionId: 'QAT2', inputId: U(71), text: 'stale stop-and-send', origin: { kind: 'user' }, when: 'after_turn' })
+    const atomicStopSend = await s.hub.call('node.session.queue_steer', {
+      sessionId: 'QAT2',
+      inputId: U(71),
+      stopIfUnsupported: true,
+      text: 'fresh stop-and-send text',
+    })
+    assert.equal(atomicStopSend.steered, true)
+    assert.equal(atomicStopSend.stopAndSent, true)
+    assert.equal(noSteerStub.prompts.at(-1), 'fresh stop-and-send text')
+
+    // 4. Atomic text edit on non-user queued item is rejected
+    await s.hub.call('node.session.send', { sessionId: 'QAT2', inputId: U(72), text: 'auto wake', origin: { kind: 'automation', source: 'wake:reminder_due' }, when: 'after_turn' })
+    const rejAuto = await s.hub.call('node.session.queue_steer', {
+      sessionId: 'QAT2',
+      inputId: U(72),
+      text: 'cannot overwrite auto',
+    })
+    assert.equal(rejAuto.steered, false)
+    assert.equal(rejAuto.code, 'not_cancellable')
+
+    // 5. >40,000-char user item flags textTruncated: true (never sends truncated preview as editable fullText)
+    const hugeBody = 'Z'.repeat(41_000)
+    const hugeRes = await s.hub.call('node.session.send', {
+      sessionId: 'QAT2',
+      inputId: U(73),
+      text: hugeBody,
+      origin: { kind: 'user' },
+      when: 'after_turn',
+    })
+    const hugeItem = hugeRes.queue?.items?.find((i: any) => i.inputId === U(73))
+    assert.equal(hugeItem?.text, undefined)
+    assert.equal(hugeItem?.textTruncated, true)
+  } finally {
+    await s.node.stop(); await s.hub.close(); rmSync(s.root, { recursive: true, force: true })
+  }
+})
+
+test('stopAndSend rejects queue_full BEFORE cancelling active turn', async () => {
+  let cancelCalls = 0
+  const base = makeStubAdapter({ canSteer: false })
+  const origOpen = base.adapter.open
+  const adapter: AgentAdapter = {
+    ...base.adapter,
+    open: async (o) => {
+      const ses = await origOpen(o)
+      return {
+        ...ses,
+        cancel: async () => { cancelCalls += 1 },
+      }
+    },
+  }
+  const s = await setup([{ id: 'full-q', adapter }])
+  try {
+    await s.hub.call('node.session.open', { agentId: 'full-q', mode: 'new', cwd: s.work, writes: false, sessionId: 'QFULL1' })
+    await s.hub.call('node.session.send', { sessionId: 'QFULL1', inputId: U(100), text: 'active turn', when: 'now' })
+    for (let i = 1; i <= 20; i++) {
+      const qr = await s.hub.call('node.session.send', { sessionId: 'QFULL1', inputId: U(100 + i), text: `q${i}`, when: 'after_turn' })
+      assert.equal(qr.landed, 'queue')
+    }
+    const rej = await s.hub.call('node.session.send', {
+      sessionId: 'QFULL1',
+      inputId: U(200),
+      text: 'overflow stopAndSend',
+      when: 'interrupt',
+      stopAndSend: true,
+    })
+    assert.equal(rej.landed, 'rejected')
+    assert.equal(rej.code, 'queue_full')
+    assert.equal(cancelCalls, 0, 'stopAndSend must NOT cancel active turn when queue is already full')
+  } finally {
+    await s.node.stop(); await s.hub.close(); rmSync(s.root, { recursive: true, force: true })
+  }
+})
+
+test('lazy session open skips adapter.open, forkOffline avoids opening source, and stop releases lease inline', async () => {
+  let openCalls = 0
+  let offlineForkCalls = 0
+  const base = makeStubAdapter({ canSteer: false })
+  const adapter: AgentAdapter = {
+    ...base.adapter,
+    capabilities: () => ({ fork: 'native', ask: [], steer: false, queue: { supported: true, durable: false }, withdraw: true, discover: false }),
+    open: async (o) => {
+      openCalls += 1
+      return base.adapter.open(o)
+    },
+    forkOffline: async (engineRef) => {
+      offlineForkCalls += 1
+      return { forkRef: `${engineRef}-offline-fork` }
+    },
+  }
+  const s = await setup([{ id: 'fast-fork', adapter }])
+  try {
+    // 1. Lazy resume open registers metadata without spawning adapter.open
+    const lazyRes = await s.hub.call('node.session.open', {
+      agentId: 'fast-fork',
+      mode: 'resume',
+      engineRef: 'eng-src-1',
+      cwd: s.work,
+      writes: false,
+      sessionId: 'LAZY1',
+      lazy: true,
+    })
+    assert.equal(lazyRes.session.id, 'LAZY1')
+    assert.equal(openCalls, 0, 'lazy resume open must NOT spawn adapter.open')
+
+    // 2. Forking an unopened/idle session with engineRef uses forkOffline without calling adapter.open
+    const forkRes = await s.hub.call('node.session.fork', {
+      sessionId: 'LAZY1',
+      boundary: 'last_turn_end',
+      writes: false,
+    })
+    assert.equal(forkRes.forkRef, 'eng-src-1-offline-fork')
+    assert.equal(offlineForkCalls, 1)
+    assert.equal(openCalls, 0, 'forkOffline must avoid spawning source adapter')
+
+    // 3. Inline lease release on node.session.stop
+    await s.hub.call('node.lease.acquire', { cwd: s.work, sessionId: 'W1' })
+    await s.hub.call('node.session.open', { agentId: 'fast-fork', mode: 'new', cwd: s.work, writes: true, sessionId: 'W1' })
+    const stopRes = await s.hub.call('node.session.stop', { sessionId: 'W1', dropQueue: true, releaseLease: true })
+    assert.equal(stopRes.leaseReleased, true)
+    // Lease is now free and can be acquired immediately by another session without a second node.lease.release RPC
+    const reacquire = await s.hub.call('node.lease.acquire', { cwd: s.work, sessionId: 'W2' })
+    assert.ok(reacquire.lease?.leaseId)
+  } finally {
+    await s.node.stop(); await s.hub.close(); rmSync(s.root, { recursive: true, force: true })
+  }
+})

@@ -838,15 +838,24 @@ if (role === 'agent') {
     }
     return bots
   }
+  const lastAppliedBotPatchSig=new Map()
   const refresh=async()=>{
     await Promise.all([syncProjectBotsRegistry(false),syncBotOrgRegistry(false),syncBotRegistry(false)])
     const state=await api('state',{locale:'zh'})
     state.bots=filterDeletedBots(state.bots)
     const regBots=Array.isArray(botRegistrySnapshot?.bots)?botRegistrySnapshot.bots:[]
     const applyBotPatch=async(bot,botPatch)=>{
-      if(Object.keys(botPatch).length===0)return
+      if(Object.keys(botPatch).length===0){
+        lastAppliedBotPatchSig.delete(bot.id)
+        return
+      }
+      // Loop-breaker: if DS-Bot normalized or ignored a field on the previous pass (e.g. truncated name/role or
+      // rejected color), never re-submit the exact same patch in a revision feedback storm.
+      const patchSig=JSON.stringify(botPatch)
+      if(lastAppliedBotPatchSig.get(bot.id)===patchSig)return
+      lastAppliedBotPatchSig.set(bot.id,patchSig)
       const markIfPromptField=(p)=>{
-        if(p.instructions!==undefined||p.brief!==undefined||p.name!==undefined)markInternalBotUpdate(bot)
+        if(p.instructions!==undefined||p.role!==undefined||p.brief!==undefined||p.name!==undefined)markInternalBotUpdate(bot)
       }
       markIfPromptField(botPatch)
       try{
@@ -889,7 +898,7 @@ if (role === 'agent') {
         if(migratedModel!==undefined)botPatch.model=migratedModel
         const subBase=roleInstructions('subordinate-bot',vault,buildBotOrgPromptMeta(bot,'custom'))
         if(!vaultConfigured.has(bot.id)||isLegacyChiefInstructions(bot.instructions)){
-          const reconciled=reconcileSubordinateBotInstructions(bot.instructions,subBase,{role:bot.brief})
+          const reconciled=reconcileSubordinateBotInstructions(bot.instructions,subBase,{role:extractBotDuty(bot)})
           if(reconciled.changed)botPatch.instructions=reconciled.instructions
           vaultConfigured.add(bot.id)
         }
@@ -1240,7 +1249,9 @@ if (role === 'agent') {
             projBot=isProjectBot(heldBinding,projectBotsByAgentId)
           }
           if(projBot){
-            await Promise.all([syncProjectBotsRegistry(true).catch(()=>undefined),syncBotOrgRegistry(false).catch(()=>undefined)])
+            // Respect the 2s TTL cache when the Project Bot is already known (vault edits invalidate immediately)
+            // instead of blocking every single turn/queued flush on a forced Hub HTTP round-trip.
+            await Promise.all([syncProjectBotsRegistry(!projectBotsByAgentId.has(heldBinding.botId)).catch(()=>undefined),syncBotOrgRegistry(false).catch(()=>undefined)])
             const meta=projectBotsByAgentId.get(heldBinding.botId)
             await pinBotTools({id:heldBinding.botId,sessionId,name:meta?.botName??heldBinding.botName,role:heldBinding.botRole,brief:heldBinding.botBrief??'项目管家',instructions:heldBinding.isProjectBotHint?'职责：项目管家':undefined}).catch(()=>emit({type:'status',code:'E_DSH_PROJECT_BOT_POLICY'}))
           }else{

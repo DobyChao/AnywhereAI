@@ -1129,7 +1129,9 @@ test('installCompactionPromptSanitizer de-brands compaction LLM calls without re
 test('P1-6: installBotRuntimeMessageFilter absorbs silent [NO_REPLY] / [PASS] bot replies before waking Chief LLM', async () => {
   assert.equal(isSilentNoReplyText('[NO_REPLY]'), true)
   assert.equal(isSilentNoReplyText('  `[PASS]` \n'), true)
+  assert.equal(isSilentNoReplyText('[NO_REPLY]根\n'), true)
   assert.equal(isSilentNoReplyText('[NO_REPLY] 还有别的事'), false)
+  assert.equal(isSilentNoReplyText('[NO_REPLY]晚上好，今天进度如下'), false)
 
   const silentRelay = {
     id: 'm_silent_1',

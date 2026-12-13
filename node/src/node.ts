@@ -24,7 +24,7 @@ import { getAcpAgentSpec } from './adapters/acp-dialects.ts'
 import { DraftEmitter } from './adapters/emitter.ts'
 import { LeaseStore } from './leases.ts'
 import { SessionQueue, effectiveQueueText, type QueueEntry } from './queue.ts'
-import { buildNodeInjectionAck, formatContextEnvelope, stripContextEnvelopePrefix } from './bot-runtime-client.ts'
+import { buildNodeInjectionAck, formatContextEnvelope, splitContextEnvelopePrefix, stripContextEnvelopePrefix } from './bot-runtime-client.ts'
 import { extractNonMcpNativeTools, materializeBotExecutorSandbox, probeLiveMcpServerTools, resolveBotWorkingDir, type ResolvedBotRuntime } from './bot-executor-isolation.ts'
 import {
   buildDynamicCliAgent,
@@ -277,6 +277,8 @@ interface Rec {
   botIsolationRequired?: boolean
   /** Persisted Bot ID for an isolated Bot session (metadata only; never persists secrets/tokens). */
   botId?: string
+  /** Last queue revision pushed to Hub for this session (avoids redundant empty queue pushes on every idle prompt). */
+  lastPushedQueueRev?: number
   /** Clean user-visible input text & hidden flag keyed by inputId so pre-turn context envelopes never leak into user_message events. */
   displayInputs?: Map<string, { text: string; hidden: boolean }>
   /** True once an imported external (`startedBy === 'device'`) session has run a live turn in AnywhereAI (stops auto-sync retry loops because Hub skips auto-import after live turns). */
@@ -918,11 +920,7 @@ export class DeviceNode {
       })
       this.syncAuthRecheckTimer()
       this.revision++
-      if (this.link.state() === 'online') {
-        await this.link.request('core.node.update', { node: this.buildHello() }).catch(() => undefined)
-      } else {
-        this.nodeUpdatePending = true
-      }
+      await this.pushNodeUpdate()
     }
 
     const freshScan = await this.scanCliAgents({ force: false, includeMissing: true })
@@ -1096,6 +1094,45 @@ export class DeviceNode {
   }
 
   /**
+   * Push the current `NodeHello` declaration to the Hub via `core.node.update`.
+   * If the Hub's monotonic `node_rev` gate rejects our revision as stale (e.g. an older Hub that omitted
+   * `nodeRevision` from `core.hello`, or a server-side revision bump), adopts the returned watermark and
+   * retries once so late capability updates (such as ACP `fork: 'native'`) are never silently lost.
+   */
+  async pushNodeUpdate(opts: { bumpRevision?: boolean } = {}): Promise<boolean> {
+    if (opts.bumpRevision) this.revision++
+    if (this.link.state() !== 'online') {
+      this.nodeUpdatePending = true
+      return false
+    }
+    this.nodeUpdatePending = false
+    const sendOnce = async (): Promise<{ sentRev: number; returnedRev: number | undefined }> => {
+      const hello = this.buildHello()
+      const res = (await this.link.request('core.node.update', { node: hello })) as { revision?: unknown } | undefined
+      const returnedRev = typeof res?.revision === 'number' && Number.isFinite(res.revision) ? res.revision : undefined
+      return { sentRev: hello.revision, returnedRev }
+    }
+    try {
+      const first = await sendOnce()
+      if (first.returnedRev !== undefined && first.returnedRev > first.sentRev) {
+        if (first.returnedRev > this.revision || this.revision === first.sentRev) {
+          this.revision = Math.max(this.revision, first.returnedRev) + 1
+          const retry = await sendOnce()
+          if (retry.returnedRev !== undefined && retry.returnedRev > retry.sentRev && retry.returnedRev > this.revision) {
+            this.revision = retry.returnedRev + 1
+            this.nodeUpdatePending = true
+            return false
+          }
+        }
+      }
+      return true
+    } catch {
+      this.nodeUpdatePending = true
+      return false
+    }
+  }
+
+  /**
    * Push updated runtime capabilities/metadata (e.g. after a late ACP `initialize` discovers `fork: 'native'`
    * or a version rule updates modes/commands) to the Hub via `core.node.update`.
    */
@@ -1138,12 +1175,7 @@ export class DeviceNode {
       return updated
     })
     this.revision++
-    if (this.link.state() === 'online') {
-      this.nodeUpdatePending = false
-      void this.link.request('core.node.update', { node: this.buildHello() }).catch(() => undefined)
-    } else {
-      this.nodeUpdatePending = true
-    }
+    void this.pushNodeUpdate()
     return true
   }
 
@@ -1167,9 +1199,7 @@ export class DeviceNode {
     this.revision++
     this.syncAgentCapabilityListeners()
     this.syncAuthRecheckTimer()
-    if (this.link.state() === 'online') {
-      void this.link.request('core.node.update', { node: this.buildHello() }).catch(() => undefined)
-    }
+    void this.pushNodeUpdate()
     return true
   }
 
@@ -1191,9 +1221,7 @@ export class DeviceNode {
     this.revision++
     this.syncAgentCapabilityListeners()
     this.syncAuthRecheckTimer()
-    if (this.link.state() === 'online') {
-      void this.link.request('core.node.update', { node: this.buildHello() }).catch(() => undefined)
-    }
+    void this.pushNodeUpdate()
     return true
   }
 
@@ -1355,9 +1383,9 @@ export class DeviceNode {
     this.syncAuthRecheckTimer()
     if (changed) {
       this.revision++
-      if (this.link.state() === 'online') {
-        await this.link.request('core.node.update', { node: this.buildHello() }).catch(() => undefined)
-      }
+      await this.pushNodeUpdate()
+    } else if (this.nodeUpdatePending) {
+      await this.pushNodeUpdate({ bumpRevision: true })
     }
     return { agents: this.agentDecls, changed }
   }
@@ -2639,7 +2667,7 @@ export class DeviceNode {
     writeFileAtomic(this.workspaceFile, JSON.stringify(this.workspace))
     this.agentDecls = this.agentDecls.map(a => ({ ...a, defaultPermission: this.o.agents.find(x => x.id === a.id)?.defaultPermission ?? permissionMode }))
     this.revision++
-    if (this.link.state() === 'online') void this.link.request('core.node.update', { node: this.buildHello() }).catch(() => undefined)
+    void this.pushNodeUpdate()
   }
 
   private recordApplied(agentId: string, patch: { model?: string | null | undefined; effort?: string | null | undefined }): void {
@@ -2665,9 +2693,7 @@ export class DeviceNode {
       })
       if (declChanged) {
         this.revision++
-        if (this.link.state() === 'online') {
-          void this.link.request('core.node.update', { node: this.buildHello() }).catch(() => undefined)
-        }
+        void this.pushNodeUpdate()
       }
     }
   }
@@ -2921,7 +2947,7 @@ export class DeviceNode {
       clearTimeout(this.leaseTimer)
       this.leaseTimer = undefined
       try { this.o.onWake?.() } catch { /* ignore */ }
-      for (const r of this.recs.values()) this.pushQueue(r)
+      for (const r of this.recs.values()) this.pushQueue(r, true)
       if (this.dirtyMetaSessions.size > 0) {
         for (const sid of [...this.dirtyMetaSessions]) {
           const rec = this.recs.get(sid)
@@ -2931,9 +2957,7 @@ export class DeviceNode {
       }
       // Flush any agent capability/model enrichment that completed while `core.hello` was in-flight.
       if (this.nodeUpdatePending) {
-        this.nodeUpdatePending = false
-        this.revision++
-        void this.link.request('core.node.update', { node: this.buildHello() }).catch(() => undefined)
+        void this.pushNodeUpdate({ bumpRevision: true })
       }
       // Force-republish current active/idle presence so transitions that happened while offline reach the hub immediately.
       this.lastPresenceActive = undefined
@@ -3965,7 +3989,7 @@ export class DeviceNode {
     // Read the just-finished turn BEFORE the digest capture clears it (engine-model title fallback).
     if (d.kind === 'turn_ended') this.maybeGenerateTitle(r)
     this.captureDigest(r, d)
-    const queueOpts = { isTurnHeld: () => r.gate.isHeld() }
+    const queueOpts = { isTurnHeld: () => r.gate.isHeld(), onDequeued: () => this.pushQueue(r) }
     switch (d.kind) {
       case 'user_message':
       case 'turn_started':
@@ -3980,12 +4004,14 @@ export class DeviceNode {
         break
       case 'turn_yielded': {
         this.setState(r, r.session?.pendingRequests() ? 'waiting_user' : 'running', r.gate.workingMode())
-        if (r.session) {
+        if (r.session && r.queue.size() > 0) {
           void r.queue.flush(r.session, (atts) => this.attachments.prepare(r.meta.id, atts), queueOpts).then(() => {
             r.meta.queued = r.queue.size()
             this.pushQueue(r)
+            if (r.queue.size() === 0) this.clearQueueFlushTimer(r.meta.id)
             if (r.session?.state() === 'running') this.setState(r, 'running', undefined)
-          }).catch(() => undefined)
+            else if (r.queue.size() > 0) this.scheduleQueueFlush(r)
+          }).catch(() => { if (r.queue.size() > 0) this.scheduleQueueFlush(r) })
         }
         break
       }
@@ -4009,12 +4035,14 @@ export class DeviceNode {
             this.persist()
           }
         }
-        if (r.session) {
+        if (r.session && r.queue.size() > 0) {
           void r.queue.flush(r.session, (atts) => this.attachments.prepare(r.meta.id, atts), queueOpts).then(() => {
             r.meta.queued = r.queue.size()
             this.pushQueue(r)
+            if (r.queue.size() === 0) this.clearQueueFlushTimer(r.meta.id)
             if (r.session?.state() === 'running') this.setState(r, 'running', undefined)
-          }).catch(() => undefined)
+            else if (r.queue.size() > 0) this.scheduleQueueFlush(r)
+          }).catch(() => { if (r.queue.size() > 0) this.scheduleQueueFlush(r) })
         }
         break
       }
@@ -4027,8 +4055,10 @@ export class DeviceNode {
             void r.queue.flush(r.session, (atts) => this.attachments.prepare(r.meta.id, atts), queueOpts).then(() => {
               r.meta.queued = r.queue.size()
               this.pushQueue(r)
+              if (r.queue.size() === 0) this.clearQueueFlushTimer(r.meta.id)
               if (r.session?.state() === 'running') this.setState(r, 'running', undefined)
-            }).catch(() => this.scheduleQueueFlush(r))
+              else if (r.queue.size() > 0) this.scheduleQueueFlush(r)
+            }).catch(() => { if (r.queue.size() > 0) this.scheduleQueueFlush(r) })
           }
         }
         break
@@ -4099,16 +4129,19 @@ export class DeviceNode {
    * revision persisted on the hub. Without this, the hub keeps a stale queued item forever after a device restart. */
   private readonly queueEpoch = Date.now()
   private readonly queueFlushTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  private readonly queueFlushAttempts = new Map<string, number>()
   private clearQueueFlushTimer(sessionId: string): void {
     const t = this.queueFlushTimers.get(sessionId)
     if (t !== undefined) {
       clearTimeout(t)
       this.queueFlushTimers.delete(sessionId)
     }
+    this.queueFlushAttempts.delete(sessionId)
   }
   private clearAllQueueFlushTimers(): void {
     for (const t of this.queueFlushTimers.values()) clearTimeout(t)
     this.queueFlushTimers.clear()
+    this.queueFlushAttempts.clear()
   }
   private withSessionOpenLock<T>(sessionId: string, fn: () => Promise<T>): Promise<T> {
     const prev = this.sessionOpenQueues.get(sessionId) ?? Promise.resolve()
@@ -4125,20 +4158,35 @@ export class DeviceNode {
   private scheduleQueueFlush(r: Rec): void {
     if (this.stopped || r.meta.state === 'archived' || this.archivingSessions.has(r.meta.id)) return
     if (r.queue.size() === 0 || this.queueFlushTimers.has(r.meta.id)) return
+    const attempt = (this.queueFlushAttempts.get(r.meta.id) ?? 0) + 1
+    this.queueFlushAttempts.set(r.meta.id, attempt)
+    // Start with a snappy 25ms retry for rapid cancel/turn-boundary transitions, then settle to 120ms while busy.
+    const delayMs = attempt <= 4 ? 25 : 120
     const timer = setTimeout(() => {
       this.queueFlushTimers.delete(r.meta.id)
       const s = r.session
-      if (!s || r.queue.size() === 0) return
+      if (!s || r.queue.size() === 0) {
+        this.queueFlushAttempts.delete(r.meta.id)
+        return
+      }
       if (s.state() !== 'idle') { this.scheduleQueueFlush(r); return }
       const next = r.queue.peek()
-      if (next && r.gate.isHeld() && (next.when === 'after_turn' || next.when === 'when_idle')) return
-      void r.queue.flush(s, (atts) => this.attachments.prepare(r.meta.id, atts), { isTurnHeld: () => r.gate.isHeld() }).then(() => {
+      if (next && r.gate.isHeld() && (next.when === 'after_turn' || next.when === 'when_idle')) {
+        this.queueFlushAttempts.delete(r.meta.id)
+        return
+      }
+      void r.queue.flush(s, (atts) => this.attachments.prepare(r.meta.id, atts), {
+        isTurnHeld: () => r.gate.isHeld(),
+        onDequeued: () => this.pushQueue(r),
+      }).then(() => {
         this.pushQueue(r)
-        if (r.queue.size() > 0 && !(r.gate.isHeld() && (r.queue.peek()?.when === 'after_turn' || r.queue.peek()?.when === 'when_idle'))) {
+        if (r.queue.size() === 0) {
+          this.queueFlushAttempts.delete(r.meta.id)
+        } else if (!(r.gate.isHeld() && (r.queue.peek()?.when === 'after_turn' || r.queue.peek()?.when === 'when_idle'))) {
           this.scheduleQueueFlush(r)
         }
       }).catch(() => this.scheduleQueueFlush(r))
-    }, 120)
+    }, delayMs)
     timer.unref?.()
     this.queueFlushTimers.set(r.meta.id, timer)
   }
@@ -4159,14 +4207,20 @@ export class DeviceNode {
         preview: (q.preview && q.preview.trim() !== ''
           ? q.preview.trim()
           : (q.text.trim() !== '' ? q.text : (q.attachments?.map((a) => `[${a.name}]`).join(' ') ?? ''))).slice(0, 200),
+        ...(isUserQueueOrigin(q.origin) && q.text.length >= 200 && q.text.length <= 40_000 ? { text: q.text } : {}),
+        ...(isUserQueueOrigin(q.origin) && q.text.length > 40_000 ? { textTruncated: true } : {}),
         enqueuedAt: q.enqueuedAt,
       })),
     }
   }
 
-  private pushQueue(r: Rec): void {
+  private pushQueue(r: Rec, force = false): void {
     r.meta.queued = r.queue.size()
-    this.link.notify('core.queue.update', this.queueSnapshot(r))
+    const rev = r.queue.rev()
+    if (!force && r.lastPushedQueueRev === rev) return
+    if (this.link.notify('core.queue.update', this.queueSnapshot(r))) {
+      r.lastPushedQueueRev = rev
+    }
   }
 
   // ── handlers ────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -4346,7 +4400,7 @@ export class DeviceNode {
       if (decl === undefined) throw new ProtocolError('E_INTERNAL', 'the created bot is missing from the device declaration', { agentId: created.agent.id } as never)
       // The hub only opens sessions for declared agents, so publish the refreshed hello BEFORE answering: a hub that
       // received this result can immediately call `node.session.open` for the new id (revision-ordered node.update).
-      if (this.link.state() === 'online') await this.link.request('core.node.update', { node: this.buildHello() }).catch(() => undefined)
+      await this.pushNodeUpdate()
       return { agent: decl }
     }) as never)
     /**
@@ -4373,7 +4427,7 @@ export class DeviceNode {
       this.clearAgentCaches(p.agentId)
       await this.refreshAgents({ incremental: true })
       // Publish the removal before answering: a hub that receives this reply may immediately re-list agents.
-      if (this.link.state() === 'online') await this.link.request('core.node.update', { node: this.buildHello() }).catch(() => undefined)
+      await this.pushNodeUpdate()
       return { deleted: true }
     }) as never)
     L.handle('node.session.configure', (async (p: ParamsOf<'node.session.configure'>) => {
@@ -4907,11 +4961,10 @@ export class DeviceNode {
       )) {
         r.off?.(); await r.session.close(); r.session = undefined
       }
-      if (isExternalAttach) {
-        // Manual external session import attaches metadata/lineage lazily without spawning the native CLI or
-        // replaying ACP `session/load` / risking fallback `session/new` thread creation; the runtime opens on first send.
-        // Do NOT prematurely mark `discoveryBaseline` here with `Date.now()` — `importSessionHistory` records the
-        // authoritative historical `batch.lastAt` once the final page (`hasMore: false`) completes.
+      const isLazyResume = p.lazy === true && p.mode === 'resume' && p.engineRef !== undefined && !nextBotRuntime
+      if (isExternalAttach || isLazyResume) {
+        // Manual external session import and forked session registration attach metadata/lineage lazily without
+        // blocking on spawning the native CLI or replaying ACP `session/load`; the runtime opens on first send.
         this.lineage.record(id, p.engineRef!)
       } else {
         try { await this.ensureOpen(r, p.mode); this.adoptEngineTitle(r) } catch (e) {
@@ -5086,7 +5139,15 @@ export class DeviceNode {
           }
         }
 
-        const contextPrefix = p.contextEnvelope ? formatContextEnvelope(p.contextEnvelope) : ''
+        let contextPrefix = p.contextEnvelope ? formatContextEnvelope(p.contextEnvelope) : ''
+        let entryText = p.text
+        if (contextPrefix === '' && p.text.startsWith('[Anywhere Pre-Turn Context]')) {
+          const split = splitContextEnvelopePrefix(p.text)
+          if (split.prefix !== '') {
+            contextPrefix = split.prefix
+            entryText = split.body
+          }
+        }
         const trackDisplayInput = contextPrefix !== '' || p.hidden === true
         if (trackDisplayInput) {
           r.displayInputs ??= new Map()
@@ -5094,11 +5155,12 @@ export class DeviceNode {
             const oldest = r.displayInputs.keys().next().value
             if (oldest !== undefined) r.displayInputs.delete(oldest)
           }
-          r.displayInputs.set(p.inputId, { text: p.text, hidden: p.hidden === true })
+          r.displayInputs.set(p.inputId, { text: entryText, hidden: p.hidden === true })
         }
+        const prevQueueRev = r.queue.rev()
         const d = await r.queue.deliver(
           {
-            text: p.text,
+            text: entryText,
             ...(contextPrefix !== '' ? { contextPrefix } : {}),
             when: p.when,
             inputId: p.inputId,
@@ -5111,12 +5173,15 @@ export class DeviceNode {
           },
           s,
           (atts) => this.attachments.prepare(p.sessionId, atts),
-          { isTurnHeld: () => r.gate.isHeld() },
+          { isTurnHeld: () => r.gate.isHeld(), onQueueChanged: () => this.pushQueue(r) },
         )
         if (trackDisplayInput && d.landed === 'rejected') {
           r.displayInputs?.delete(p.inputId)
         }
-        this.pushQueue(r)
+        const queueChanged = r.queue.rev() !== prevQueueRev
+        if (queueChanged || d.landed === 'queue' || r.lastPushedQueueRev === undefined) {
+          this.pushQueue(r)
+        }
         if (d.landed === 'queue') this.scheduleQueueFlush(r)
         const injectionAck = liveAck ?? (p.contextEnvelope && d.landed !== 'rejected'
           ? buildNodeInjectionAck(p.contextEnvelope, {
@@ -5124,6 +5189,7 @@ export class DeviceNode {
               ...(probedNativeTools.length > 0 ? { probedNativeTools } : {}),
             })
           : undefined)
+        const inlineQueue = (queueChanged || d.landed === 'queue' || r.queue.size() > 0) ? this.queueSnapshot(r) : undefined
         return {
           sessionId: p.sessionId,
           inputId: p.inputId,
@@ -5138,6 +5204,7 @@ export class DeviceNode {
             : {}),
           ...(d.code ? { code: d.code } : {}),
           ...(d.reason ? { reason: d.reason } : {}),
+          ...(inlineQueue ? { queue: inlineQueue } : {}),
           ...(injectionAck ? { injectionAck } : {}),
         }
       } catch (e) {
@@ -5179,6 +5246,10 @@ export class DeviceNode {
       const r = this.rec(p.sessionId)
       const initial = r.queue.get(p.inputId)
       if (initial === undefined) return { steered: false, code: 'not_queued', queue: this.queueSnapshot(r) }
+      const pendingEditText = typeof p.text === 'string' && p.text.trim() !== '' ? p.text : undefined
+      if (pendingEditText !== undefined && !isUserQueueOrigin(initial.origin)) {
+        return { steered: false, code: 'not_cancellable', queue: this.queueSnapshot(r) }
+      }
       const promptEntry = async (
         s: AdapterSession,
         item: QueueEntry,
@@ -5201,27 +5272,49 @@ export class DeviceNode {
       })
       try {
         const s = await this.ensureOpen(r)
+        if (pendingEditText !== undefined) {
+          const cur = r.queue.get(p.inputId)
+          if (cur === undefined) return { steered: false, code: 'not_queued', queue: this.queueSnapshot(r) }
+          if (!isUserQueueOrigin(cur.origin)) {
+            return { steered: false, code: 'not_cancellable', queue: this.queueSnapshot(r) }
+          }
+          r.queue.update(p.inputId, pendingEditText)
+          const existingDisp = r.displayInputs?.get(p.inputId)
+          if (existingDisp) r.displayInputs!.set(p.inputId, { ...existingDisp, text: pendingEditText })
+        }
         const entry = r.queue.get(p.inputId)
         if (entry === undefined) return { steered: false, code: 'not_queued', queue: this.queueSnapshot(r) }
-        if (s.state() === 'idle') {
+        if (s.state() === 'idle' && !r.queue.isBusy()) {
           const local = entry.attachments?.length ? await this.attachments.prepare(p.sessionId, entry.attachments) : undefined
-          r.queue.withdraw(entry.inputId)
-          try {
-            await promptEntry(s, entry, local)
-          } catch (err) {
-            r.queue.enqueue(queuePayloadOf(entry))
-            this.pushQueue(r)
-            throw err
+          const latest = r.queue.get(p.inputId)
+          if (latest === undefined) {
+            if (r.queue.consumeFlushed(p.inputId)) return { steered: true, landed: 'prompt', queue: this.queueSnapshot(r) }
+            return { steered: false, code: 'not_queued', queue: this.queueSnapshot(r) }
           }
-          this.pushQueue(r)
-          return { steered: true, landed: 'prompt', queue: this.queueSnapshot(r) }
+          if (s.state() === 'idle' && !r.queue.isBusy()) {
+            r.queue.withdraw(latest.inputId)
+            this.pushQueue(r)
+            try {
+              await r.queue.withPrompting(() => promptEntry(s, latest, local))
+            } catch (err) {
+              r.queue.enqueueFront(queuePayloadOf(latest))
+              this.pushQueue(r)
+              throw err
+            }
+            return { steered: true, landed: 'prompt', queue: this.queueSnapshot(r) }
+          }
         }
         let failCode: 'steer_rejected' | 'unsupported' = 'unsupported'
         if (s.canSteer() && s.steer !== undefined) {
           const local = entry.attachments?.length ? await this.attachments.prepare(p.sessionId, entry.attachments) : undefined
-          const ok = await s.steer(entry.inputId, effectiveQueueText(entry), entry.origin, local)
+          const latest = r.queue.get(p.inputId)
+          if (latest === undefined) {
+            if (r.queue.consumeFlushed(p.inputId)) return { steered: true, landed: 'prompt', queue: this.queueSnapshot(r) }
+            return { steered: false, code: 'not_queued', queue: this.queueSnapshot(r) }
+          }
+          const ok = await s.steer(latest.inputId, effectiveQueueText(latest), latest.origin, local)
           if (ok) {
-            r.queue.withdraw(entry.inputId)
+            r.queue.withdraw(latest.inputId)
             this.pushQueue(r)
             return { steered: true, landed: 'steer', interrupted: true, queue: this.queueSnapshot(r) }
           }
@@ -5230,7 +5323,12 @@ export class DeviceNode {
         if (p.stopIfUnsupported === true) {
           // Explicit user interrupt click on a steer=false runtime (or after steer rejection):
           // place this exact entry at the queue front BEFORE cancelling so synchronous turn_ended flushes run it first.
-          const snapshot = { ...entry }
+          const latestBeforeCancel = r.queue.get(p.inputId)
+          if (latestBeforeCancel === undefined) {
+            if (r.queue.consumeFlushed(p.inputId)) return { steered: true, landed: 'prompt', queue: this.queueSnapshot(r) }
+            return { steered: false, code: 'not_queued', queue: this.queueSnapshot(r) }
+          }
+          const snapshot = { ...latestBeforeCancel }
           r.queue.withdraw(snapshot.inputId)
           r.queue.enqueueFront(queuePayloadOf(snapshot, { when: 'now', interruptRequested: true }))
           this.pushQueue(r)
@@ -5240,24 +5338,38 @@ export class DeviceNode {
           const stillQueued = r.queue.get(snapshot.inputId)
           if (stillQueued === undefined) {
             this.pushQueue(r)
-            return { steered: true, landed: 'prompt', interrupted: true, stopAndSent: true, queue: this.queueSnapshot(r) }
-          }
-          if (s.state() === 'idle') {
-            const local = stillQueued.attachments?.length ? await this.attachments.prepare(p.sessionId, stillQueued.attachments) : undefined
-            r.queue.withdraw(stillQueued.inputId)
-            try {
-              await promptEntry(s, stillQueued, local)
-            } catch (err) {
-              r.queue.enqueueFront(queuePayloadOf(stillQueued, { interruptRequested: true }))
-              this.pushQueue(r)
-              throw err
+            if (r.queue.consumeFlushed(snapshot.inputId)) {
+              return { steered: true, landed: 'prompt', interrupted: true, stopAndSent: true, queue: this.queueSnapshot(r) }
             }
-            this.pushQueue(r)
-            return { steered: true, landed: 'prompt', interrupted: true, stopAndSent: true, queue: this.queueSnapshot(r) }
+            return { steered: false, code: 'not_queued', queue: this.queueSnapshot(r) }
+          }
+          if (s.state() === 'idle' && !r.queue.isBusy()) {
+            const local = stillQueued.attachments?.length ? await this.attachments.prepare(p.sessionId, stillQueued.attachments) : undefined
+            const latestIdle = r.queue.get(snapshot.inputId)
+            if (latestIdle === undefined) {
+              this.pushQueue(r)
+              if (r.queue.consumeFlushed(snapshot.inputId)) {
+                return { steered: true, landed: 'prompt', interrupted: true, stopAndSent: true, queue: this.queueSnapshot(r) }
+              }
+              return { steered: false, code: 'not_queued', queue: this.queueSnapshot(r) }
+            }
+            if (s.state() === 'idle' && !r.queue.isBusy()) {
+              r.queue.withdraw(latestIdle.inputId)
+              this.pushQueue(r)
+              try {
+                await r.queue.withPrompting(() => promptEntry(s, latestIdle, local))
+              } catch (err) {
+                r.queue.enqueueFront(queuePayloadOf(latestIdle, { interruptRequested: true }))
+                this.pushQueue(r)
+                throw err
+              }
+              return { steered: true, landed: 'prompt', interrupted: true, stopAndSent: true, queue: this.queueSnapshot(r) }
+            }
           }
           this.scheduleQueueFlush(r)
           return { steered: true, landed: 'stop_and_send', interrupted: true, stopAndSent: true, queue: this.queueSnapshot(r) }
         }
+        if (pendingEditText !== undefined) this.pushQueue(r)
         return { steered: false, code: failCode, queue: this.queueSnapshot(r) }
       } catch (e) {
         throw this.subagentFailure(e, 'queue steer failed')
@@ -5279,32 +5391,50 @@ export class DeviceNode {
     L.handle('node.session.stop', (async (p: ParamsOf<'node.session.stop'>) => {
       const r = this.rec(p.sessionId)
       const dropped = p.dropQueue ? r.queue.size() : 0
-      if (p.dropQueue) for (const q of [...r.queue.all()]) r.queue.withdraw(q.inputId)
+      if (p.dropQueue) {
+        this.clearQueueFlushTimer(p.sessionId)
+        for (const q of [...r.queue.all()]) {
+          r.queue.withdraw(q.inputId)
+          r.displayInputs?.delete(q.inputId)
+        }
+      }
       const wasHeld = r.gate.isHeld()
       const hadBg = r.gate.activeBackgroundCount() > 0
-      await r.session?.cancel()
+      const stopFn = r.session?.stopTask?.bind(r.session)
+      const taskIdsToStop = p.stopBackgroundTasks === true
+        ? r.gate.allTaskIds()
+        : (p.stopBackgroundTasks !== false && (wasHeld || r.gate.finiteTaskIds().length > 0))
+          ? r.gate.finiteTaskIds()
+          : []
+      // Cancel foreground turn and stop target background tasks in parallel so multi-task stops never stack timeouts.
+      await Promise.all([
+        r.session?.cancel(),
+        ...(stopFn && taskIdsToStop.length > 0
+          ? taskIdsToStop.map((tid) => stopFn(tid).catch(() => false))
+          : []),
+      ])
       if (p.stopBackgroundTasks === true) {
-        const stopFn = r.session?.stopTask?.bind(r.session)
-        const targetIds = r.gate.allTaskIds()
-        if (stopFn) {
-          for (const tid of targetIds) {
-            await stopFn(tid).catch(() => false)
-          }
-        }
-        if (wasHeld || targetIds.length > 0) r.gate.settleAborted(true, true)
+        if (wasHeld || taskIdsToStop.length > 0) r.gate.settleAborted(true, true)
       } else if (p.stopBackgroundTasks === false) {
         if (wasHeld) r.gate.settleAborted(false, false)
-      } else if (wasHeld || r.gate.finiteTaskIds().length > 0) {
-        const stopFn = r.session?.stopTask?.bind(r.session)
-        if (stopFn) {
-          for (const tid of r.gate.finiteTaskIds()) {
-            await stopFn(tid).catch(() => false)
-          }
-        }
+      } else if (wasHeld || taskIdsToStop.length > 0) {
         r.gate.settleAborted(true, false)
       }
-      this.pushQueue(r)
-      return { stopped: r.session !== undefined || wasHeld || hadBg, droppedInputs: dropped }
+      let leaseReleased = false
+      if (p.releaseLease === true) {
+        const releasedCount = this.leases.releaseBySession(r.meta.id)
+        if (releasedCount > 0 || r.meta.writes) {
+          r.meta.writes = false
+          this.persist()
+        }
+        leaseReleased = true
+      }
+      if (dropped > 0) this.pushQueue(r)
+      return {
+        stopped: r.session !== undefined || wasHeld || hadBg,
+        droppedInputs: dropped,
+        ...(leaseReleased ? { leaseReleased: true } : {}),
+      }
     }) as never)
     L.handle('node.session.stop_task', (async (p: ParamsOf<'node.session.stop_task'>) => {
       const r = this.rec(p.sessionId)
@@ -5358,15 +5488,33 @@ export class DeviceNode {
     L.handle('node.session.fork', (async (p: ParamsOf<'node.session.fork'>) => {
       const r = this.rec(p.sessionId)
       if (r.meta.state === 'archived') throw new ProtocolError('E_CONFLICT', 'the session is archived', { reason: 'session_archived' } as never)
+      const forkOpts: ForkOptions = {
+        ...(typeof p.upToAt === 'number' ? { upToAt: p.upToAt } : {}),
+        ...(typeof p.upToTurn === 'number' ? { upToTurn: p.upToTurn } : {}),
+        ...(typeof p.totalCompletedTurns === 'number' ? { totalCompletedTurns: p.totalCompletedTurns } : {}),
+        ...(typeof p.historicalCut === 'boolean' ? { historicalCut: p.historicalCut } : {}),
+      }
+      // Fast path: if the source session is currently idle/closed and the adapter supports stateless offline fork
+      // from persisted transcript (e.g. Claude JSONL), fork directly without spawning a new CLI process.
+      if (
+        (r.session === undefined || r.session.state() === 'closed')
+        && r.meta.engineRef
+        && typeof r.agent.adapter.forkOffline === 'function'
+      ) {
+        this.assertBotRuntimeHydrated(r)
+        try {
+          const out = await r.agent.adapter.forkOffline(
+            r.meta.engineRef,
+            p.boundary,
+            { ...forkOpts, ...(r.botRuntime?.configDir ? { claudeRoot: r.botRuntime.configDir } : {}) },
+          )
+          if (typeof out.forkRef !== 'string' || out.forkRef === '') throw new ProtocolError('E_INTERNAL', 'the runtime returned no fork reference')
+          return { forkRef: out.forkRef }
+        } catch (e) { throw this.subagentFailure(e, 'fork failed') }
+      }
       const s = await this.ensureOpen(r)
       if (typeof s.fork !== 'function') throw new ProtocolError('E_FORK_UNSUPPORTED', 'this runtime cannot fork', { hint: 'use ask/snapshot' } as never)
       try {
-        const forkOpts: ForkOptions = {
-          ...(typeof p.upToAt === 'number' ? { upToAt: p.upToAt } : {}),
-          ...(typeof p.upToTurn === 'number' ? { upToTurn: p.upToTurn } : {}),
-          ...(typeof p.totalCompletedTurns === 'number' ? { totalCompletedTurns: p.totalCompletedTurns } : {}),
-          ...(typeof p.historicalCut === 'boolean' ? { historicalCut: p.historicalCut } : {}),
-        }
         const out = await s.fork(p.boundary, Object.keys(forkOpts).length > 0 ? forkOpts : undefined)
         if (typeof out.forkRef !== 'string' || out.forkRef === '') throw new ProtocolError('E_INTERNAL', 'the runtime returned no fork reference')
         return { forkRef: out.forkRef }

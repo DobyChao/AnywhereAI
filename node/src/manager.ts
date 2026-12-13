@@ -293,9 +293,7 @@ export function createDeviceManager(o: ManagerOptions) {
     async refreshAgents(): Promise<void> {
       if (!node) return
       await node.refreshAgents({ incremental: true })
-      if (node.link.state() === 'online') {
-        await node.link.request('core.node.update', { node: node.buildHello() }).catch(() => undefined)
-      }
+      await node.pushNodeUpdate()
     },
     async health(): Promise<{ node: string; dsh: boolean | null }> { return { node: node?.link.state() ?? 'stopped', dsh: dsh ? (await dsh.health()).ok : null } },
     /** Pause node + DSH around a data move (data-locations §4), then restart if it was running. */

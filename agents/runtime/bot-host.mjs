@@ -61,7 +61,9 @@ export function bareModel(provider, ref) {
 export function extractBotDuty(bot) {
   if (!bot || typeof bot !== 'object') return undefined
   const brief = typeof bot.brief === 'string' ? bot.brief.trim() : ''
-  if (brief !== '' && brief !== DEFAULT_BOT_ROLE) return brief
+  if (brief !== '' && brief !== DEFAULT_BOT_ROLE && brief !== PROJECT_BOT_ROLE) return brief
+  const role = typeof bot.role === 'string' ? bot.role.trim() : ''
+  if (role !== '' && role !== DEFAULT_BOT_ROLE && role !== PROJECT_BOT_ROLE) return role
   const instructions = typeof bot.instructions === 'string' ? bot.instructions : ''
   const match = /^职责：(.+)$/m.exec(instructions)
   const duty = match?.[1]?.trim() ?? ''
@@ -442,7 +444,8 @@ export function resolveBotMetaFromRegistry({ bot, fallbackKind, registrySnapshot
         : [])
 
   const roleHint = (typeof regEntry?.role === 'string' && regEntry.role.trim() !== '' ? regEntry.role.trim() : undefined)
-    ?? (typeof bot?.brief === 'string' && bot.brief.trim() !== '' ? bot.brief.trim() : undefined)
+    ?? (typeof bot?.brief === 'string' && bot.brief.trim() !== '' && bot.brief.trim() !== DEFAULT_BOT_ROLE ? bot.brief.trim() : undefined)
+    ?? (typeof bot?.role === 'string' && bot.role.trim() !== '' && bot.role.trim() !== DEFAULT_BOT_ROLE && bot.role.trim() !== PROJECT_BOT_ROLE ? bot.role.trim() : undefined)
   const profilePath = regEntry?.profilePath ?? orgMember?.profilePath
   const memoryPath = regEntry?.memoryPath ?? orgMember?.memoryPath
   const executionMode = regEntry?.executionMode ?? registrySnapshot?.defaultExecutionMode
@@ -470,6 +473,11 @@ export function resolveBotMetaFromRegistry({ bot, fallbackKind, registrySnapshot
  * never writes a model id unknown to the local DSH provider (e.g. a Claude/Codex model while rebound),
  * and preserves platform base instructions ahead of the user's custom instructions.
  */
+/** DS-Bot `updateBot` silently truncates `name` to 40 chars and `role` to 24 chars (and stores `role`, not `brief`). */
+const DSH_BOT_NAME_MAX_LEN = 40
+const DSH_BOT_ROLE_MAX_LEN = 24
+const DSH_VALID_COLOR_RE = /^(?:#[0-9a-f]{6}|[a-z][a-z0-9_-]{1,23})$/i
+
 export function reconcileBotFromRegistry({
   bot,
   regEntry,
@@ -485,16 +493,19 @@ export function reconcileBotFromRegistry({
     return { changed: false, patch: {} }
   }
   const patch = {}
-  const regName = typeof regEntry.name === 'string' ? regEntry.name.trim() : ''
-  if (!isChief && regName !== '' && regName !== String(bot.name ?? '').trim()) {
+  const regName = typeof regEntry.name === 'string' ? regEntry.name.trim().slice(0, DSH_BOT_NAME_MAX_LEN).trim() : ''
+  const curName = String(bot.name ?? '').trim().slice(0, DSH_BOT_NAME_MAX_LEN).trim()
+  if (!isChief && regName !== '' && regName !== curName) {
     patch.name = regName
   }
-  const regRole = typeof regEntry.role === 'string' ? regEntry.role.trim() : ''
-  if (regRole !== '' && regRole !== DEFAULT_BOT_ROLE && regRole !== String(bot.brief ?? '').trim()) {
-    patch.brief = regRole
+  const rawRegRole = typeof regEntry.role === 'string' ? regEntry.role.trim() : ''
+  const regRole = rawRegRole.slice(0, DSH_BOT_ROLE_MAX_LEN).trim()
+  const curRole = String(bot.role ?? bot.brief ?? '').trim().slice(0, DSH_BOT_ROLE_MAX_LEN).trim()
+  if (regRole !== '' && regRole !== DEFAULT_BOT_ROLE && regRole !== curRole) {
+    patch.role = regRole
   }
   const regColor = typeof regEntry.color === 'string' ? regEntry.color.trim() : ''
-  if (regColor !== '' && regColor !== String(bot.color ?? '').trim()) {
+  if (regColor !== '' && DSH_VALID_COLOR_RE.test(regColor) && regColor !== String(bot.color ?? '').trim()) {
     patch.color = regColor
   }
   const regModel = typeof regEntry.model === 'string' ? regEntry.model.trim() : ''
@@ -533,7 +544,7 @@ export function reconcileBotFromRegistry({
   }
   const regInstructions = typeof regEntry.instructions === 'string' ? regEntry.instructions.trim() : ''
   if (regInstructions !== '') {
-    const roleLine = !isChief && regRole !== '' ? `职责：${regRole}` : undefined
+    const roleLine = !isChief && rawRegRole !== '' ? `职责：${rawRegRole}` : undefined
     const hasRoleLine = roleLine !== undefined && regInstructions.includes(roleLine)
     const composed = joinInstructions(baseInstructions, hasRoleLine ? undefined : roleLine, regInstructions)
     if (composed !== '' && composed !== String(bot.instructions ?? '').trim()) {
@@ -977,8 +988,8 @@ function hasKnownBotId(knownProjectBotIds, bot) {
 export function isProjectBot(bot, knownProjectBotIds) {
   if (bot === undefined || bot === null || typeof bot !== 'object') return false
   if (hasKnownBotId(knownProjectBotIds, bot)) return true
-  if (bot.brief === PROJECT_BOT_BRIEF || bot.role === PROJECT_BOT_ROLE) return true
-  if (bot.botBrief === PROJECT_BOT_BRIEF || bot.botRole === PROJECT_BOT_ROLE || bot.isProjectBotHint === true) return true
+  if (bot.brief === PROJECT_BOT_BRIEF || bot.role === PROJECT_BOT_ROLE || bot.role === PROJECT_BOT_BRIEF) return true
+  if (bot.botBrief === PROJECT_BOT_BRIEF || bot.botRole === PROJECT_BOT_ROLE || bot.botRole === PROJECT_BOT_BRIEF || bot.isProjectBotHint === true) return true
   if (typeof bot.projectId === 'string' && bot.projectId.trim() !== '') return true
   if (typeof bot.instructions === 'string' && bot.instructions.includes(`职责：${PROJECT_BOT_BRIEF}`)) return true
   return false
@@ -1478,7 +1489,7 @@ export function sanitizeRuntimeBridgeText(text) {
 export function isSilentNoReplyText(text) {
   if (typeof text !== 'string') return false
   const clean = text.trim().replace(/^`+|`+$/g, '').trim()
-  return /^\[(?:NO_REPLY|PASS)\]$/i.test(clean)
+  return /^\[(?:NO_REPLY|PASS)\](?:[^\s\p{P}\p{S}]?[\s\p{P}\p{S}]*)$/iu.test(clean)
 }
 
 /** True for a DS-Bot `[Reply from ...]` relay whose body is strictly `[NO_REPLY]` / `[PASS]`. */

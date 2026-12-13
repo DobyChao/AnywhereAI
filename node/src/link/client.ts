@@ -414,7 +414,7 @@ export class HubLink {
       const res = await this.rawRequest(ws, 'core.hello', {
         protocolVersions: [...SUPPORTED_PROTOCOL_VERSIONS], deviceToken: creds.deviceToken,
         client: { kind: 'node', name: 'anywhereai-node', version: this.o.clientVersion ?? '0.1.0' },
-        features: [FEATURES.eventsAfter, FEATURES.lease, FEATURES.deliver, FEATURES.idempotency], node,
+        features: [FEATURES.eventsAfter, FEATURES.lease, FEATURES.deliver, FEATURES.idempotency, FEATURES.queueSteerText], node,
       })
       if (gen !== this.connectGeneration || ws !== this.ws || this.stopped) {
         try { ws.terminate() } catch { /* ignore */ }
@@ -474,8 +474,10 @@ export class HubLink {
     this.sessionStalledSince.clear()
     clearTimeout(this.flushRetryTimer)
     this.flushRetryTimer = undefined
-    this.setState('online')
+    // Deliver `onHello` BEFORE transitioning to `online` so `DeviceNode` adopts the Hub's `nodeRevision`
+    // watermark before `onState('online')` flushes any `nodeUpdatePending` capability updates.
     this.o.onHello?.(this.hello_)
+    this.setState('online')
     this.o.onCursors?.(this.hello_.cursors)
     const prePruneBacklog = new Set(this.outbox.sessionIds())
     for (const c of this.hello_.cursors) if (c.lastSource) this.outbox.pruneToCursor(c.sessionId, c.lastSource)

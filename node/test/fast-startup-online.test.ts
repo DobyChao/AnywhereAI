@@ -108,3 +108,183 @@ test('DeviceNode.start() connects online immediately without blocking on slow pr
     rmSync(root, { recursive: true, force: true })
   }
 })
+
+test('mid-handshake capability discovery flushes core.node.update AFTER adopting Hub nodeRevision watermark', async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'aa-fast-start-race-')))
+  const homeDir = join(root, 'home'); mkdirSync(homeDir)
+  const workspace = join(root, 'workspace'); mkdirSync(workspace)
+  const hub = await FakeHub.start()
+  hub.nodeRevision = 25
+  hub.enforceNodeRevisionGate = true
+
+  let releaseHello!: () => void
+  let helloReceived!: () => void
+  const helloReceivedPromise = new Promise<void>((resolve) => { helloReceived = resolve })
+  hub.beforeHelloReply = () => {
+    helloReceived()
+    return new Promise<void>((resolve) => { releaseHello = resolve })
+  }
+
+  let probeDone!: () => void
+  const probeDonePromise = new Promise<void>((resolve) => { probeDone = resolve })
+  let forkCap: 'none' | 'native' = 'none'
+  const capListeners = new Set<() => void>()
+
+  const acpLikeAdapter: AgentAdapter = {
+    kind: 'acp:antigravity',
+    async detect() {
+      return { found: true, signedIn: 'yes', version: '1.5.26' }
+    },
+    async probeCapabilities() {
+      // Finish AFTER core.hello has been transmitted (with fork: 'none') and BEFORE core.hello returns.
+      await helloReceivedPromise
+      forkCap = 'native'
+      for (const cb of capListeners) cb()
+      probeDone()
+    },
+    onCapabilitiesChanged(cb) {
+      capListeners.add(cb)
+      return () => { capListeners.delete(cb) }
+    },
+    async listModels() { return [] },
+    async catalog(): Promise<CatalogInfo> {
+      return { models: [], canSwitch: false, source: 'runtime' }
+    },
+    capabilities: () => ({
+      fork: forkCap,
+      ask: forkCap === 'native' ? ['fork'] : [],
+      steer: false,
+      queue: { supported: true, durable: false },
+      withdraw: false,
+      discover: true,
+    }),
+    dispose: async () => undefined,
+    open: async () => { throw new Error('not opened in test') },
+  }
+
+  const locations = resolveLocations({
+    homeDir,
+    userDataDir: join(root, 'shell'),
+    args: { home: join(root, 'data'), vault: join(root, 'vault'), workspace },
+  })
+  const node = new DeviceNode({
+    hubUrl: hub.url,
+    homeDir,
+    stateDir: join(root, 'state'),
+    locations,
+    store: fileTokenStore(join(root, 'state', 'token')),
+    device: { name: 'race-mac', platform: 'macos', os: { name: 'darwin' }, app: { name: 'AnywhereAI', version: '0.1.3' } },
+    agents: [{ id: 'antigravity', name: 'Antigravity', adapter: acpLikeAdapter }],
+  })
+
+  try {
+    hub.pairCodes.add('race-code-1234')
+    await node.link.pair('race-code-1234')
+    await node.start()
+    await probeDonePromise
+    // Capability discovery completed while core.hello was in-flight (nodeUpdatePending=true). Now release core.hello.
+    releaseHello()
+
+    const deadline = Date.now() + 2_000
+    while (Date.now() < deadline) {
+      const accepted = hub.acceptedUpdates.at(-1) as { revision?: number; agents?: Array<{ capabilities?: { fork?: string } }> } | undefined
+      if (accepted?.agents?.[0]?.capabilities?.fork === 'native') break
+      await new Promise((r) => setTimeout(r, 15))
+    }
+    const accepted = hub.acceptedUpdates.at(-1) as { revision?: number; agents?: Array<{ capabilities?: { fork?: string } }> } | undefined
+    assert.ok(accepted, 'flushed core.node.update must pass the Hub node_rev gate on first attempt')
+    assert.equal(accepted.agents?.[0]?.capabilities?.fork, 'native')
+    assert.ok((accepted.revision ?? 0) > 25, `expected revision > 25, got ${String(accepted.revision)}`)
+    assert.equal(hub.updates.length, 1, 'onHello ran before setState(online), so no stale update was sent first')
+  } finally {
+    releaseHello?.()
+    await node.stop().catch(() => undefined)
+    await hub.close().catch(() => undefined)
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('DeviceNode self-heals when an older Hub omits nodeRevision from core.hello and drops the first stale core.node.update', async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'aa-fast-start-legacy-')))
+  const homeDir = join(root, 'home'); mkdirSync(homeDir)
+  const workspace = join(root, 'workspace'); mkdirSync(workspace)
+  const hub = await FakeHub.start()
+  hub.nodeRevision = 30
+  hub.omitHelloNodeRevision = true
+  hub.enforceNodeRevisionGate = true
+
+  let releaseProbe!: () => void
+  const probeGate = new Promise<void>((resolve) => { releaseProbe = resolve })
+  let forkCap: 'none' | 'native' = 'none'
+
+  const acpLikeAdapter: AgentAdapter = {
+    kind: 'acp:antigravity',
+    async detect() {
+      return { found: true, signedIn: 'yes', version: '1.5.26' }
+    },
+    async probeCapabilities() {
+      await probeGate
+      forkCap = 'native'
+    },
+    async listModels() { return [] },
+    async catalog(): Promise<CatalogInfo> {
+      return { models: [], canSwitch: false, source: 'runtime' }
+    },
+    capabilities: () => ({
+      fork: forkCap,
+      ask: forkCap === 'native' ? ['fork'] : [],
+      steer: false,
+      queue: { supported: true, durable: false },
+      withdraw: false,
+      discover: true,
+    }),
+    dispose: async () => undefined,
+    open: async () => { throw new Error('not opened in test') },
+  }
+
+  const locations = resolveLocations({
+    homeDir,
+    userDataDir: join(root, 'shell'),
+    args: { home: join(root, 'data'), vault: join(root, 'vault'), workspace },
+  })
+  const node = new DeviceNode({
+    hubUrl: hub.url,
+    homeDir,
+    stateDir: join(root, 'state'),
+    locations,
+    store: fileTokenStore(join(root, 'state', 'token')),
+    device: { name: 'legacy-mac', platform: 'macos', os: { name: 'darwin' }, app: { name: 'AnywhereAI', version: '0.1.3' } },
+    agents: [{ id: 'antigravity', name: 'Antigravity', adapter: acpLikeAdapter }],
+  })
+
+  try {
+    hub.pairCodes.add('legacy-code-1234')
+    await node.link.pair('legacy-code-1234')
+    await node.start()
+    const onlineDeadline = Date.now() + 2_000
+    while (node.link.state() !== 'online' && Date.now() < onlineDeadline) {
+      await new Promise((r) => setTimeout(r, 15))
+    }
+    assert.equal(node.link.state(), 'online')
+
+    // Release capability probe: first core.node.update has revision 2 (< 30) and is rejected with { revision: 30 };
+    // pushNodeUpdate must adopt 31 and retry so fork: 'native' lands on the Hub.
+    releaseProbe()
+    const deadline = Date.now() + 2_000
+    while (Date.now() < deadline) {
+      const accepted = hub.acceptedUpdates.at(-1) as { revision?: number; agents?: Array<{ capabilities?: { fork?: string } }> } | undefined
+      if (accepted?.agents?.[0]?.capabilities?.fork === 'native') break
+      await new Promise((r) => setTimeout(r, 15))
+    }
+    const accepted = hub.acceptedUpdates.at(-1) as { revision?: number; agents?: Array<{ capabilities?: { fork?: string } }> } | undefined
+    assert.ok(accepted, 'DeviceNode must self-heal and retry core.node.update with revision > Hub watermark')
+    assert.equal(accepted.agents?.[0]?.capabilities?.fork, 'native')
+    assert.equal(accepted.revision, 31)
+    assert.equal(hub.updates.length, 2, 'first stale update + one watermark-bumped retry')
+  } finally {
+    releaseProbe?.()
+    await node.stop().catch(() => undefined)
+    await hub.close().catch(() => undefined)
+    rmSync(root, { recursive: true, force: true })
+  }
+})

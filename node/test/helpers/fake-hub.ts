@@ -15,6 +15,8 @@ export class FakeHub {
   readonly upserts: Array<Record<string, unknown>> = []
   /** `core.node.update` payloads (the node pushes a refreshed hello after a declaration change, e.g. a new Bot). */
   readonly updates: unknown[] = []
+  /** `core.node.update` payloads that passed the revision gate when `enforceNodeRevisionGate` is enabled. */
+  readonly acceptedUpdates: unknown[] = []
   /** `core.vault.observe` payloads (guide reads / native Vault writes). */
   readonly vaultObserves: unknown[] = []
   conn: WebSocket | undefined
@@ -40,6 +42,12 @@ export class FakeHub {
   omitCursors = false
   /** Durable `node_rev` watermark this hub reports in `core.hello` (a restarted node must adopt it). */
   nodeRevision = 0
+  /** Simulate an older hub that omits `nodeRevision` from `core.hello` (tests client self-healing on `core.node.update`). */
+  omitHelloNodeRevision = false
+  /** Enforce the real hub's `$3 >= node_rev` gate on `core.node.update`, returning the durable watermark. */
+  enforceNodeRevisionGate = false
+  /** Optional async barrier invoked after receiving `core.hello` and before replying (for mid-handshake race tests). */
+  beforeHelloReply: (() => Promise<void>) | undefined
   private pending = new Map<string, { resolve: (v: unknown) => void; reject: (e: unknown) => void }>()
   private n = 0
   port = 0
@@ -93,11 +101,27 @@ export class FakeHub {
             return
           }
           authed = true; this.conn = ws; this.hellos.push(params)
-          const cursors = this.omitCursors ? [] : [...this.events.entries()].map(([sessionId, evs]) => {
-            const last = evs[evs.length - 1]!
-            return { sessionId, lastSeq: last.seq, ...(last.draft.source ? { lastSource: { streamId: last.draft.source.streamId, seq: last.draft.source.seq, index: last.draft.source.index ?? 0 } } : {}) }
-          })
-          reply({ selectedVersion: '1.0', serverVersion: 'fake', features: [], deviceId, connectionId: randomUUID(), serverTime: Date.now(), heartbeatMs: 1000, limits: { maxFrameBytes: 1048576, maxBatchEvents: 500 }, cursors, nodeRevision: this.nodeRevision }); return
+          const helloRev = typeof params.node?.revision === 'number' ? params.node.revision : 0
+          this.nodeRevision = Math.max(this.nodeRevision, helloRev)
+          const sendHelloReply = (): void => {
+            const cursors = this.omitCursors ? [] : [...this.events.entries()].map(([sessionId, evs]) => {
+              const last = evs[evs.length - 1]!
+              return { sessionId, lastSeq: last.seq, ...(last.draft.source ? { lastSource: { streamId: last.draft.source.streamId, seq: last.draft.source.seq, index: last.draft.source.index ?? 0 } } : {}) }
+            })
+            reply({
+              selectedVersion: '1.0', serverVersion: 'fake', features: [], deviceId, connectionId: randomUUID(),
+              serverTime: Date.now(), heartbeatMs: 1000, limits: { maxFrameBytes: 1048576, maxBatchEvents: 500 }, cursors,
+              ...(this.omitHelloNodeRevision ? {} : { nodeRevision: this.nodeRevision }),
+            })
+          }
+          if (this.beforeHelloReply) {
+            const gate = this.beforeHelloReply
+            this.beforeHelloReply = undefined
+            void gate().then(sendHelloReply, sendHelloReply)
+          } else {
+            sendHelloReply()
+          }
+          return
         }
         default: break
       }
@@ -136,7 +160,20 @@ export class FakeHub {
         }
         case 'core.session.upsert': this.upserts.push(params.session); reply({ session: params.session }); return
         case 'core.sessions.sync': this.synced.push(params); reply({ count: params.sessions.length }); return
-        case 'core.node.update': this.updates.push(params.node); reply({ revision: (params.node as { revision?: number }).revision ?? 1 }); return
+        case 'core.node.update': {
+          this.updates.push(params.node)
+          const rev = (params.node as { revision?: number }).revision ?? 1
+          if (this.enforceNodeRevisionGate) {
+            if (rev >= this.nodeRevision) {
+              this.nodeRevision = rev
+              this.acceptedUpdates.push(params.node)
+            }
+            reply({ revision: this.nodeRevision })
+          } else {
+            reply({ revision: rev })
+          }
+          return
+        }
         case 'core.vault.observe': this.vaultObserves.push(params); reply({ accepted: (params.writes as unknown[] | undefined)?.length ?? 0, results: [] }); return
         default: fail('E_UNSUPPORTED_METHOD', 'fake hub'); return
       }

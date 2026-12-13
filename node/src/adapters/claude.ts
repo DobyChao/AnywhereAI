@@ -244,6 +244,7 @@ class ClaudeSession implements AdapterSession {
   private readonly pendingStopRequests = new Map<string, (ok: boolean) => void>()
   private readonly pendingSideQuestions = new Map<string, { resolve: (text: string) => void; reject: (err: Error) => void; timer: NodeJS.Timeout }>()
   private pending = new Map<string, AnswerFn>()
+  private readonly pendingPaths = new Map<string, readonly string[]>()
   private idleTimer: NodeJS.Timeout | undefined
   private started: Promise<void> | undefined
   private exitEmitted = false
@@ -512,10 +513,11 @@ class ClaudeSession implements AdapterSession {
       clearTimeout(this.idleTimer)
       this.resolveIds(undefined)
       for (const [reqId, fn] of this.pending) {
-        this.emitter.emit({ kind: 'app_request_cancelled', requestId: reqId })
+        this.emitter.emit({ kind: 'app_request_cancelled', requestId: reqId }, this.pendingPaths.get(reqId))
         fn(false, false)
       }
       this.pending.clear()
+      this.pendingPaths.clear()
       for (const side of this.pendingSideQuestions.values()) {
         clearTimeout(side.timer)
         side.reject(Object.assign(new Error('Claude session exited before side question completed'), { code: 'E_AGENT_UNAVAILABLE' }))
@@ -955,6 +957,7 @@ class ClaudeSession implements AdapterSession {
           ? ev.request_id
           : typeof req.request_id === 'string' ? req.request_id : ''
         if (requestId !== '' && this.pending.delete(requestId)) {
+          this.pendingPaths.delete(requestId)
           this.emitter.emit({ kind: 'app_request_cancelled', requestId }, path)
         }
         break
@@ -995,6 +998,7 @@ class ClaudeSession implements AdapterSession {
         if (tool === 'AskUserQuestion') {
           let questions
           try { questions=claudeQuestions(req.input).questions } catch { this.emitter.emit({kind:'notice',tone:'error',code:'E_CLAUDE_QUESTION_SCHEMA'}); break }
+          this.pendingPaths.set(requestId, path)
           this.pending.set(requestId,(allow,_always,input)=>{
             const updatedInput=allow?claudeQuestionInput(req.input,input?.answers):undefined
             const reason=input?.message?.trim()
@@ -1003,6 +1007,7 @@ class ClaudeSession implements AdapterSession {
           this.emitter.emit({kind:'app_request',requestId,type:'claude/AskUserQuestion',requestKind:'question',action:clampChars(questions[0]!.text, 2_000),questions,...(callId !== undefined ? { callId } : {})},path)
           break
         }
+        this.pendingPaths.set(requestId, path)
         this.pending.set(requestId, (allow, _always, input) => {
           const reason = input?.message?.trim()
           this.send({
@@ -1337,6 +1342,15 @@ class ClaudeSession implements AdapterSession {
     this.cancelRequested = true
     this.steeredPending = false
     this.awaitingLateSteerTurn = false
+    if (this.pending.size > 0) {
+      for (const [reqId, fn] of [...this.pending]) {
+        const path = this.pendingPaths.get(reqId)
+        this.pending.delete(reqId)
+        this.pendingPaths.delete(reqId)
+        this.emitter.emit({ kind: 'app_request_cancelled', requestId: reqId }, path)
+        fn(false, false)
+      }
+    }
     this.send({ type: 'control_request', request_id: `int-${String(Date.now())}`, request: { subtype: 'interrupt' } })
     return Promise.resolve()
   }
@@ -1390,6 +1404,7 @@ class ClaudeSession implements AdapterSession {
     const allow = input.answers !== undefined || (input.optionId !== undefined ? input.optionId === 'allow' : input.decision === 'allow_once' || input.decision === 'allow_always')
     fn(allow, input.decision === 'allow_always', input)
     this.pending.delete(requestId)
+    this.pendingPaths.delete(requestId)
     return Promise.resolve(true)
   }
 
@@ -1534,7 +1549,7 @@ class ClaudeSession implements AdapterSession {
     this.resolveIds(undefined)
     for (const r of this.idleWaiters.splice(0)) r()
     for (const [reqId, fn] of this.pending) {
-      this.emitter.emit({ kind: 'app_request_cancelled', requestId: reqId })
+      this.emitter.emit({ kind: 'app_request_cancelled', requestId: reqId }, this.pendingPaths.get(reqId))
       fn(false, false)
     }
     for (const resolveStop of this.pendingStopRequests.values()) resolveStop(false)
@@ -1545,6 +1560,7 @@ class ClaudeSession implements AdapterSession {
     }
     this.pendingSideQuestions.clear()
     this.pending.clear()
+    this.pendingPaths.clear()
     this.tasks.clear()
     this.fgTasks.clear()
     this.toolCallDescriptions.clear()
@@ -1914,6 +1930,20 @@ export function createClaudeAdapter(spec: LaunchSpec, options: ClaudeAdapterOpti
         child.stdout?.on('data', (chunk: string) => { out = (out + chunk).slice(-4_000) })
         child.on('error', () => finish(undefined))
         child.on('exit', (code) => finish(code === 0 ? out : undefined))
+      })
+    },
+    async forkOffline(engineRef: string, boundary: 'last_turn_end' | 'now', opts?: ForkOptions & { claudeRoot?: string | undefined }): Promise<{ forkRef: string }> {
+      return forkClaudeSessionTranscript({
+        spec,
+        claudeRoot: opts?.claudeRoot ?? claudeRoot,
+        remote: options.remote,
+        isDead: () => false,
+        isRunning: () => false,
+        currentEngineRef: () => engineRef,
+        whenEngineRef: () => Promise.resolve(engineRef),
+        waitIdle: () => Promise.resolve(),
+        boundary,
+        opts,
       })
     },
     async open(opts: OpenOptions): Promise<AdapterSession> {

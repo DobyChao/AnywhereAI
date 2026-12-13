@@ -47,6 +47,36 @@ export class SessionQueue {
   private readonly items: QueueEntry[] = []
   private flushing = false
   private prompting = 0
+  /** Bounded set of inputIds recently dequeued by `flush()`, distinguishing synchronous flush from user withdrawal during `cancel()`. */
+  private readonly recentlyFlushed = new Set<string>()
+
+  private markFlushed(inputId: string): void {
+    this.recentlyFlushed.add(inputId)
+    if (this.recentlyFlushed.size > 64) {
+      const oldest = this.recentlyFlushed.values().next().value
+      if (oldest !== undefined) this.recentlyFlushed.delete(oldest)
+    }
+  }
+
+  /** True when `inputId` was dequeued and dispatched by `flush()` (consumes the marker). */
+  consumeFlushed(inputId: string): boolean {
+    return this.recentlyFlushed.delete(inputId)
+  }
+
+  /** True while a `flush()` or direct `prompt()` is currently in flight on this queue. */
+  isBusy(): boolean {
+    return this.flushing || this.prompting > 0
+  }
+
+  /** Run a direct prompt dispatch under the queue's prompting guard so concurrent flushes cannot overlap. */
+  async withPrompting<T>(fn: () => Promise<T>): Promise<T> {
+    this.prompting++
+    try {
+      return await fn()
+    } finally {
+      this.prompting--
+    }
+  }
 
   private async promptSession(
     session: AdapterSession,
@@ -100,6 +130,9 @@ export class SessionQueue {
     const item = this.items.find((i) => i.inputId === inputId)
     if (item === undefined) return false
     item.text = text
+    // Clear any pre-computed preview from enqueue time (e.g. Hub pre-turn handback preview) so queue snapshots
+    // always reflect the newly edited text rather than remaining stuck on the old preview.
+    delete item.preview
     this.revision++
     return true
   }
@@ -119,7 +152,7 @@ export class SessionQueue {
     entry: Omit<QueueEntry, 'enqueuedAt' | 'inputId'> & { inputId?: string },
     session: AdapterSession,
     prepare?: AttachmentPreparer,
-    opts?: { isTurnHeld?: () => boolean },
+    opts?: { isTurnHeld?: () => boolean; onQueueChanged?: () => void },
   ): Promise<DeliverDecision> {
     const inputId = entry.inputId ?? randomUUID()
     const when = entry.when
@@ -195,25 +228,56 @@ export class SessionQueue {
           reason: 'This agent does not support mid-turn interrupt (steer=false). Use queue (after_turn/when_idle), side-channel ask, or stopAndSend=true to stop the current turn first.',
         }
       }
-      // Explicit stopAndSend path: cancel the running turn first, then deliver immediately or at queue front.
+      // Explicit stopAndSend path: place this interrupting input at the queue front BEFORE cancelling so any
+      // synchronous `turn_ended` flush triggered inside `session.cancel()` runs THIS item ahead of older queued items.
+      // Reject immediately on queue_full BEFORE cancelling so we never kill an active turn only to drop the input.
+      const preEnqueued = this.enqueueFront({ ...entry, inputId, when: 'now', interruptRequested: true })
+      if (preEnqueued.status === 'full') {
+        return { landed: 'rejected', mode: 'interrupt', code: 'queue_full', reason: 'queue limit reached' }
+      }
+      if (preEnqueued.status === 'queued') {
+        opts?.onQueueChanged?.()
+      }
       if (session.cancel !== undefined) {
         await session.cancel()
+      }
+      const stillQueued = this.get(inputId)
+      if (stillQueued === undefined) {
+        if (this.consumeFlushed(inputId)) {
+          // Already flushed synchronously by a `turn_ended` emitted during `session.cancel()`.
+          return { landed: 'prompt', mode: 'interrupt', interrupted: true, stopAndSent: true }
+        }
+        return { landed: 'rejected', mode: 'interrupt', code: 'not_queued', reason: 'queued input was withdrawn while cancelling' }
       }
       if (session.state() === 'idle' && this.prompting === 0) {
         this.prompting++
         try {
+          const target = stillQueued
           const local = await getPrepared()
           if (session.state() === 'idle') {
-            await this.promptSession(session, inputId, effectiveQueueText(entry), entry.origin, local, entry.hidden)
+            if (!this.withdraw(inputId)) {
+              if (this.consumeFlushed(inputId)) {
+                return { landed: 'prompt', mode: 'interrupt', interrupted: true, stopAndSent: true }
+              }
+              return { landed: 'rejected', mode: 'interrupt', code: 'not_queued', reason: 'queued input was withdrawn before sending' }
+            }
+            opts?.onQueueChanged?.()
+            try {
+              await this.promptSession(session, inputId, effectiveQueueText(target), target.origin, local, target.hidden)
+            } catch (err) {
+              if (session.state() === 'idle') {
+                this.items.unshift(target)
+                this.revision++
+                opts?.onQueueChanged?.()
+              }
+              throw err
+            }
             return { landed: 'prompt', mode: 'interrupt', interrupted: true, stopAndSent: true }
           }
         } finally {
           this.prompting--
         }
       }
-      const r = this.enqueueFront({ ...entry, inputId, when: 'now', interruptRequested: true })
-      if (r.status === 'duplicate') return { landed: 'queue', mode: 'interrupt', interrupted: true, stopAndSent: true }
-      if (r.status === 'full') return { landed: 'rejected', mode: 'interrupt', code: 'queue_full', reason: 'queue limit reached' }
       return { landed: 'queue', mode: 'interrupt', interrupted: true, stopAndSent: true }
     }
     if (!stillIdle && when === 'now' && session.canSteer() && session.steer !== undefined) {
@@ -251,7 +315,11 @@ export class SessionQueue {
   }
 
   /** Deliver all queued items to a now-idle session, in order, stopping on a non-idle state between turns. */
-  async flush(session: AdapterSession, prepare?: AttachmentPreparer, opts?: { isTurnHeld?: () => boolean }): Promise<number> {
+  async flush(
+    session: AdapterSession,
+    prepare?: AttachmentPreparer,
+    opts?: { isTurnHeld?: () => boolean; onDequeued?: () => void },
+  ): Promise<number> {
     if (this.flushing || this.prompting > 0) return 0
     this.flushing = true
     let count = 0
@@ -273,7 +341,20 @@ export class SessionQueue {
         }
         this.items.splice(curIdx, 1)
         this.revision++
-        await this.promptSession(session, curNext.inputId, effectiveQueueText(curNext), curNext.origin, local, curNext.hidden)
+        this.markFlushed(curNext.inputId)
+        // Notify listeners immediately on dequeue so UI drops the item before awaiting potentially slow adapter prompt RPCs.
+        opts?.onDequeued?.()
+        try {
+          await this.promptSession(session, curNext.inputId, effectiveQueueText(curNext), curNext.origin, local, curNext.hidden)
+        } catch (err) {
+          this.recentlyFlushed.delete(curNext.inputId)
+          if (session.state() === 'idle') {
+            this.items.unshift(curNext)
+            this.revision++
+            opts?.onDequeued?.()
+          }
+          throw err
+        }
         count++
         // small yield so the session state can update from the synchronous pump
         await Promise.resolve()

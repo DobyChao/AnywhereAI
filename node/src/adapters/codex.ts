@@ -381,6 +381,8 @@ class CodexSession implements AdapterSession {
   private readonly idWaiters: Array<(id: string | undefined) => void> = []
   private idleTimer: NodeJS.Timeout | undefined
   private readonly idleMs: number
+  private promptInFlight = false
+  private cancelPendingStart = false
 
   constructor(sessionId: string, host: CodexHost, idleMs: number, opts: { emitter?: DraftEmitter; path?: readonly string[]; childOf?: CodexSession } = {}) {
     this.sessionId = sessionId
@@ -405,7 +407,7 @@ class CodexSession implements AdapterSession {
     return new Promise((r) => { this.idWaiters.push(r) })
   }
   setThread(id: string): void { this.threadId = id; for (const r of this.idWaiters.splice(0)) r(id) }
-  state(): 'idle' | 'running' | 'closed' { return this.dead ? 'closed' : this.turnId !== undefined ? 'running' : 'idle' }
+  state(): 'idle' | 'running' | 'closed' { return this.dead ? 'closed' : (this.turnId !== undefined || this.promptInFlight) ? 'running' : 'idle' }
   canSteer(): boolean { return this.turnId !== undefined && !this.dead }
   activeTasks(): number { return this.tasks.size }
   pendingRequests(): number { return this.pending.size }
@@ -417,37 +419,68 @@ class CodexSession implements AdapterSession {
     const trimmed = text.trim()
     const planMatch = /^\/plan(?:\s+([\s\S]+))?$/i.exec(trimmed)
     let promptText = text
-    if (planMatch) {
-      const arg = (planMatch[1] ?? '').trim()
-      if (!arg || /^(on|off|enter|exit|true|false)$/i.test(arg)) {
-        const nextPlan = !arg ? !this.planMode : /^(on|enter|true)$/i.test(arg)
-        const wireAtts = stripLocalAttachments(attachments)
-        this.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged', ...(origin ? { origin } : {}), ...(wireAtts ? { attachments: wireAtts } : {}) })
+    this.promptInFlight = true
+    this.cancelPendingStart = false
+    let interruptTurnId: string | undefined
+    try {
+      if (planMatch) {
+        const arg = (planMatch[1] ?? '').trim()
+        if (!arg || /^(on|off|enter|exit|true|false)$/i.test(arg)) {
+          const nextPlan = !arg ? !this.planMode : /^(on|enter|true)$/i.test(arg)
+          const wireAtts = stripLocalAttachments(attachments)
+          this.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged', ...(origin ? { origin } : {}), ...(wireAtts ? { attachments: wireAtts } : {}) })
+          this.emit({ kind: 'turn_started' })
+          await this.host.applyCollaborationMode(this, nextPlan ? 'plan' : 'default')
+          this.emit({ kind: 'text_delta', text: nextPlan ? 'Plan mode enabled.' : 'Plan mode disabled.' })
+          this.emit({ kind: 'turn_ended', outcome: { kind: 'completed' } })
+          this.scheduleIdle()
+          return
+        }
+        await this.host.applyCollaborationMode(this, 'plan')
+        if (this.cancelPendingStart) {
+          this.cancelPendingStart = false
+          this.scheduleIdle()
+          return
+        }
+        promptText = arg
+      }
+      if (this.model !== undefined) this.emit({ kind: 'model', model: this.model })
+      const wireAtts = stripLocalAttachments(attachments)
+      this.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged', ...(origin ? { origin } : {}), ...(wireAtts ? { attachments: wireAtts } : {}) })
+      const skills = promptText.trimStart().startsWith('/') ? await this.host.listSkills(this.cwd) : undefined
+      const collab = this.planMode || this.modeId !== undefined
+        ? await this.host.buildCollaborationMode(this, this.planMode ? 'plan' : 'default')
+        : undefined
+      if (this.cancelPendingStart) {
+        this.cancelPendingStart = false
         this.emit({ kind: 'turn_started' })
-        await this.host.applyCollaborationMode(this, nextPlan ? 'plan' : 'default')
-        this.emit({ kind: 'text_delta', text: nextPlan ? 'Plan mode enabled.' : 'Plan mode disabled.' })
-        this.emit({ kind: 'turn_ended', outcome: { kind: 'completed' } })
+        this.emit({ kind: 'turn_ended', outcome: { kind: 'aborted' } })
         this.scheduleIdle()
         return
       }
-      await this.host.applyCollaborationMode(this, 'plan')
-      promptText = arg
+      const reply = (await this.host.peer(this).request('turn/start', {
+        threadId: this.threadId, input: buildCodexUserInputs(promptText, attachments, skills),
+        // Effort is a per-turn override in the real TurnStartParams; the model is fixed by the thread.
+        ...(this.effort !== undefined ? { effort: this.effort } : {}),
+        ...(collab !== undefined ? { collaborationMode: collab } : {}),
+      }, { timeout: 0 })) as { turn?: { id?: string }; id?: string } | undefined
+      const id = reply?.turn?.id ?? reply?.id
+      if (id !== undefined && !this.host.completed.has(id)) {
+        // Assign `turnId` before `finally` clears `promptInFlight` so `state()` never dips to 'idle' mid-turn.
+        this.turnId = id
+        if (this.cancelPendingStart) {
+          this.cancelPendingStart = false
+          interruptTurnId = id
+        }
+      } else {
+        this.cancelPendingStart = false
+      }
+    } finally {
+      this.promptInFlight = false
     }
-    if (this.model !== undefined) this.emit({ kind: 'model', model: this.model })
-    const wireAtts = stripLocalAttachments(attachments)
-    this.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged', ...(origin ? { origin } : {}), ...(wireAtts ? { attachments: wireAtts } : {}) })
-    const skills = promptText.trimStart().startsWith('/') ? await this.host.listSkills(this.cwd) : undefined
-    const collab = this.planMode || this.modeId !== undefined
-      ? await this.host.buildCollaborationMode(this, this.planMode ? 'plan' : 'default')
-      : undefined
-    const reply = (await this.host.peer(this).request('turn/start', {
-      threadId: this.threadId, input: buildCodexUserInputs(promptText, attachments, skills),
-      // Effort is a per-turn override in the real TurnStartParams; the model is fixed by the thread.
-      ...(this.effort !== undefined ? { effort: this.effort } : {}),
-      ...(collab !== undefined ? { collaborationMode: collab } : {}),
-    }, { timeout: 0 })) as { turn?: { id?: string }; id?: string } | undefined
-    const id = reply?.turn?.id ?? reply?.id
-    if (id !== undefined && !this.host.completed.has(id)) this.turnId = id
+    if (interruptTurnId !== undefined) {
+      await this.host.peer(this).request('turn/interrupt', { threadId: this.threadId, turnId: interruptTurnId }, { timeout: 5_000 }).catch(() => undefined)
+    }
   }
   async steer(inputId: string, text: string, origin?: InputOrigin, attachments?: readonly LocalAttachment[]): Promise<boolean> {
     if (this.turnId === undefined) return false
@@ -648,8 +681,20 @@ class CodexSession implements AdapterSession {
     return { ok: false, error: `Unknown Codex command: /${cmd}` }
   }
   async cancel(): Promise<void> {
-    if (this.turnId === undefined) return
-    await this.host.peer(this).request('turn/interrupt', { threadId: this.threadId, turnId: this.turnId }, { timeout: 15_000 }).catch(() => undefined)
+    // Immediately unblock any pending approval/question prompt before sending `turn/interrupt` so Codex
+    // does not wait on user input before honoring cancellation.
+    if (this.pending.size > 0) {
+      for (const [reqId, fn] of [...this.pending]) {
+        this.pending.delete(reqId)
+        this.emit({ kind: 'app_request_cancelled', requestId: reqId })
+        if (!reqId.startsWith('async-')) fn(undefined)
+      }
+    }
+    if (this.turnId === undefined) {
+      if (this.promptInFlight) this.cancelPendingStart = true
+      return
+    }
+    await this.host.peer(this).request('turn/interrupt', { threadId: this.threadId, turnId: this.turnId }, { timeout: 5_000 }).catch(() => undefined)
   }
 
   async stopTask(taskId: string): Promise<boolean> {

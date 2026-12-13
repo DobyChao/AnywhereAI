@@ -356,6 +356,8 @@ export interface AgentAdapter {
   listSessions?(cwd?: string): Promise<EngineSessionMeta[]>
   /** Side question (fork / snapshot). Absent => the node answers `E_FORK_UNSUPPORTED` with a hint so the hub falls back to digest. */
   askSide?(opts: SideAskOptions): Promise<SideAskResult>
+  /** Optional stateless native fork from a persisted `engineRef` without spawning a live session process (e.g. idle Claude JSONL fork). */
+  forkOffline?(engineRef: string, boundary: 'last_turn_end' | 'now', opts?: ForkOptions & { claudeRoot?: string | undefined }): Promise<{ forkRef: string }>
   /** Refresh capabilities that need the engine (e.g. an ACP agent's advertised fork). Failures are ignored. */
   probeCapabilities?(): Promise<void>
   /** Discover slash commands, skills, and modes available for this agent (optionally scoped to `cwd` or `sessionId`). */

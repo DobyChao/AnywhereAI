@@ -855,6 +855,15 @@ class AcpSession implements AdapterSession {
   }
 
   async cancel(): Promise<void> {
+    // Immediately unblock any open permission/elicitation prompt before notifying `session/cancel` so ACP
+    // servers blocked awaiting user confirmation process cancellation right away.
+    if (this.pending.size > 0) {
+      for (const [reqId, entry] of [...this.pending]) {
+        this.pending.delete(reqId)
+        this.emitter.emit({ kind: 'app_request_cancelled', requestId: reqId })
+        entry.resolve(null)
+      }
+    }
     if (this.retryTimer !== undefined) {
       this.clearRetryTimer()
       if (this.running && !this.dead) {
@@ -3370,7 +3379,8 @@ class AcpHost {
         s.pending.set(requestId, {
           resolve: (input) => {
             ctx.signal.removeEventListener('abort', onAbort)
-            if (!input?.answers) { resolve({ action: 'decline' }); return }
+            if (input === null) { resolve({ action: 'cancel' }); return }
+            if (!input.answers) { resolve({ action: 'decline' }); return }
             resolve({ action: 'accept', content: input.answers })
           },
         })

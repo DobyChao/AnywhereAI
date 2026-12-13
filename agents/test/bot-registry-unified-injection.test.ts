@@ -292,13 +292,41 @@ test('bot-host.mjs reconcileBotFromRegistry syncs name/role/color/instructions/m
   })
   assert.equal(custom.changed, true)
   assert.equal(custom.patch.name, '新名')
-  assert.equal(custom.patch.brief, '新职责')
+  assert.equal(custom.patch.role, '新职责')
+  assert.equal(custom.patch.brief, undefined)
   assert.equal(custom.patch.color, '#43668e')
   assert.equal(custom.patch.model, 'deepseek/deepseek-reasoner')
   assert.equal(custom.patch.effort, 'high')
   assert.ok(String(custom.patch.instructions).includes(baseInstructions))
   assert.ok(String(custom.patch.instructions).includes('职责：新职责'))
   assert.ok(String(custom.patch.instructions).includes('只输出中文要点'))
+
+  // Idempotent convergence when DS-Bot already stores 40-char truncated name & 24-char truncated `role` (prevents revision storm).
+  const longName = 'session-5e0d484c-1d0d-4aae-ab86-34b6be13151f' // 44 chars
+  const longRole = '这是一个超过二十四个字符长度的非常长的Bot职责描述用于验证截断收敛'
+  const converged = reconcileBotFromRegistry({
+    bot: {
+      id: 'bot_long',
+      name: longName.slice(0, 40),
+      role: longRole.slice(0, 24),
+      color: 'deepseek',
+      model: 'deepseek/deepseek-chat',
+    },
+    regEntry: {
+      id: 'bot_long',
+      kind: 'custom',
+      name: longName,
+      role: longRole,
+      color: 'deepseek',
+      model: 'deepseek-chat',
+    },
+    provider: 'deepseek',
+    isChief: false,
+    baseInstructions,
+    availableModels: ['deepseek-chat'],
+  })
+  assert.equal(converged.changed, false)
+  assert.deepEqual(converged.patch, {})
 
   // Chief keeps internal sentinel name `Chief` so restart discovery never breaks,
   // and models belonging to another executor (e.g. `claude-sonnet-4-6`) are skipped safely on DSH.

@@ -169,7 +169,7 @@ const SILENT_REPLY_TOKENS = ['[NO_REPLY]', '[PASS]']
 export function isSilentNoReplyText(text) {
   if (typeof text !== 'string') return false
   const clean = text.trim().replace(/^`+|`+$/g, '').trim()
-  return /^\[(?:NO_REPLY|PASS)\]$/i.test(clean)
+  return /^\[(?:NO_REPLY|PASS)\](?:[^\s\p{P}\p{S}]?[\s\p{P}\p{S}]*)$/iu.test(clean)
 }
 function isPotentialSilentReplyPrefix(buf) {
   if (typeof buf !== 'string') return false

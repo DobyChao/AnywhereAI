@@ -183,6 +183,7 @@ interface PendingPermission {
   toolName: string
   input: Record<string, unknown>
   suggestions?: PermissionUpdate[]
+  path: readonly string[]
 }
 
 /** Async push-pull queue feeding `SDKUserMessage` into `query({ prompt })`. */
@@ -208,6 +209,13 @@ class UserMessageQueue {
       const w = this.waiter
       this.waiter = undefined
       w({ value: msg, done: false })
+    } else if (opts.priority === 'now') {
+      // Preserve FIFO order among multiple 'now' messages while jumping ahead of non-'now' queued messages.
+      let insertAt = 0
+      while (insertAt < this.items.length && (this.items[insertAt] as { priority?: string }).priority === 'now') {
+        insertAt++
+      }
+      this.items.splice(insertAt, 0, msg)
     } else {
       this.items.push(msg)
     }
@@ -1075,6 +1083,7 @@ export class ClaudeSdkSession implements AdapterSession {
       this.pending.set(requestId, {
         toolName,
         input,
+        path,
         ...(ctx.suggestions ? { suggestions: ctx.suggestions } : {}),
         resolve: (res) => {
           ctx.signal.removeEventListener('abort', onAbort)
@@ -1589,8 +1598,28 @@ export class ClaudeSdkSession implements AdapterSession {
     this.cancelRequested = true
     this.steeredPending = false
     this.awaitingLateSteerTurn = false
+    // Immediately unblock any pending `canUseTool` permission/question prompts before interrupting, so the CLI
+    // does not stall waiting for a permission response before honoring the interrupt control request.
+    if (this.pending.size > 0) {
+      for (const [reqId, p] of [...this.pending]) {
+        this.pending.delete(reqId)
+        this.emitter.emit({ kind: 'app_request_cancelled', requestId: reqId }, p.path)
+        p.resolve({ behavior: 'deny', message: 'Turn cancelled by user.', interrupt: true })
+      }
+    }
     if (!this.queryHandle || this.dead) return
-    try { await this.queryHandle.interrupt() } catch { /* ignore */ }
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      await Promise.race([
+        this.queryHandle.interrupt(),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, 5_000)
+          timer.unref?.()
+        }),
+      ])
+    } catch { /* ignore */ } finally {
+      if (timer !== undefined) clearTimeout(timer)
+    }
   }
 
   async stopTask(taskId: string): Promise<boolean> {
@@ -1702,11 +1731,27 @@ export class ClaudeSdkSession implements AdapterSession {
     if (q && typeof q.mcpServerStatus === 'function') {
       const deadline = Date.now() + 5_000
       let list: Array<Record<string, unknown>> = []
+      let emptyAttempts = 0
       while (!this.dead && Date.now() < deadline) {
         list = await q.mcpServerStatus().catch(() => [])
         const anyPending = list.some((s) => String(s['status'] ?? '').toLowerCase() === 'pending')
         if (list.length > 0 && !anyPending) break
-        await new Promise((r) => setTimeout(r, 200))
+        // Avoid spinning the full 5s deadline when no MCP servers exist. For isolated Bot sessions, never
+        // bail early on empty `mcpServerStatus()` unless initTools/initMcpServers already confirm both
+        // mandatory servers (`anywhere` and `anywhere-memory`) so cold-start registration never trips the circuit breaker.
+        if (!anyPending && list.length === 0) {
+          if (this.botRuntime) {
+            const hasInitAnywhere = this.initTools.some((t) => t.startsWith('mcp__anywhere__'))
+              || this.initMcpServers.some((s) => s.name === 'anywhere' && s.status !== 'pending')
+            const hasInitMemory = this.initTools.some((t) => t.startsWith('mcp__anywhere-memory__'))
+              || this.initMcpServers.some((s) => s.name === 'anywhere-memory' && s.status !== 'pending')
+            if (hasInitAnywhere && hasInitMemory) break
+          } else {
+            emptyAttempts++
+            if (this.initTools.length > 0 || emptyAttempts >= 3) break
+          }
+        }
+        await new Promise((r) => setTimeout(r, 150))
       }
       for (const srv of list) {
         const name = typeof srv['name'] === 'string' ? srv['name'] : ''
@@ -1726,7 +1771,7 @@ export class ClaudeSdkSession implements AdapterSession {
         }
       }
     }
-    if (mountedTools.length === 0 && mountedMemoryTools.length === 0 && this.initTools.length > 0) {
+    if (mountedTools.length === 0 && mountedMemoryTools.length === 0 && (this.initTools.length > 0 || this.initMcpServers.length > 0)) {
       for (const t of this.initTools) {
         if (t.startsWith('mcp__anywhere__')) mountedTools.push(t)
         else if (t.startsWith('mcp__anywhere-memory__')) mountedMemoryTools.push(t)
