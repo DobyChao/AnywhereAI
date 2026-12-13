@@ -91,7 +91,7 @@ const loadInlineTsx = async <T = Record<string, unknown>>(contents: string): Pro
 
 test('OrcaTranscript renders explicit closure footer for 0-summary finished turns, deduplicates reconciled interrupt notices, and leaves normal turns untouched', async () => {
   const mod = await loadInlineTsx<{
-    renderCases: () => { normalHtml: string; noSummaryHtml: string; reconciledHtml: string }
+    renderCases: () => { normalHtml: string; trailingThoughtHtml: string; noSummaryHtml: string; reconciledHtml: string }
   }>(`
     import React from 'react'
     import { renderToStaticMarkup } from 'react-dom/server'
@@ -123,6 +123,17 @@ test('OrcaTranscript renders explicit closure footer for 0-summary finished turn
         { t: 'turn.end', turn: 1, reason: 'done', at: t0 + 2500, seq: 6 },
       ])
 
+      // Case 1b: Completed turn WITH final reply followed by a trailing thought chunk (must NOT show no-summary footer)
+      const trailingThoughtTx = foldEvents([
+        { t: 'user', id: 'u1b', text: 'Analyze metrics', at: t0, seq: 1 },
+        { t: 'turn.start', turn: 1, at: t0 + 100, seq: 2 },
+        { t: 'tool.start', id: 'tc1', name: 'read_file', kind: 'read', title: 'Read report', at: t0 + 500, seq: 3 },
+        { t: 'tool.update', id: 'tc1', status: 'done', at: t0 + 1000, seq: 4 },
+        { t: 'text.delta', id: 'a1', text: '要不要我补跑剥离推理算 action？', at: t0 + 2000, seq: 5 },
+        { t: 'thought.delta', id: 'th_tail', text: 'Late post-answer thought summary.', at: t0 + 2300, seq: 6 },
+        { t: 'turn.end', turn: 1, reason: 'done', at: t0 + 2500, seq: 7 },
+      ])
+
       // Case 2: Completed turn with tools but 0 chars final reply
       const noSummaryTx = foldEvents([
         { t: 'user', id: 'u2', text: 'Edit files', at: t0, seq: 1 },
@@ -146,17 +157,22 @@ test('OrcaTranscript renders explicit closure footer for 0-summary finished turn
 
       return {
         normalHtml: renderToStaticMarkup(<StoreProvider><I18nProvider lang="zh"><OrcaTranscript {...baseProps} nodes={normalTx.nodes} turns={normalTx.turns} /></I18nProvider></StoreProvider>),
+        trailingThoughtHtml: renderToStaticMarkup(<StoreProvider><I18nProvider lang="zh"><OrcaTranscript {...baseProps} nodes={trailingThoughtTx.nodes} turns={trailingThoughtTx.turns} /></I18nProvider></StoreProvider>),
         noSummaryHtml: renderToStaticMarkup(<StoreProvider><I18nProvider lang="zh"><OrcaTranscript {...baseProps} nodes={noSummaryTx.nodes} turns={noSummaryTx.turns} /></I18nProvider></StoreProvider>),
         reconciledHtml: renderToStaticMarkup(<StoreProvider><I18nProvider lang="zh"><OrcaTranscript {...baseProps} nodes={reconciledTx.nodes} turns={reconciledTx.turns} /></I18nProvider></StoreProvider>),
       }
     }
   `)
 
-  const { normalHtml, noSummaryHtml, reconciledHtml } = mod.renderCases()
+  const { normalHtml, trailingThoughtHtml, noSummaryHtml, reconciledHtml } = mod.renderCases()
 
   // Case 1: Normal summary renders reply and NO fallback closure banner
   assert.match(normalHtml, /已完成修复并验证通过/)
   assert.ok(!normalHtml.includes('data-turn-closure'), 'normal turn with final reply must not render no-summary closure footer')
+
+  // Case 1b: Trailing thought after a full reply must NOT trigger false no-summary closure banner
+  assert.match(trailingThoughtHtml, /要不要我补跑剥离推理算 action/)
+  assert.ok(!trailingThoughtHtml.includes('data-turn-closure'), 'trailing thought alone after final answer must not render no-summary closure footer')
 
   // Case 2: 0-summary finished turn renders explicit closure footer with tool count and duration
   assert.ok(noSummaryHtml.includes('data-turn-closure="done"'), '0-summary finished turn must render explicit closure footer')

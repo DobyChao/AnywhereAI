@@ -734,6 +734,22 @@ export function summarizeRawAutomationText(text: string): string | undefined {
     const goal = taskLine ? taskLine.slice(5).trim() : ''
     return [proj ? `转发至 ${proj}` : '转发任务', goal].filter(Boolean).join('：').slice(0, 80)
   }
+  const utrMatch = /^\[用户直接会话汇报\s*·[^\]]*?第\s*(\d+)\s*轮[^\]]*\]$/.exec(first)
+  if (utrMatch) {
+    const turnLabel = `会话汇报 第 ${utrMatch[1]} 轮`
+    const queryLine = lines.find((l) => l.startsWith('用户提问：'))
+    const query = queryLine ? queryLine.slice(5).trim() : ''
+    if (query) return `${turnLabel}：${query}`.slice(0, 80)
+    const sesLine = lines.find((l) => l.startsWith('会话：'))
+    const ses = sesLine ? sesLine.slice(3).split('｜')[0]?.trim() ?? '' : ''
+    return [turnLabel, ses].filter(Boolean).join('：').slice(0, 80)
+  }
+  const stuckMatch = /^session\s+\S+\s+"([^"]+)"\s+has been running without activity for\s+(.+)$/i.exec(first)
+  if (stuckMatch) {
+    const title = stuckMatch[1]?.trim() ?? ''
+    const dur = stuckMatch[2]?.trim() ?? ''
+    return `会话无活动 ${dur}：${title}`.slice(0, 80)
+  }
   return undefined
 }
 

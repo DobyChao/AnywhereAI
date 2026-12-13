@@ -20,7 +20,7 @@ import { AlertCircle, Archive, Bot, CalendarDays, Check, ChevronDown, ChevronRig
 import './chat.css'
 import type { PageProps } from '../../App'
 import type { Agent, ChatMsg, Device, DeviceState, ProjectView, Session } from '../../data/types'
-import type { WorkingMode } from '../../lib/api/protocol'
+import type { SessionMeta, WorkingMode } from '../../lib/api/protocol'
 import { NOW, localIso } from '../../data/mock'
 import { useStore } from '../../lib/store'
 import { useLang, useT } from '../../lib/i18n'
@@ -69,7 +69,6 @@ import {
   getSessionHandbackStatus,
   getSessionHumanLease,
   postSessionHumanLease,
-  sendSessionMessageWithKeepLease,
   stopSessionHuman,
   type PendingHandbackSessionDto,
   type WaitingLeaseTaskDto,
@@ -118,18 +117,18 @@ import { dockUi } from '../../features/chat/answerUi'
 import { pendingCards } from '../../lib/api/answers'
 import { extraChat, reply } from './data'
 // live mode (opt-in, Settings > Server): real hub data through a thin adapter; every branch below is inert while no hub is configured
-import { useDemoMode, useLiveMode, hubClient, useHub, hubKey } from '../../lib/api'
+import { useDemoMode, useLiveMode, hubClient, useHub, hubKey, getHub, stableHubKey } from '../../lib/api'
 import { ServerRequiredState } from '../../features/live/ServerRequiredState'
 import { toWireAttachments } from '../../lib/api/attachments'
 import { isApiError } from '../../lib/api/client'
 import { clientStream } from '../../lib/api/clientStream'
-import { useLiveAgents, useLiveDevices, useLiveProjects, useLiveSessions, useLiveSession, openLiveSession, fetchLiveSessionMeta, patchAgentPreferences, markLiveSessionRead, recheckAgentAuth, removeCachedBotAgent, type LiveSendOptions } from '../../features/live/useLive'
+import { useLiveAgents, useLiveDevices, useLiveProjects, useLiveSessions, useLiveSession, openLiveSession, fetchLiveSessionMeta, patchAgentPreferences, patchCachedSessionMeta, markLiveSessionRead, recheckAgentAuth, removeCachedBotAgent, type LiveSendOptions } from '../../features/live/useLive'
 import { apiErrorText, deferredConfigToastText, useDeferredSessionPatch } from '../../features/chat/sessionConfigure'
 import { setupValue, type SshRelayStatus } from '../../lib/setup'
 import { useMonitor } from '../../lib/api/monitor'
 import { ConnBadge } from '../../features/live/ConnBadge'
 import { installLiveIngest } from '../../features/live/liveIngest'
-import { prefetchSession, prefetchSessions, prehydrateCachedSessions, ensureSnapshot, resolveEffectiveModeId, storeGet, storePatchMeta } from '../../features/live/sessionStore'
+import { prefetchSession, prefetchSessions, prehydrateCachedSessions, ensureSnapshot, resolveEffectiveModeId, storeGet, storePatchMeta, storeSetMeta } from '../../features/live/sessionStore'
 import { errText } from '../../features/live/errors'
 import { Inspector } from '../../features/inspector/Inspector'
 import { BotInfoTab } from '../../features/inspector/BotInfoTab'
@@ -1326,10 +1325,21 @@ function ChatPageInner({ param, go }: PageProps) {
         ...(safeUpToAt !== undefined ? { upToAt: safeUpToAt } : {}),
         ...(safeUpToSeq !== undefined ? { upToSeq: safeUpToSeq } : {}),
       }
-      const r = await hubClient.post<{ session: Session }>(`/api/v1/sessions/${encodeURIComponent(target.id)}/fork`, body)
-      await liveSessions.refresh().catch(() => undefined)
-      toast(t('chat.fork.done'))
-      if (r?.session?.id) goChatSession(r.session.id)
+      const r = await hubClient.post<{ session: SessionMeta }>(`/api/v1/sessions/${encodeURIComponent(target.id)}/fork`, body)
+      if (r?.session?.id) {
+        const hub = getHub()
+        if (hub) {
+          const hk = hubKey(hub)
+          storeSetMeta(hk, r.session.id, r.session)
+          patchCachedSessionMeta(hk, r.session, `live:${stableHubKey(hub)}:sessions`)
+        }
+        toast(t('chat.fork.done'))
+        goChatSession(r.session.id)
+        void liveSessions.refresh().catch(() => undefined)
+      } else {
+        await liveSessions.refresh().catch(() => undefined)
+        toast(t('chat.fork.done'))
+      }
     } catch (e) {
       const reason = isApiError(e) && e.details && typeof e.details === 'object' ? (e.details as { reason?: unknown }).reason : undefined
       if (isApiError(e) && e.code === 'E_FORK_UNSUPPORTED' && reason !== 'historical_fork_unsupported' && reason !== 'fork_point_unresolved') {
@@ -6369,9 +6379,14 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
     ? (ls.queue?.items ?? []).map((item) => {
         const origin = item.origin
         const cancellable = item.cancellable !== undefined ? item.cancellable : true
+        const previewText = item.preview?.trim() || '…'
+        const textTruncated = item.textTruncated === true
+          || (item.text === undefined && (item.preview?.length ?? 0) >= 200)
         return {
           id: item.inputId,
-          text: item.preview?.trim() || '…',
+          text: previewText,
+          ...(item.text ? { fullText: item.text } : {}),
+          ...(textTruncated ? { textTruncated: true } : {}),
           at: item.enqueuedAt ?? Date.now(),
           ...(origin ? { origin } : {}),
           cancellable,
@@ -6910,17 +6925,10 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
       const restoreDraftOnFail = () => {
         runs.restoreDraftIfEmpty(sid, { text: body || text, attachments })
       }
-      const sendReq = keepHumanLeaseOnSend
-        ? sendSessionMessageWithKeepLease(sid, {
-            text: body,
-            when: effectiveWhen,
-            ...(opts?.mode ? { mode: opts.mode } : {}),
-            ...(opts?.stopAndSend === true ? { stopAndSend: true } : {}),
-            ...(wireAttachments.length ? { attachments: wireAttachments } : {}),
-            inputId,
-            keepHumanLease: true,
-          })
-        : ls.send(body, effectiveWhen, wireAttachments.length ? wireAttachments : undefined, inputId, opts)
+      const sendOpts: LiveSendOptions | undefined = keepHumanLeaseOnSend
+        ? { ...(opts ?? {}), keepHumanLease: true }
+        : opts
+      const sendReq = ls.send(body, effectiveWhen, wireAttachments.length ? wireAttachments : undefined, inputId, sendOpts)
       sendReq.then((r) => {
         if (r.stopAndSent) {
           if (markOptimistic) setSendMark((cur) => (cur?.at === sentAt ? undefined : cur))
@@ -7066,7 +7074,7 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
     if (liveOn) {
       void ls.editQueued(id, trimmed).catch((e) => toast(apiErrorText(t, e), { tone: 'danger' }))
     } else {
-      runs.setQueue(sid, (q) => q.map((x) => (x.id === id ? { ...x, text: trimmed } : x)))
+      runs.setQueue(sid, (q) => q.map((x) => (x.id === id ? { ...x, text: trimmed, fullText: trimmed } : x)))
     }
   }
   const removeQueuedItem = (id: string) => {
@@ -7078,16 +7086,17 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
       runs.setQueue(sid, (q) => q.filter((x) => x.id !== id))
     }
   }
-  const steerQueuedItem = (id: string) => {
+  const steerQueuedItem = (id: string, editedText?: string) => {
     const target = queue.find((x) => x.id === id)
     if (target && !isQueuedItemCancellable(target)) return
+    const nextText = editedText?.trim() || undefined
     if (liveOn) {
-      void ls.steerQueued(id)
+      void ls.steerQueued(id, nextText)
         .then((r) => {
           if (r?.stopAndSent) toast(t('cx.delivery.stopAndSentToast'))
         })
         .catch((e) => toast(apiErrorText(t, e), { tone: 'danger' }))
-    } else if (!runs.steer(sid, id)) {
+    } else if (!runs.steer(sid, id, nextText)) {
       toast(t('cx.queue.noSteer'))
     }
   }

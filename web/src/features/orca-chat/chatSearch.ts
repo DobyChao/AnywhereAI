@@ -34,6 +34,16 @@ export interface SearchableBlockLike {
     name?: string
     output?: string
     input?: unknown
+    hub?: { text?: string }
+    procNodes?: ReadonlyArray<{
+      k?: string
+      text?: string
+      name?: string
+      title?: string
+      summary?: string
+      output?: string
+      input?: unknown
+    }>
   }>
 }
 
@@ -91,6 +101,18 @@ export function extractGroupSearchText(group: readonly SearchableBlockLike[]): s
         if (it.output) parts.push(it.output)
         const inp = collectTextFromInput(it.input)
         if (inp) parts.push(inp)
+        if (it.hub?.text) parts.push(it.hub.text)
+        if (it.procNodes) {
+          for (const pn of it.procNodes) {
+            if (pn.text) parts.push(pn.text)
+            if (pn.title) parts.push(pn.title)
+            if (pn.summary) parts.push(pn.summary)
+            if (pn.name) parts.push(pn.name)
+            if (pn.output) parts.push(pn.output)
+            const pin = collectTextFromInput(pn.input)
+            if (pin) parts.push(pin)
+          }
+        }
       }
     }
   }

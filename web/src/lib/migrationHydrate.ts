@@ -19,6 +19,7 @@ import {
   type HubDevice,
 } from './api/mappers'
 import type { SessionMeta } from './api/protocol'
+import { stripHeavySessionListFields } from '../features/live/liveSessionHelpers'
 import { put } from './cache'
 import type { MigrationProgressEvent, MigrationStrategy } from './setup'
 import {
@@ -482,7 +483,7 @@ export async function hydrateHubAfterMigration(
     `live:${shk}:projects:status=active&include_stats=true`,
   )
   d.putCache(`live:${hk}:projects:status=active`, projects, `live:${shk}:projects:status=active`)
-  d.putCache(`live:${hk}:sessions`, sessions, `live:${shk}:sessions`)
+  d.putCache(`live:${hk}:sessions`, sessions.map(stripHeavySessionListFields), `live:${shk}:sessions`)
 
   // 6. Hydrate Vault documents / folders / bot profiles before entering the app.
   emit('sync_docs', 80, 'migration.progress.syncDocs')

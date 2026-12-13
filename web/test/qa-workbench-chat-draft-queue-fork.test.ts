@@ -297,3 +297,121 @@ test('TranscriptFolder tracks turn endedSeq and AssistantMsg fork button sends t
     'AssistantMsg fork button must pass selected turn endedAt and endedSeq',
   )
 })
+
+test('QueueDock commits edited text on steer, uses Save button while editing, and sessionStore optimistic queue handles stale echoes and rollbacks', async () => {
+  const docksSrc = readFileSync(new URL('../src/features/chat/docks.tsx', import.meta.url), 'utf8')
+  const useLiveSrc = readFileSync(new URL('../src/features/live/useLive.ts', import.meta.url), 'utf8')
+  const chatSrc = readFileSync(new URL('../src/pages/chat/index.tsx', import.meta.url), 'utf8')
+
+  // 1. Clicking interrupt (→) while editing must pass edited text atomically to onSteer(q.id, next) rather than discarding it
+  assert.match(docksSrc, /if \(next && next !== baseline\)\s*\{\s*onSteer\(q\.id, next\)/, 'QueueDock must commit edited text atomically into onSteer')
+  assert.match(docksSrc, /<textarea[\s\S]*?cx-queue-edit/, 'QueueDock must use textarea so multiline queued messages preserve newlines on edit')
+  assert.match(docksSrc, /data-queue-action="save"/, 'QueueDock must render an explicit Save button while editing')
+  assert.match(docksSrc, /q\.fullText \?\? q\.text/, 'QueueDock must edit fullText instead of truncated preview')
+  assert.match(useLiveSrc, /const pendingQueueEdits = new Map/, 'useLive must track in-flight queue edits at module level across session switches')
+  assert.match(useLiveSrc, /const queueControlLanes = new Map/, 'useLive must serialize per-session queue mutations at module level')
+  assert.match(chatSrc, /patchCachedSessionMeta\(hk, r\.session/, 'forkSession must patch session list cache and navigate immediately')
+
+  // 2. Exercise composable storeOptimisticQueue overlays + storeSetQueue + truncated item edit guard
+  const mod = await loadInlineTsx<{
+    run: () => {
+      afterOptimistic: string | undefined
+      afterStaleEcho: string | undefined
+      afterNewServerRev: string | undefined
+      afterRollbackIgnoredWhenSuperseded: string | undefined
+      afterRollbackOnSameRev: string | undefined
+      afterSequentialFirstCommit: string | undefined
+      afterOverlappingSendsFirstCommit: string[]
+      afterFreshSessionRev0Snapshot: string[]
+      afterCommitSameRevPrompt: number
+      truncatedEditable: boolean
+    }
+  }>(`
+    import { storeGet, storeOptimisticQueue, storeSetQueue } from './src/features/live/sessionStore'
+    import { isQueuedItemEditable } from './src/features/chat/docks'
+
+    export function run() {
+      const hub = 'http://hub.local'
+      const sid = 'ses_opt_queue_1'
+      const itemA = { inputId: 'u1', status: 'queued' as const, position: 0, preview: 'old text' }
+      storeSetQueue(hub, sid, { sessionId: sid, revision: 10, items: [itemA] })
+
+      // Optimistic edit survives stale rev=10 echo; when rev=11 changes u1 to a different server text, server wins
+      const h1 = storeOptimisticQueue(hub, sid, (items, ctx) => {
+        if (ctx.serverRev > 10 && ctx.serverItems.find((x) => x.inputId === 'u1')?.preview !== 'old text') return items
+        return items.map((x) => (x.inputId === 'u1' ? { ...x, preview: 'new text' } : x))
+      })
+      const afterOptimistic = storeGet(hub, sid)?.queue?.items[0]?.preview
+      storeSetQueue(hub, sid, { sessionId: sid, revision: 10, items: [itemA] })
+      const afterStaleEcho = storeGet(hub, sid)?.queue?.items[0]?.preview
+      storeSetQueue(hub, sid, { sessionId: sid, revision: 11, items: [{ ...itemA, preview: 'server confirmed' }] })
+      const afterNewServerRev = storeGet(hub, sid)?.queue?.items[0]?.preview
+      h1.rollback()
+      const afterRollbackIgnoredWhenSuperseded = storeGet(hub, sid)?.queue?.items[0]?.preview
+
+      // Double overlapping failed edits: both roll back cleanly to exact server item ('server confirmed')
+      const h2a = storeOptimisticQueue(hub, sid, (items) => items.map((x) => (x.inputId === 'u1' ? { ...x, preview: 'failed edit 1' } : x)))
+      const h2b = storeOptimisticQueue(hub, sid, (items) => items.map((x) => (x.inputId === 'u1' ? { ...x, preview: 'failed edit 2' } : x)))
+      h2a.rollback()
+      h2b.rollback()
+      const afterRollbackOnSameRev = storeGet(hub, sid)?.queue?.items[0]?.preview
+
+      // Sequential overlapping edits (edit1 commits rev=12 'v1' while edit2 'v2' is still queued): UI must stay 'v2' without snapping back to 'v1'
+      const hSeq1 = storeOptimisticQueue(hub, sid, (items) => items.map((x) => (x.inputId === 'u1' ? { ...x, preview: 'v1' } : x)))
+      const hSeq2 = storeOptimisticQueue(hub, sid, (items) => items.map((x) => (x.inputId === 'u1' ? { ...x, preview: 'v2' } : x)))
+      hSeq1.commit({ sessionId: sid, revision: 12, items: [{ ...itemA, preview: 'v1' }] })
+      const afterSequentialFirstCommit = storeGet(hub, sid)?.queue?.items[0]?.preview
+      hSeq2.commit({ sessionId: sid, revision: 13, items: [{ ...itemA, preview: 'v2' }] })
+
+      // Overlapping queued sends A and B: when A commits with rev=14 ([u1, sA]), B stays visible without flicker
+      const sA = { inputId: 'sA', status: 'queued' as const, position: 1, preview: 'send A' }
+      const sB = { inputId: 'sB', status: 'queued' as const, position: 2, preview: 'send B' }
+      const hSendA = storeOptimisticQueue(hub, sid, (items) => (items.some((x) => x.inputId === 'sA') ? items : [...items, sA]))
+      const hSendB = storeOptimisticQueue(hub, sid, (items) => (items.some((x) => x.inputId === 'sB') ? items : [...items, sB]))
+      hSendA.commit({ sessionId: sid, revision: 14, items: [{ ...itemA, preview: 'v2' }, sA] })
+      const afterOverlappingSendsFirstCommit = (storeGet(hub, sid)?.queue?.items ?? []).map((x) => x.inputId)
+      hSendB.commit({ sessionId: sid, revision: 15, items: [{ ...itemA, preview: 'v2' }, sA, sB] })
+
+      // Fresh session (serverQueue === null): initial rev=0 empty snapshot must NOT wipe in-flight optimistic send
+      const sidFresh = 'ses_opt_queue_fresh'
+      const hFresh = storeOptimisticQueue(hub, sidFresh, (items) => (items.some((x) => x.inputId === 'f1') ? items : [...items, { inputId: 'f1', status: 'queued' as const, position: 0, preview: 'first queued' }]))
+      storeSetQueue(hub, sidFresh, { sessionId: sidFresh, revision: 0, items: [] })
+      const afterFreshSessionRev0Snapshot = (storeGet(hub, sidFresh)?.queue?.items ?? []).map((x) => x.inputId)
+      hFresh.rollback()
+
+      // Commit/rollback when server returns empty queue at same rev=0 (e.g. after_turn ran immediately as prompt)
+      const sid2 = 'ses_opt_queue_2'
+      storeSetQueue(hub, sid2, { sessionId: sid2, revision: 0, items: [] })
+      const h3 = storeOptimisticQueue(hub, sid2, (items) => [...items, { inputId: 'u2', status: 'queued' as const, position: 0, preview: 'queued?' }])
+      h3.rollback()
+      storeSetQueue(hub, sid2, { sessionId: sid2, revision: 0, items: [] })
+      const afterCommitSameRevPrompt = storeGet(hub, sid2)?.queue?.items.length ?? -1
+
+      const truncatedEditable = isQueuedItemEditable({ origin: { kind: 'user' }, cancellable: true, textTruncated: true })
+
+      return {
+        afterOptimistic,
+        afterStaleEcho,
+        afterNewServerRev,
+        afterRollbackOnSameRev,
+        afterRollbackIgnoredWhenSuperseded,
+        afterSequentialFirstCommit,
+        afterOverlappingSendsFirstCommit,
+        afterFreshSessionRev0Snapshot,
+        afterCommitSameRevPrompt,
+        truncatedEditable,
+      }
+    }
+  `)
+  const res = mod.run()
+  assert.equal(res.afterOptimistic, 'new text')
+  assert.equal(res.afterStaleEcho, 'new text', 'stale SSE echo at baseRev must NOT clobber active optimistic edit')
+  assert.equal(res.afterNewServerRev, 'server confirmed', 'newer server revision with distinct text must supersede optimistic edit')
+  assert.equal(res.afterRollbackIgnoredWhenSuperseded, 'server confirmed', 'late rollback must NOT overwrite newer server revision')
+  assert.equal(res.afterRollbackOnSameRev, 'server confirmed', 'double failed edits must roll back cleanly to exact server item')
+  assert.equal(res.afterSequentialFirstCommit, 'v2', 'committing edit1 must NOT snap UI back from edit2 to edit1')
+  assert.deepEqual(res.afterOverlappingSendsFirstCommit, ['u1', 'sA', 'sB'], 'committing send A must NOT flicker out in-flight send B')
+  assert.deepEqual(res.afterFreshSessionRev0Snapshot, ['f1'], 'initial rev=0 empty snapshot must NOT wipe in-flight optimistic send')
+  assert.equal(res.afterCommitSameRevPrompt, 0, 'rollback + rev=0 empty queue must clear optimistic item')
+  assert.equal(res.truncatedEditable, false, 'truncated >40k-char or legacy >200-char items must disable inline edit rather than corrupting text')
+})

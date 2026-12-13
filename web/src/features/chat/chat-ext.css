@@ -338,7 +338,7 @@ button.cx-att-link:hover { border-color: var(--line-strong); background: var(--s
   flex: none;
 }
 .cx-queue-text { font-size: 14px; line-height: 1.45; color: var(--text); min-width: 0; }
-.cx-queue-edit { flex: 1; min-width: 0; height: 30px; padding: 2px 8px; font-size: 13.5px; }
+.cx-queue-edit { flex: 1; min-width: 0; min-height: 30px; height: auto; padding: 4px 8px; font-size: 13.5px; line-height: 1.4; resize: none; }
 .cx-queue-actions { display: inline-flex; align-items: center; gap: 2px; flex: none; }
 .cx-queue-act {
   display: inline-flex;

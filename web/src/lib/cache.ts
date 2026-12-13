@@ -21,14 +21,124 @@ const inFlight = new Map<string, InFlightEntry>()
 const fetchGen = new Map<string, number>()
 const keyListeners = new Map<string, Set<() => void>>()
 const LS_PREFIX = 'aa.cache.'
-const LS_MAX_BYTES = 200_000   // one snapshot larger than this is not worth the main-thread JSON cost
+const LS_MAX_BYTES = 512_000   // snapshots larger than this spill to IndexedDB overflow instead of being silently dropped
 const LS_PERSIST_DEBOUNCE_MS = 500
-let lsBudget = 1_536_000       // total across all snapshots; trimmed oldest-first when exceeded
+let lsBudget = 3_072_000       // total across all localStorage snapshots; trimmed oldest-first when exceeded
 let lsIndexLoaded = false
 const lsIndex = new Map<string, { size: number; at: number }>()
 const pendingPersist = new Map<string, string>() // memKey -> storageKey
 let persistTimer: ReturnType<typeof setTimeout> | null = null
 let persistFlushBound = false
+
+const IDB_NAME = 'aa-snapshot-cache'
+const IDB_VERSION = 1
+const IDB_STORE = 'snapshots'
+let idbPromise: Promise<IDBDatabase | null> | null = null
+
+function openOverflowDb(): Promise<IDBDatabase | null> {
+  if (typeof indexedDB === 'undefined' || indexedDB === null) return Promise.resolve(null)
+  idbPromise ??= new Promise((resolve) => {
+    try {
+      const req = indexedDB.open(IDB_NAME, IDB_VERSION)
+      req.onupgradeneeded = () => {
+        const db = req.result
+        if (!db.objectStoreNames.contains(IDB_STORE)) db.createObjectStore(IDB_STORE)
+      }
+      req.onsuccess = () => resolve(req.result)
+      req.onerror = () => resolve(null)
+      req.onblocked = () => resolve(null)
+    } catch { resolve(null) }
+  })
+  return idbPromise
+}
+
+async function readOverflow(storageKey: string): Promise<Entry | null> {
+  const db = await openOverflowDb()
+  if (!db) return null
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(IDB_STORE, 'readonly')
+      const req = tx.objectStore(IDB_STORE).get(storageKey)
+      req.onsuccess = () => {
+        const e = req.result as Entry | undefined
+        resolve(e && typeof e.at === 'number' ? e : null)
+      }
+      req.onerror = () => resolve(null)
+    } catch { resolve(null) }
+  })
+}
+
+async function writeOverflow(storageKey: string, entry: Entry): Promise<boolean> {
+  const db = await openOverflowDb()
+  if (!db) return false
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(IDB_STORE, 'readwrite')
+      tx.objectStore(IDB_STORE).put(entry, storageKey)
+      tx.oncomplete = () => resolve(true)
+      tx.onerror = () => resolve(false)
+      tx.onabort = () => resolve(false)
+    } catch { resolve(false) }
+  })
+}
+
+async function deleteOverflow(storageKey: string): Promise<void> {
+  const db = await openOverflowDb()
+  if (!db) return
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(IDB_STORE, 'readwrite')
+      tx.objectStore(IDB_STORE).delete(storageKey)
+      tx.oncomplete = () => resolve()
+      tx.onerror = () => resolve()
+      tx.onabort = () => resolve()
+    } catch { resolve() }
+  })
+}
+
+async function deleteOverflowPrefix(prefix: string): Promise<void> {
+  const db = await openOverflowDb()
+  if (!db) return
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(IDB_STORE, 'readwrite')
+      const store = tx.objectStore(IDB_STORE)
+      const req = store.openCursor()
+      req.onsuccess = () => {
+        const cursor = req.result
+        if (!cursor) return
+        if (typeof cursor.key === 'string' && cursor.key.startsWith(prefix)) {
+          cursor.delete()
+        }
+        cursor.continue()
+      }
+      tx.oncomplete = () => resolve()
+      tx.onerror = () => resolve()
+      tx.onabort = () => resolve()
+    } catch { resolve() }
+  })
+}
+
+/** Async hydration from IndexedDB overflow when synchronous localStorage snapshot missed (e.g. >512 KB list). */
+export async function hydratePersisted<T>(key: string, persistKey?: string): Promise<{ value: T; at: number } | null> {
+  const memHit = mem.get(key)
+  if (memHit) return { value: memHit.value as T, at: memHit.at }
+  const storageKey = persistKey ?? key
+  const lsHit = readLS(storageKey)
+  if (lsHit) {
+    mem.set(key, lsHit)
+    return { value: lsHit.value as T, at: lsHit.at }
+  }
+  const genBefore = fetchGen.get(key) ?? 0
+  const idbHit = await readOverflow(storageKey)
+  if (!idbHit) return null
+  if ((fetchGen.get(key) ?? 0) !== genBefore) return null
+  const cur = mem.get(key)
+  if (cur && cur.at >= idbHit.at) return { value: cur.value as T, at: cur.at }
+  mem.set(key, idbHit)
+  notifyKey(key)
+  return { value: idbHit.value as T, at: idbHit.at }
+}
 
 function subscribeKey(key: string, fn: () => void): () => void {
   let set = keyListeners.get(key)
@@ -97,14 +207,29 @@ function flushPersist() {
   for (const [memKey, storageKey] of pairs) {
     const entry = mem.get(memKey)
     if (!entry) continue
+    const fullKey = LS_PREFIX + storageKey
+    let persistedToLs = false
     try {
       const raw = JSON.stringify(entry)
-      if (raw.length > LS_MAX_BYTES) continue
-      const fullKey = LS_PREFIX + storageKey
-      localStorage.setItem(fullKey, raw)
-      if (lsIndexLoaded) lsIndex.set(fullKey, { size: raw.length, at: entry.at })
-      wrote = true
-    } catch { /* quota / private mode */ }
+      if (raw.length <= LS_MAX_BYTES) {
+        localStorage.setItem(fullKey, raw)
+        if (lsIndexLoaded) lsIndex.set(fullKey, { size: raw.length, at: entry.at })
+        wrote = true
+        persistedToLs = true
+        void deleteOverflow(storageKey)
+      }
+    } catch { /* quota / private mode: fall through to IndexedDB overflow */ }
+    if (!persistedToLs) {
+      // Never silently discard large snapshots (e.g. session lists): spill to IndexedDB overflow and only remove
+      // an older localStorage entry after IDB commits so restarts always keep durable data.
+      void writeOverflow(storageKey, entry).then((ok) => {
+        if (!ok) return
+        try {
+          localStorage.removeItem(fullKey)
+          lsIndex.delete(fullKey)
+        } catch { /* ignore */ }
+      })
+    }
   }
   if (wrote) trimLS()
 }
@@ -113,6 +238,7 @@ function bindPersistFlush() {
   if (persistFlushBound || typeof window === 'undefined') return
   persistFlushBound = true
   window.addEventListener?.('pagehide', flushPersist)
+  window.addEventListener?.('beforeunload', flushPersist)
   if (typeof document !== 'undefined') {
     document.addEventListener?.('visibilitychange', () => {
       if (document.visibilityState === 'hidden') flushPersist()
@@ -177,6 +303,7 @@ export function invalidate(key: string, persistKey?: string) {
   const storageKey = persistKey ?? key
   lsIndex.delete(LS_PREFIX + storageKey)
   try { localStorage.removeItem(LS_PREFIX + storageKey) } catch { /* ignore */ }
+  void deleteOverflow(storageKey)
 }
 
 /** Drop all persisted snapshots whose storage key starts with `prefix` (e.g. when clearing/switching hubs). */
@@ -192,6 +319,7 @@ export function clearPersistedPrefix(prefix: string) {
       lsIndex.delete(k)
     }
   } catch { /* storage blocked */ }
+  void deleteOverflowPrefix(prefix)
 }
 
 /** Test/QA hook: pretend the browser is short on space. */
@@ -316,6 +444,9 @@ export function useCached<T>(key: string, fetcher: () => Promise<T> | T, opts: C
         return { key, data: hit.value, at: hit.at, error: null, refreshing: false }
       })
     })
+    if (storageKey && !snapshot<T>(key, storageKey)) {
+      void hydratePersisted<T>(key, storageKey)
+    }
     void run()
     return () => { off(); seq.current++ }
   }, [enabled, key, storageKey, run, ttl])

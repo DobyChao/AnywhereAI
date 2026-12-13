@@ -24,11 +24,23 @@ export function isVisibleLiveSession(
 }
 
 /**
+ * Strip heavy per-session slash-command catalogs (often 10–30 KB each) from list entries so the top-100 session list
+ * stays compact (~30–50 KB instead of 600 KB–1.5 MB) and always persists cleanly across client restarts.
+ * Active chat views fetch full per-session commands via `/snapshot`, `GET /sessions/:id`, and `/commands`.
+ */
+export function stripHeavySessionListFields(meta: SessionMeta): SessionMeta {
+  if (!meta || meta.commands === undefined) return meta
+  const { commands: _dropped, ...slim } = meta
+  return slim
+}
+
+/**
  * Apply an authoritative SSE `meta` frame to `live:<hk>:sessions`.
  * Returns `true` when the frame was fully handled (including intentionally ignoring absent
  * hidden `worker` / `ask-fork` sessions so callers do NOT fire redundant REST list refetches).
  */
-export function patchCachedSessionMeta(hk: string, meta: SessionMeta, persistKey?: string): boolean {
+export function patchCachedSessionMeta(hk: string, rawMeta: SessionMeta, persistKey?: string): boolean {
+  const meta = stripHeavySessionListFields(rawMeta)
   const key = `live:${hk}:sessions`
   const persistTarget: boolean | string = persistKey ?? true
   const cur = snapshot<SessionMeta[]>(key, persistKey)

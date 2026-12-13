@@ -14,6 +14,10 @@ export interface SessionPrefs { model?: string; effort: Effort; permission: Perm
 export interface QueuedMsg {
   id: string
   text: string
+  /** Full text when `text` is a truncated 200-char preview, so inline editing never truncates long messages. */
+  fullText?: string
+  /** True when the queued item's body exceeded the inline transfer cap (or came from a legacy node without `text`). */
+  textTruncated?: boolean
   at?: number
   attachments?: UserAttachment[]
   origin?: { kind: 'user' | 'notification' | 'automation'; source?: string }
@@ -157,15 +161,17 @@ export function useChatRuns(o: { lang: Lang; activeId?: string; target: (sid: st
 
   const setQueue = useCallback((sid: string, f: (q: QueuedMsg[]) => QueuedMsg[]) => setData((d) => ({ ...d, queue: { ...d.queue, [sid]: f(d.queue[sid] ?? []) } })), [])
   /** Force-send a queued message: starts immediately when idle, steers natively when supported, otherwise stops the active turn and promotes the item to the front of the queue. */
-  const steer = useCallback((sid: string, qid: string): boolean => {
-    const q = dataRef.current.queue[sid]?.find((x) => x.id === qid); const r = runs.current.get(sid)
-    if (!q) return false
+  const steer = useCallback((sid: string, qid: string, editedText?: string): boolean => {
+    const raw = dataRef.current.queue[sid]?.find((x) => x.id === qid); const r = runs.current.get(sid)
+    if (!raw) return false
+    const trimmed = editedText?.trim()
+    const q = trimmed ? { ...raw, text: trimmed, fullText: trimmed } : raw
     if (!r) {
       setQueue(sid, (l) => l.filter((x) => x.id !== qid))
-      start(sid, q.text, q.attachments)
+      start(sid, q.fullText ?? q.text, q.attachments)
       return true
     }
-    if (r.steer(q.text)) {
+    if (r.steer(q.fullText ?? q.text)) {
       setQueue(sid, (l) => l.filter((x) => x.id !== qid))
       return true
     }

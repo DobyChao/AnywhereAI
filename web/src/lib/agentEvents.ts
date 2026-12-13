@@ -182,10 +182,10 @@ export function stripPreTurnContext(text: string): string {
   return out
 }
 
-/** True when an assistant message is an intentional silent-absorption marker (`[NO_REPLY]` / `[PASS]`). */
+/** True when an assistant message is an intentional silent-absorption marker (`[NO_REPLY]` / `[PASS]`, tolerating a stray 1-char/punctuation EOS artifact like `[NO_REPLY]根`). */
 export function isSilentNoReplyText(text: string): boolean {
   const clean = text.trim().replace(/^`+|`+$/g, '').trim()
-  return /^\[(?:NO_REPLY|PASS)\]$/i.test(clean)
+  return /^\[(?:NO_REPLY|PASS)\](?:[^\s\p{P}\p{S}]?[\s\p{P}\p{S}]*)$/iu.test(clean)
 }
 
 /** Finished turns that intentionally ended with `[NO_REPLY]` / `[PASS]` and produced no user-facing text. */
@@ -219,7 +219,12 @@ export function finalAnswerIds(nodes: TNode[], turns: Transcript['turns'] = {}):
   const out = new Map<number, string>()
   for (let i = nodes.length - 1; i >= 0; i--) {
     const n = nodes[i]!, turn = turnAt[i]!
-    if (isProcessNode(n)) { blocked.add(turn); continue }
+    if (isProcessNode(n)) {
+      // A trailing `thought` alone after a finished reply (e.g. late ACP thought chunk) does not
+      // turn that reply into pre-tool commentary; only real work steps (`tool` / `agent` / `plan`) do.
+      if (n.k !== 'thought') blocked.add(turn)
+      continue
+    }
     if (n.k === 'assistant' && n.text.trim() && !isSilentNoReplyText(n.text)) {
       if (!blocked.has(turn) && !out.has(turn) && finished(turn)) out.set(turn, n.id)
       blocked.add(turn)          // an earlier sentence of the same turn is commentary, never the answer

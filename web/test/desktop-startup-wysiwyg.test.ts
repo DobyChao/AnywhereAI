@@ -198,6 +198,148 @@ test('cache persistKey survives distinct in-memory hub keys and clears on clearP
   }
 })
 
+test('stripHeavySessionListFields strips commands so 100-session cache persists across restarts and IDB overflow handles oversized snapshots', async () => {
+  const lsStore = new Map<string, string>()
+  const idbStore = new Map<string, unknown>()
+  const g = globalThis as Record<string, unknown>
+  const prevLS = g.localStorage
+  const prevIDB = g.indexedDB
+  const lsProxy = new Proxy(
+    {
+      getItem: (k: string) => lsStore.get(k) ?? null,
+      setItem: (k: string, v: string) => { lsStore.set(k, String(v)) },
+      removeItem: (k: string) => { lsStore.delete(k) },
+      clear: () => { lsStore.clear() },
+      get length() { return lsStore.size },
+      key: (i: number) => [...lsStore.keys()][i] ?? null,
+    },
+    {
+      ownKeys: () => [...lsStore.keys()],
+      getOwnPropertyDescriptor: (_t, prop) => (
+        typeof prop === 'string' && lsStore.has(prop)
+          ? { enumerable: true, configurable: true, value: lsStore.get(prop) }
+          : undefined
+      ),
+    },
+  )
+  // Minimal in-memory IndexedDB stub supporting get/put/delete/openCursor for overflow cache verification.
+  const fakeIdb = {
+    open() {
+      const req: Record<string, any> = {}
+      const db = {
+        objectStoreNames: { contains: () => true },
+        createObjectStore: () => ({}),
+        transaction() {
+          const tx: Record<string, any> = {}
+          const finish = () => queueMicrotask(() => tx.oncomplete?.())
+          return Object.assign(tx, {
+            objectStore: () => ({
+              get(k: string) {
+                const r: Record<string, any> = {}
+                queueMicrotask(() => { r.result = idbStore.get(k); r.onsuccess?.(); finish() })
+                return r
+              },
+              put(v: unknown, k: string) { idbStore.set(k, v); finish() },
+              delete(k: string) { idbStore.delete(k); finish() },
+              openCursor() {
+                const r: Record<string, any> = {}
+                const keys = [...idbStore.keys()]
+                let idx = 0
+                const step = () => {
+                  if (idx >= keys.length) { r.result = null; r.onsuccess?.(); finish(); return }
+                  const k = keys[idx++]!
+                  r.result = { key: k, delete: () => idbStore.delete(k), continue: () => queueMicrotask(step) }
+                  r.onsuccess?.()
+                }
+                queueMicrotask(step)
+                return r
+              },
+            }),
+          })
+        },
+      }
+      queueMicrotask(() => { req.result = db; req.onsuccess?.() })
+      return req
+    },
+  }
+  g.localStorage = lsProxy
+  g.indexedDB = fakeIdb
+  try {
+    const mod = await loadInlineTsx<{
+      runCheck: () => Promise<{
+        strippedBytes: number
+        lsRestoredCount: number
+        lsRestoredHasCommands: boolean
+        overflowRestoredCount: number
+      }>
+    }>(`
+      import { put, snapshot, hydratePersisted, __setSnapshotBudget } from './src/lib/cache.ts'
+      import { stripHeavySessionListFields, patchCachedSessionMeta } from './src/features/live/liveSessionHelpers.ts'
+
+      export async function runCheck() {
+        const bigCommands = Array.from({ length: 120 }, (_, i) => ({
+          name: 'cmd_' + i,
+          description: 'A long slash command description repeated across every session ' + 'x'.repeat(80),
+          source: 'native' as const,
+        }))
+        const sessions = Array.from({ length: 100 }, (_, i) => stripHeavySessionListFields({
+          id: 'ses_' + i,
+          agentId: 'antigravity',
+          deviceId: 'dev_1',
+          title: 'Project session ' + i,
+          state: 'idle',
+          startedBy: 'you',
+          writes: true,
+          noProject: false,
+          permissionMode: 'full',
+          queued: 0,
+          privacy: 'normal',
+          kind: 'normal',
+          createdAt: 1000 + i,
+          lastAt: 2000 + i,
+          lastSeq: 10,
+          turnCount: 3,
+          titleSource: 'user',
+          pendingCount: 0,
+          projectId: 'prj_1',
+          projectPin: 'auto',
+          commands: bigCommands,
+        }))
+        const persistKey = 'live:local-app:sessions'
+        put('live:boot-1:sessions', sessions, persistKey)
+        patchCachedSessionMeta('boot-1', { ...sessions[0]!, title: 'Updated title', commands: bigCommands }, persistKey)
+        __setSnapshotBudget(3_072_000)
+
+        const rawLs = globalThis.localStorage.getItem('aa.cache.' + persistKey) ?? ''
+        const lsRestored = snapshot<any[]>('live:boot-2:sessions', persistKey)
+
+        // Also test an oversized >600KB snapshot spilling cleanly to IndexedDB overflow instead of being dropped.
+        const hugeKey = 'live:local-app:huge-list'
+        const hugeItems = Array.from({ length: 300 }, (_, i) => ({ id: 'big_' + i, blob: 'z'.repeat(2200) }))
+        put('live:boot-1:huge', hugeItems, hugeKey)
+        __setSnapshotBudget(3_072_000)
+        await new Promise((r) => setTimeout(r, 20))
+        const overflowRestored = await hydratePersisted<any[]>('live:boot-2:huge', hugeKey)
+
+        return {
+          strippedBytes: rawLs.length,
+          lsRestoredCount: lsRestored?.value.length ?? 0,
+          lsRestoredHasCommands: Boolean(lsRestored?.value.some((s) => s.commands !== undefined)),
+          overflowRestoredCount: overflowRestored?.value.length ?? 0,
+        }
+      }
+    `)
+    const res = await mod.runCheck()
+    assert.ok(res.strippedBytes > 0 && res.strippedBytes < 100_000, `100 slim sessions should fit easily in localStorage (got ${res.strippedBytes} bytes)`)
+    assert.equal(res.lsRestoredCount, 100, 'all 100 sessions should restore synchronously across restart')
+    assert.equal(res.lsRestoredHasCommands, false, 'patchCachedSessionMeta must not re-introduce heavy commands into persisted session list')
+    assert.equal(res.overflowRestoredCount, 300, 'oversized >512KB snapshot must survive restart via IndexedDB overflow')
+  } finally {
+    g.localStorage = prevLS
+    g.indexedDB = prevIDB
+  }
+})
+
 test('patchCachedSessionMeta never evicts target Chief/Keeper session when 100 newer CLI sessions exist', async () => {
   const mod = await loadInlineTsx<{
     runCheck: () => { count: number; hasTarget: boolean }

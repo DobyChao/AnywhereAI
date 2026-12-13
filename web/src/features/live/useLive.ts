@@ -14,14 +14,14 @@ import { ApiError, isApiError } from '../../lib/api/client'
 import { AnswerTracker, IDLE, submitAnswer, type AnswerPayload, type AnswerState } from '../../lib/api/answers'
 import type { PendingRequestSummary } from '../../../../packages/protocol/src/recovery.ts'
 import { mapAgent, mapDevice, mapProjectBoard, mapSession, parseProjectsResponse, parseTasks, wireAgentId, type HubAgent, type HubDevice, type MappedSession, type MappedTask } from '../../lib/api/mappers'
-import { isVisibleLiveSession, patchCachedSessionMeta, sessionAnswerKey } from './liveSessionHelpers'
-export { isVisibleLiveSession, patchCachedSessionMeta, sessionAnswerKey }
+import { isVisibleLiveSession, patchCachedSessionMeta, sessionAnswerKey, stripHeavySessionListFields } from './liveSessionHelpers'
+export { isVisibleLiveSession, patchCachedSessionMeta, sessionAnswerKey, stripHeavySessionListFields }
 import type { DeliverResult, SessionEvent, SessionMeta, SessionQueueState } from '../../lib/api/protocol'
 import type { InputAttachment } from '../../../../packages/protocol/src/deliver.ts'
 import type { ConnState } from '../../lib/api/stream'
 import { clientStream, type ClientStreamState } from '../../lib/api/clientStream'
 import { onNativeAppState } from '../../lib/native'
-import { ensureOpeningBlock, ensureSnapshot, hydrateFromCache, revealOlder, storeEnsure, storeGet, storeSetMeta, storeSetQueue, storeView, subscribeSession } from './sessionStore'
+import { ensureOpeningBlock, ensureSnapshot, hydrateFromCache, revealOlder, storeEnsure, storeGet, storeOptimisticQueue, storeSetMeta, storeSetQueue, storeView, subscribeSession } from './sessionStore'
 
 const REFRESH_DEGRADED_MS = 15_000
 const REFRESH_LIVE_MS = 45_000
@@ -367,7 +367,7 @@ export function useLiveSessions(): LiveList<Session> {
   const l = useLiveList<{ sessions: SessionMeta[] }, SessionMeta>(
     'sessions',
     '/api/v1/sessions?limit=100',
-    (r) => r.sessions.filter(isVisibleLiveSession),
+    (r) => r.sessions.filter(isVisibleLiveSession).map(stripHeavySessionListFields),
     { persist: true, skipRefreshOnCursorReplay: true },
   )
   const hub = useHub()
@@ -403,7 +403,7 @@ export function useLiveSessions(): LiveList<Session> {
   return { ...l, data: useSharedMap(l.data, mappedSessions, mapSession) }
 }
 export function useLiveTasks(): LiveList<MappedTask> {
-  const l = useLiveList<{ tasks: unknown[] }, MappedTask>('tasks', '/api/v1/tasks?limit=100', (r) => parseTasks(r), { staggerMs: 1_400 })
+  const l = useLiveList<{ tasks: unknown[] }, MappedTask>('tasks', '/api/v1/tasks?limit=100', (r) => parseTasks(r), { persist: true, staggerMs: 1_400 })
   const hub = useHub()
   useSharedFeed(hub ? `tasks-frames:${hubKey(hub)}` : null, l.refresh, (refresh) => {
     let due: number | null = null
@@ -488,7 +488,12 @@ export function useLiveProjectBoard(projectId: string | undefined, enabled = tru
   const c = useCached<ProjectBoard | null>(
     `live:${hubKey(hub)}:project-board:${projectId ?? ''}`,
     async () => (projectId ? mapProjectBoard(await hubClient.get<unknown>(`/api/v1/projects/${encodeURIComponent(projectId)}/board`)) : null),
-    { ttl: 6_000, enabled: on },
+    {
+      ttl: 6_000,
+      persist: on,
+      persistKey: on ? `live:${stableHubKey(hub)}:project-board:${projectId ?? ''}` : undefined,
+      enabled: on,
+    },
   )
   useInterval(() => {
     const live = clientStream().state === 'live'
@@ -579,6 +584,7 @@ export interface SessionAskResponse {
 export interface LiveSendOptions {
   mode?: 'interrupt' | 'queue'
   stopAndSend?: boolean
+  keepHumanLease?: boolean
 }
 
 export interface LiveSession {
@@ -597,7 +603,7 @@ export interface LiveSession {
   ask: (question: string, mode?: 'auto' | 'fork' | 'snapshot' | 'digest') => Promise<SessionAskResponse>
   withdrawQueued: (inputId: string) => Promise<void>
   editQueued: (inputId: string, text: string) => Promise<void>
-  steerQueued: (inputId: string) => Promise<{ steered?: boolean; landed?: 'prompt' | 'steer' | 'stop_and_send'; interrupted?: boolean; stopAndSent?: boolean } | void>
+  steerQueued: (inputId: string, editedText?: string) => Promise<{ steered?: boolean; landed?: 'prompt' | 'steer' | 'stop_and_send'; interrupted?: boolean; stopAndSent?: boolean } | void>
   stop: (dropQueue?: boolean, stopBackgroundTasks?: boolean) => Promise<void>
   stopTask: (taskId: string) => Promise<{ stopped: boolean }>
   archive: () => Promise<void>
@@ -617,6 +623,58 @@ export interface LiveSession {
 /** A warm session older than this is refreshed in the background (paint first, never block the switch). */
 const REVALIDATE_MS = 120_000
 const connOf = (s: ClientStreamState): ConnState => (s === 'idle' ? 'connecting' : s)
+
+/**
+ * Module-level per-(hub, session) queue-control coordination maps whose lifetime matches module-level `sessionStore`
+ * (surviving `<Conversation key={selected.id}>` unmount/remount across conversation switches while RPCs are in flight).
+ */
+let nextQueueEditSeq = 0
+const queueControlLanes = new Map<string, Promise<void>>()
+const pendingQueueSends = new Map<string, Promise<'queued' | 'not_queued'>>()
+const pendingQueueEdits = new Map<string, { text: string; seq: number }>()
+const latestQueueEditSeq = new Map<string, number>()
+/** Monotonic watermark per (hub, session, inputId): any edit with `seq <= watermark` was superseded by steer/withdraw. */
+const supersededQueueEditSeq = new Map<string, number>()
+
+function queueSessionKey(hk: string | null | undefined, sid: string): string {
+  return `${hk ?? ''}\u0000${sid}`
+}
+function queueItemKey(hk: string | null | undefined, sid: string, inputId: string): string {
+  return `${hk ?? ''}\u0000${sid}\u0000${inputId}`
+}
+function markQueueEditSuperseded(itemKey: string): number {
+  const mark = ++nextQueueEditSeq
+  supersededQueueEditSeq.set(itemKey, Math.max(supersededQueueEditSeq.get(itemKey) ?? 0, mark))
+  if (supersededQueueEditSeq.size > 500) {
+    const oldest = supersededQueueEditSeq.keys().next().value
+    if (oldest !== undefined) supersededQueueEditSeq.delete(oldest)
+  }
+  return mark
+}
+function runInQueueLane<T>(laneKey: string, fn: () => Promise<T>): Promise<T> {
+  const prev = queueControlLanes.get(laneKey) ?? Promise.resolve()
+  const next = prev.then(fn, fn)
+  const settled = next.then(() => undefined, () => undefined)
+  queueControlLanes.set(laneKey, settled)
+  void settled.finally(() => {
+    if (queueControlLanes.get(laneKey) === settled) {
+      queueControlLanes.delete(laneKey)
+    }
+  })
+  return next
+}
+function fallbackPatchedQueue(
+  hk: string,
+  sid: string,
+  patch: (items: SessionQueueState['items']) => SessionQueueState['items'],
+): SessionQueueState {
+  const cur = storeGet(hk, sid)?.serverQueue
+  return {
+    sessionId: sid,
+    revision: cur?.revision ?? 0,
+    items: patch(cur?.items ?? []),
+  }
+}
 
 /** CHAT-03: Module-scoped AnswerTracker cache keyed by hub + session so switching sessions preserves locks & idempotency keys. */
 const SESSION_ANSWER_TRACKER_LIMIT = 64
@@ -775,17 +833,73 @@ export function useLiveSession(id: string | undefined, opts?: { pendingOpen?: bo
     if (!id) throw new ApiError('E_SESSION_NOT_FOUND', 'no session')
     // inputId (uuid) + clientMessageId make a retry of the same logical message idempotent on the hub
     const inputId = providedInputId ?? crypto.randomUUID()
-    return hubClient.post<DeliverResult>(`/api/v1/sessions/${encodeURIComponent(id)}/messages`, {
+    const itemKey = queueItemKey(hk, id, inputId)
+    const isQueueIntent = when === 'after_turn' || when === 'when_idle' || opts?.mode === 'queue'
+    const buildOptimisticItem = (position: number) => ({
+      inputId,
+      status: 'queued' as const,
+      position,
+      when,
+      preview: text.trim().slice(0, 200),
+      ...(text.length >= 200 && text.length <= 40_000 ? { text } : {}),
+      ...(text.length > 40_000 ? { textTruncated: true } : {}),
+      origin: { kind: 'user' as const },
+      cancellable: true,
+      enqueuedAt: Date.now(),
+    })
+    const optimistic = hk && isQueueIntent
+      ? storeOptimisticQueue(hk, id, (items) => (
+          items.some((x) => x.inputId === inputId)
+            ? items
+            : [...items, buildOptimisticItem(items.length)]
+        ))
+      : null
+    const req = hubClient.post<DeliverResult>(`/api/v1/sessions/${encodeURIComponent(id)}/messages`, {
       text,
       when,
       ...(opts?.mode ? { mode: opts.mode } : {}),
       ...(opts?.stopAndSend === true ? { stopAndSend: true } : {}),
+      ...(opts?.keepHumanLease === true ? { keepHumanLease: true } : {}),
       inputId,
       clientMessageId: `cm_${inputId}`,
       origin: { kind: 'user' },
       ...(attachments?.length ? { attachments } : {}),
     }, { idempotentRetry: true, retries: 2 })
-  }, [id])
+    if (isQueueIntent) {
+      const outcome = req.then<'queued' | 'not_queued', 'not_queued'>(
+        (r) => (r.landed === 'queue' ? 'queued' : 'not_queued'),
+        () => 'not_queued',
+      )
+      pendingQueueSends.set(itemKey, outcome)
+      void outcome.finally(() => {
+        if (pendingQueueSends.get(itemKey) === outcome) {
+          pendingQueueSends.delete(itemKey)
+        }
+      })
+    }
+    try {
+      const r = await req
+      if (optimistic) {
+        if (r.landed === 'queue') {
+          // On older nodes that omit inline `DeliverResult.queue`, patch a synthetic same-revision queue so the
+          // newly queued item never vanishes before SSE arrives (the next SSE revision cleanly supersedes it).
+          const resolvedQueue = r.queue ?? (hk ? fallbackPatchedQueue(hk, id, (items) => (
+            items.some((x) => x.inputId === inputId) ? items : [...items, buildOptimisticItem(items.length)]
+          )) : undefined)
+          optimistic.commit(resolvedQueue)
+        } else {
+          optimistic.rollback()
+          if (hk && r.queue) storeSetQueue(hk, id, r.queue)
+        }
+      } else if (hk && r.queue) {
+        storeSetQueue(hk, id, r.queue)
+      }
+      return r
+    } catch (e) {
+      optimistic?.rollback()
+      throw e
+    }
+  }, [hk, id])
   const ask = useCallback(async (question: string, mode: 'auto' | 'fork' | 'snapshot' | 'digest' = 'auto') => {
     if (!id) throw new ApiError('E_SESSION_NOT_FOUND', 'no session')
     return hubClient.post<SessionAskResponse>(`/api/v1/sessions/${encodeURIComponent(id)}/ask`, {
@@ -795,38 +909,124 @@ export function useLiveSession(id: string | undefined, opts?: { pendingOpen?: bo
   }, [id])
   const withdrawQueued = useCallback(async (inputId: string) => {
     if (!id) throw new ApiError('E_SESSION_NOT_FOUND', 'no session')
-    const r = await hubClient.delete<{ ok?: boolean; withdrawn?: boolean; inputId?: string; queue?: SessionQueueState }>(`/api/v1/sessions/${encodeURIComponent(id)}/queue/${encodeURIComponent(inputId)}`)
-    if (!hk) return
-    if (r?.queue) storeSetQueue(hk, id, r.queue)
-    else {
-      const cur = storeGet(hk, id)?.queue
-      if (cur) storeSetQueue(hk, id, { ...cur, items: cur.items.filter((x) => x.inputId !== inputId) })
+    const laneKey = queueSessionKey(hk, id)
+    const itemKey = queueItemKey(hk, id, inputId)
+    markQueueEditSuperseded(itemKey)
+    pendingQueueEdits.delete(itemKey)
+    const optimistic = hk
+      ? storeOptimisticQueue(hk, id, (items) => items.filter((x) => x.inputId !== inputId))
+      : null
+    try {
+      await runInQueueLane(laneKey, async () => {
+        const inFlightSend = pendingQueueSends.get(itemKey)
+        if (inFlightSend && (await inFlightSend) !== 'queued') {
+          optimistic?.rollback()
+          return
+        }
+        const r = await hubClient.delete<{ ok?: boolean; withdrawn?: boolean; inputId?: string; queue?: SessionQueueState }>(`/api/v1/sessions/${encodeURIComponent(id)}/queue/${encodeURIComponent(inputId)}`)
+        if (optimistic) {
+          const resolvedQueue = r?.queue ?? (hk ? fallbackPatchedQueue(hk, id, (items) => items.filter((x) => x.inputId !== inputId)) : undefined)
+          optimistic.commit(resolvedQueue)
+        }
+      })
+    } catch (e) {
+      optimistic?.rollback()
+      throw e
     }
   }, [hk, id])
   const editQueued = useCallback(async (inputId: string, text: string) => {
     if (!id) throw new ApiError('E_SESSION_NOT_FOUND', 'no session')
-    const r = await hubClient.patch<{ ok?: boolean; updated?: boolean; inputId?: string; queue?: SessionQueueState }>(`/api/v1/sessions/${encodeURIComponent(id)}/queue/${encodeURIComponent(inputId)}`, { text })
-    if (!hk) return
-    if (r?.queue) storeSetQueue(hk, id, r.queue)
-    else {
-      const cur = storeGet(hk, id)?.queue
-      if (cur) storeSetQueue(hk, id, { ...cur, items: cur.items.map((x) => (x.inputId === inputId ? { ...x, preview: text.slice(0, 200) } : x)) })
+    const laneKey = queueSessionKey(hk, id)
+    const itemKey = queueItemKey(hk, id, inputId)
+    const seq = ++nextQueueEditSeq
+    latestQueueEditSeq.set(itemKey, seq)
+    pendingQueueEdits.set(itemKey, { text, seq })
+    const nextPreview = text.slice(0, 200)
+    const nextFullText = text.length >= 200 && text.length <= 40_000 ? text : undefined
+    const nextTruncated = text.length > 40_000 ? true : undefined
+    const applyItemEdit = (items: SessionQueueState['items']): SessionQueueState['items'] => items.map((x) => {
+      if (x.inputId !== inputId) return x
+      const { text: _oldText, textTruncated: _oldTrunc, ...rest } = x
+      void _oldText
+      void _oldTrunc
+      return {
+        ...rest,
+        preview: nextPreview,
+        ...(nextFullText !== undefined ? { text: nextFullText } : {}),
+        ...(nextTruncated ? { textTruncated: true } : {}),
+      }
+    })
+    const optimistic = hk
+      ? storeOptimisticQueue(hk, id, (items) => applyItemEdit(items))
+      : null
+    try {
+      await runInQueueLane(laneKey, async () => {
+        const inFlightSend = pendingQueueSends.get(itemKey)
+        if (inFlightSend && (await inFlightSend) !== 'queued') {
+          if (pendingQueueEdits.get(itemKey)?.seq === seq) pendingQueueEdits.delete(itemKey)
+          if (latestQueueEditSeq.get(itemKey) === seq) latestQueueEditSeq.delete(itemKey)
+          optimistic?.rollback()
+          return
+        }
+        // If a newer edit or steer/withdraw superseded this edit while waiting in the lane, skip the stale PATCH.
+        if ((supersededQueueEditSeq.get(itemKey) ?? 0) >= seq || latestQueueEditSeq.get(itemKey) !== seq) {
+          optimistic?.commit()
+          return
+        }
+        const r = await hubClient.patch<{ ok?: boolean; updated?: boolean; inputId?: string; queue?: SessionQueueState }>(`/api/v1/sessions/${encodeURIComponent(id)}/queue/${encodeURIComponent(inputId)}`, { text })
+        if (pendingQueueEdits.get(itemKey)?.seq === seq) pendingQueueEdits.delete(itemKey)
+        if (latestQueueEditSeq.get(itemKey) === seq) latestQueueEditSeq.delete(itemKey)
+        if (optimistic) {
+          const resolvedQueue = r?.queue ?? (hk ? fallbackPatchedQueue(hk, id, applyItemEdit) : undefined)
+          optimistic.commit(resolvedQueue)
+        }
+      })
+    } catch (e) {
+      if (pendingQueueEdits.get(itemKey)?.seq === seq) pendingQueueEdits.delete(itemKey)
+      if (latestQueueEditSeq.get(itemKey) === seq) latestQueueEditSeq.delete(itemKey)
+      optimistic?.rollback()
+      // Suppress benign 409 not_queued when this edit was superseded by an immediate user steer or withdraw.
+      if ((supersededQueueEditSeq.get(itemKey) ?? 0) >= seq && isApiError(e) && e.code === 'E_CONFLICT') {
+        return
+      }
+      throw e
     }
   }, [hk, id])
-  const steerQueued = useCallback(async (inputId: string) => {
+  const steerQueued = useCallback(async (inputId: string, editedText?: string) => {
     if (!id) throw new ApiError('E_SESSION_NOT_FOUND', 'no session')
-    const r = await hubClient.post<{ ok?: boolean; steered?: boolean; landed?: 'prompt' | 'steer' | 'stop_and_send'; interrupted?: boolean; stopAndSent?: boolean; inputId?: string; queue?: SessionQueueState }>(
-      `/api/v1/sessions/${encodeURIComponent(id)}/queue/${encodeURIComponent(inputId)}/steer`,
-      { stopIfUnsupported: true },
-    )
-    if (hk) {
-      if (r?.queue) storeSetQueue(hk, id, r.queue)
-      else {
-        const cur = storeGet(hk, id)?.queue
-        if (cur) storeSetQueue(hk, id, { ...cur, items: cur.items.filter((x) => x.inputId !== inputId) })
-      }
+    const laneKey = queueSessionKey(hk, id)
+    const itemKey = queueItemKey(hk, id, inputId)
+    const pendingEdit = pendingQueueEdits.get(itemKey)
+    const effectiveText = (editedText?.trim() || pendingEdit?.text?.trim() || undefined)
+    markQueueEditSuperseded(itemKey)
+    pendingQueueEdits.delete(itemKey)
+    const optimistic = hk
+      ? storeOptimisticQueue(hk, id, (items) => items.filter((x) => x.inputId !== inputId))
+      : null
+    try {
+      return await runInQueueLane(laneKey, async () => {
+        const inFlightSend = pendingQueueSends.get(itemKey)
+        if (inFlightSend && (await inFlightSend) !== 'queued') {
+          optimistic?.rollback()
+          return undefined
+        }
+        const r = await hubClient.post<{ ok?: boolean; steered?: boolean; landed?: 'prompt' | 'steer' | 'stop_and_send'; interrupted?: boolean; stopAndSent?: boolean; inputId?: string; queue?: SessionQueueState }>(
+          `/api/v1/sessions/${encodeURIComponent(id)}/queue/${encodeURIComponent(inputId)}/steer`,
+          {
+            stopIfUnsupported: true,
+            ...(effectiveText !== undefined ? { text: effectiveText } : {}),
+          },
+        )
+        if (optimistic) {
+          const resolvedQueue = r?.queue ?? (hk ? fallbackPatchedQueue(hk, id, (items) => items.filter((x) => x.inputId !== inputId)) : undefined)
+          optimistic.commit(resolvedQueue)
+        }
+        return r
+      })
+    } catch (e) {
+      optimistic?.rollback()
+      throw e
     }
-    return r
   }, [hk, id])
   const stop = useCallback(async (dropQueue = false, stopBackgroundTasks?: boolean) => {
     if (id) await hubClient.post(`/api/v1/sessions/${encodeURIComponent(id)}/stop`, {

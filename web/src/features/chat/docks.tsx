@@ -4,7 +4,7 @@
  * decision implementation in `decisionCards.tsx` (kept for the presentation script and older callers);
  * there is no second visual/interaction path here anymore.
  */
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { ArrowRight, Unlink } from 'lucide-react'
 import { Check, ChevronDown, Lock, Pencil, Trash2 } from '../../ui/icons'
 import type { TodoItem } from '../../data/types'
@@ -59,9 +59,9 @@ export function isQueuedItemCancellable(item: Pick<QueuedMsg, 'cancellable' | 'o
   return true
 }
 
-/** True iff the human user authored this queued item and may edit its text inline. */
-export function isQueuedItemEditable(item: Pick<QueuedMsg, 'cancellable' | 'origin'>): boolean {
-  return isQueuedItemCancellable(item) && (item.origin === undefined || item.origin.kind === 'user')
+/** True iff the human user authored this queued item and its full untruncated text is available for inline editing. */
+export function isQueuedItemEditable(item: Pick<QueuedMsg, 'cancellable' | 'origin' | 'textTruncated'>): boolean {
+  return isQueuedItemCancellable(item) && (item.origin === undefined || item.origin.kind === 'user') && item.textTruncated !== true
 }
 
 /** Optional short source-badge i18n key for non-user automatic queued items. */
@@ -90,14 +90,26 @@ export function QueueDock({ items, canSteer, busy = true, supportsDirectSteer = 
   supportsDirectSteer?: boolean
   onEdit: (id: string, text: string) => void
   onRemove: (id: string) => void
-  onSteer: (id: string) => void
+  onSteer: (id: string, editedText?: string) => void
 }) {
   const t = useT()
   const [editing, setEditing] = useState<string | null>(null)
   const [val, setVal] = useState('')
   const [collapsed, setCollapsed] = useState(false)
   const editHandledRef = useRef(false)
+  useEffect(() => {
+    if (editing !== null && !items.some((q) => q.id === editing)) {
+      editHandledRef.current = true
+      setEditing(null)
+    }
+  }, [editing, items])
   if (!items.length) return null
+  const editableTextOf = (q: QueuedMsg): string => q.fullText ?? q.text
+  const commitEdit = (q: QueuedMsg): void => {
+    const next = val.trim()
+    const baseline = editableTextOf(q).trim()
+    if (next && next !== baseline) onEdit(q.id, next)
+  }
   const interruptLabel = busy ? t('cx.queue.interruptNow') : t('cx.queue.sendNow')
   const interruptHint = !busy
     ? t('cx.queue.sendNowHint')
@@ -125,6 +137,7 @@ export function QueueDock({ items, canSteer, busy = true, supportsDirectSteer = 
               const canEdit = isQueuedItemEditable(q)
               const isAuto = q.origin !== undefined && q.origin.kind !== 'user'
               const badgeKey = queuedItemBadgeKey(q.origin)
+              const isEditingRow = editing === q.id && canEdit
               return (
                 <li
                   key={q.id}
@@ -138,15 +151,20 @@ export function QueueDock({ items, canSteer, busy = true, supportsDirectSteer = 
                       {t(badgeKey)}
                     </span>
                   )}
-                  {editing === q.id && canEdit
-                    ? <input className="input cx-queue-edit" autoFocus value={val} aria-label={t('cx.queue.edit')} onChange={(e) => setVal(e.target.value)}
+                  {isEditingRow
+                    ? <textarea
+                        className="input cx-queue-edit"
+                        autoFocus
+                        rows={val.includes('\n') ? Math.min(6, val.split('\n').length) : 1}
+                        value={val}
+                        aria-label={t('cx.queue.edit')}
+                        onChange={(e) => setVal(e.target.value)}
                         onKeyDown={(e) => {
                           if (e.nativeEvent.isComposing || e.keyCode === 229) return
-                          if (e.key === 'Enter') {
+                          if (e.key === 'Enter' && !e.shiftKey) {
                             e.preventDefault()
                             editHandledRef.current = true
-                            const next = val.trim()
-                            if (next && next !== q.text) onEdit(q.id, next)
+                            commitEdit(q)
                             setEditing(null)
                           } else if (e.key === 'Escape') {
                             e.preventDefault()
@@ -157,11 +175,10 @@ export function QueueDock({ items, canSteer, busy = true, supportsDirectSteer = 
                         onBlur={() => {
                           if (editHandledRef.current) return
                           editHandledRef.current = true
-                          const next = val.trim()
-                          if (next && next !== q.text) onEdit(q.id, next)
+                          commitEdit(q)
                           setEditing(null)
                         }} />
-                    : <span className="cx-queue-text clamp-1 grow" title={q.text}>{q.text}</span>}
+                    : <span className="cx-queue-text clamp-1 grow" title={editableTextOf(q)}>{q.text}</span>}
                   {canCancel && (
                     <div className="cx-queue-actions">
                       {canSteer && (
@@ -173,7 +190,24 @@ export function QueueDock({ items, canSteer, busy = true, supportsDirectSteer = 
                           title={interruptHint}
                           onMouseDown={(e) => e.preventDefault()}
                           onClick={() => {
-                            if (editing === q.id) { editHandledRef.current = true; setEditing(null) }
+                            if (isEditingRow) {
+                              editHandledRef.current = true
+                              const next = val.trim()
+                              const baseline = editableTextOf(q).trim()
+                              setEditing(null)
+                              if (next && next !== baseline) {
+                                onSteer(q.id, next)
+                              } else {
+                                onSteer(q.id)
+                              }
+                              return
+                            }
+                            if (editing !== null) {
+                              const prev = items.find((x) => x.id === editing)
+                              editHandledRef.current = true
+                              if (prev && isQueuedItemEditable(prev)) commitEdit(prev)
+                              setEditing(null)
+                            }
                             onSteer(q.id)
                           }}
                         >
@@ -181,16 +215,45 @@ export function QueueDock({ items, canSteer, busy = true, supportsDirectSteer = 
                         </button>
                       )}
                       {canEdit && (
-                        <button
-                          type="button"
-                          className="cx-queue-act"
-                          data-queue-action="edit"
-                          aria-label={t('cx.queue.edit')}
-                          title={t('cx.queue.edit')}
-                          onClick={() => { editHandledRef.current = false; setEditing(q.id); setVal(q.text) }}
-                        >
-                          <Pencil size={14} strokeWidth={1.7} aria-hidden />
-                        </button>
+                        isEditingRow
+                          ? (
+                            <button
+                              type="button"
+                              className="cx-queue-act"
+                              data-queue-action="save"
+                              aria-label={t('common.save')}
+                              title={t('common.save')}
+                              onMouseDown={(e) => e.preventDefault()}
+                              onClick={() => {
+                                editHandledRef.current = true
+                                commitEdit(q)
+                                setEditing(null)
+                              }}
+                            >
+                              <Check size={14} strokeWidth={1.9} aria-hidden />
+                            </button>
+                          )
+                          : (
+                            <button
+                              type="button"
+                              className="cx-queue-act"
+                              data-queue-action="edit"
+                              aria-label={t('cx.queue.edit')}
+                              title={t('cx.queue.edit')}
+                              onMouseDown={(e) => e.preventDefault()}
+                              onClick={() => {
+                                if (editing !== null && editing !== q.id) {
+                                  const prev = items.find((x) => x.id === editing)
+                                  if (prev && isQueuedItemEditable(prev)) commitEdit(prev)
+                                }
+                                editHandledRef.current = false
+                                setEditing(q.id)
+                                setVal(editableTextOf(q))
+                              }}
+                            >
+                              <Pencil size={14} strokeWidth={1.7} aria-hidden />
+                            </button>
+                          )
                       )}
                       <button
                         type="button"

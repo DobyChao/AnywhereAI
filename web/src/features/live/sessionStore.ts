@@ -20,6 +20,14 @@ import { Timeline, projectAll } from '../../lib/api/timeline'
 import type { PendingRequestSummary } from '../../../../packages/protocol/src/recovery.ts'
 import { EMPTY_TRANSCRIPT, TranscriptFolder, type AgentEvent, type Transcript } from '../../lib/agentEvents'
 
+interface QueueOverlay {
+  id: number
+  apply: (
+    items: SessionQueueState['items'],
+    ctx: { serverRev: number; serverItems: SessionQueueState['items'] },
+  ) => SessionQueueState['items']
+}
+
 export interface SessionEntry {
   hub: string
   id: string
@@ -35,6 +43,10 @@ export interface SessionEntry {
   /** Partial command/mode patches received before the first full `SessionMeta` arrives (never fabricates `state: 'idle'`). */
   pendingMeta: Partial<SessionMeta> | null
   queue: SessionQueueState | null
+  /** Last authoritative server queue received via SSE, snapshot, or RPC reply. */
+  serverQueue: SessionQueueState | null
+  /** Active in-flight optimistic queue overlays applied deterministically on top of `serverQueue`. */
+  queueOverlays: QueueOverlay[]
   pending: PendingRequestSummary[]
   lastSeq: number
   /** When the last snapshot succeeded (0 = never: views show a skeleton and fetch it). */
@@ -584,7 +596,7 @@ export function storeEnsure(hub: string, sid: string): SessionEntry {
   if (!entry) {
     entry = {
       hub, id: sid, events: [], web: [], tl: null, folder: null, transcript: EMPTY_TRANSCRIPT,
-      meta: null, pendingMeta: null, queue: null, pending: [], lastSeq: 0, fetchedAt: 0, lastFrameAt: 0, lastError: null,
+      meta: null, pendingMeta: null, queue: null, serverQueue: null, queueOverlays: [], pending: [], lastSeq: 0, fetchedAt: 0, lastFrameAt: 0, lastError: null,
       hasMoreBefore: false, beforeSeq: null, chunk: null, chunkRest: [], chunkHasMore: false, chunkCursor: null,
       carry: [], carryHasMore: false, loadingOlder: false, revealing: false, hydrated: false, stale: false,
       hasSeqGap: false,
@@ -698,11 +710,136 @@ export function storePatchMeta(hub: string, sid: string, patch: Partial<SessionM
   notify(hub, sid)
 }
 
+let nextQueueOverlayId = 1
+
+function recomputeQueue(entry: SessionEntry): void {
+  if (entry.queueOverlays.length === 0) {
+    entry.queue = entry.serverQueue
+    return
+  }
+  const serverItems = entry.serverQueue?.items ?? []
+  const serverRev = entry.serverQueue?.revision ?? -1
+  let items = serverItems
+  for (let i = 0; i < entry.queueOverlays.length; i++) {
+    items = entry.queueOverlays[i]!.apply(items, { serverRev, serverItems })
+  }
+  entry.queue = {
+    sessionId: entry.id,
+    revision: entry.serverQueue?.revision ?? 0,
+    items,
+  }
+}
+
+function sameQueueState(a: SessionQueueState | null, b: SessionQueueState | null): boolean {
+  if (a === b) return true
+  if (!a || !b) return false
+  if (a.revision !== b.revision || a.items.length !== b.items.length) return false
+  for (let i = 0; i < a.items.length; i++) {
+    const x = a.items[i]!, y = b.items[i]!
+    if (
+      x.inputId !== y.inputId
+      || x.status !== y.status
+      || x.position !== y.position
+      || x.preview !== y.preview
+      || x.text !== y.text
+      || x.textTruncated !== y.textTruncated
+      || x.interruptRequested !== y.interruptRequested
+      || x.cancellable !== y.cancellable
+    ) {
+      return false
+    }
+  }
+  return true
+}
+
+function applyServerQueue(entry: SessionEntry, queue: SessionQueueState | null, authoritative = false): boolean {
+  if (!queue) {
+    if (!authoritative) return false
+    if (entry.serverQueue === null && entry.queue === null && entry.queueOverlays.length === 0) return false
+    entry.serverQueue = null
+    entry.queueOverlays = []
+    entry.queue = null
+    return true
+  }
+  if (!authoritative && entry.serverQueue) {
+    if (queue.revision < entry.serverQueue.revision) return false
+    if (queue.revision === entry.serverQueue.revision && sameQueueState(entry.serverQueue, queue)) return false
+  }
+  entry.serverQueue = queue
+  if (authoritative) {
+    entry.queueOverlays = []
+  }
+  recomputeQueue(entry)
+  return true
+}
+
 export function storeSetQueue(hub: string, sid: string, queue: SessionQueueState): void {
   const entry = storeEnsure(hub, sid)
-  if (entry.queue && queue.revision < entry.queue.revision) return
-  entry.queue = queue
+  if (!applyServerQueue(entry, queue, false)) return
   notify(hub, sid)
+}
+
+export interface OptimisticQueueHandle {
+  /** Finalize the optimistic mutation, removing its overlay and applying the authoritative server queue if provided. */
+  commit: (serverQueue?: SessionQueueState) => void
+  /** Remove this optimistic overlay so the view recomputes cleanly from authoritative `serverQueue` + any other active overlays. */
+  rollback: () => void
+}
+
+/**
+ * Push a composable optimistic queue overlay on top of `entry.serverQueue`.
+ * Because overlays recompute from `serverQueue` rather than mutating it in place:
+ *  - Stale SSE echoes never clobber in-flight edits/sends/removals.
+ *  - Concurrent optimistic mutations (e.g. two queued sends) never flicker each other out when the first returns.
+ *  - Rollback always restores the exact authoritative server item (never a failed intermediate optimistic state).
+ */
+export function storeOptimisticQueue(
+  hub: string,
+  sid: string,
+  updater: (
+    items: SessionQueueState['items'],
+    ctx: { serverRev: number; serverItems: SessionQueueState['items'] },
+  ) => SessionQueueState['items'],
+): OptimisticQueueHandle {
+  const key = keyOf(hub, sid)
+  const entry = storeEnsure(hub, sid)
+  const overlayId = nextQueueOverlayId++
+  entry.queueOverlays.push({ id: overlayId, apply: updater })
+  recomputeQueue(entry)
+  notify(hub, sid)
+  let settled = false
+  const removeOverlay = (): boolean => {
+    const idx = entry.queueOverlays.findIndex((o) => o.id === overlayId)
+    if (idx < 0) return false
+    entry.queueOverlays.splice(idx, 1)
+    return true
+  }
+  return {
+    commit(serverQueue?: SessionQueueState) {
+      if (settled) return
+      settled = true
+      removeOverlay()
+      // If `entry` was evicted by LRU while the RPC was in flight, forward `serverQueue` to the live store entry.
+      if (entries.get(key) !== entry) {
+        if (serverQueue) storeSetQueue(hub, sid, serverQueue)
+        return
+      }
+      if (serverQueue) {
+        applyServerQueue(entry, serverQueue, false)
+      } else {
+        recomputeQueue(entry)
+      }
+      notify(hub, sid)
+    },
+    rollback() {
+      if (settled) return
+      settled = true
+      if (!removeOverlay()) return
+      if (entries.get(key) !== entry) return
+      recomputeQueue(entry)
+      notify(hub, sid)
+    },
+  }
 }
 
 export function storeSetPending(hub: string, sid: string, pending: PendingRequestSummary[]): void {
@@ -1048,7 +1185,9 @@ export function applySnapshot(entry: SessionEntry, snap: SnapshotResponse, opts:
     entry.meta = entry.pendingMeta ? mergePendingMeta(snap.session, entry.pendingMeta) : snap.session
     entry.pendingMeta = null
   }
-  if (!snapIsBehind || entry.queue === null) entry.queue = snap.queue ?? null
+  if (!snapIsBehind || entry.serverQueue === null) {
+    applyServerQueue(entry, snap.queue ?? null, opts.authoritative === true)
+  }
   const snapPending = snap.pendingRequestDetails ?? (snap.pendingRequests ?? []).map((rid) => ({ id: rid, kind: 'unknown' as const }))
   applyEvents(entry, snap.events)
   // Authoritative asOfSeq watermark ONLY on explicit reset/rewind; never truncate live SSE events that arrived

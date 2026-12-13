@@ -68,6 +68,8 @@ import '../chat/chat-ext.css'
 import './orca-chat.css'
 import { ProcessGroup, SubagentNames, UnknownRow, botStepHeadline, type ProcNode } from './OrcaToolRun'
 import { AssistantMsg, ChatTimeDivider, HubRow, TurnHeader, UserMsg, goalText } from './OrcaMessageRow'
+import { OrcaSilentDivider } from './OrcaSilentDivider'
+import { collectSilentTurnItems, type SilentRunBlock, type SilentTurnItem } from './silentTurns'
 import { OrcaJumpToLatest } from './OrcaJumpToLatest'
 import { OrcaMessageRail, type RailTurnItem } from './OrcaMessageRail'
 import {
@@ -83,6 +85,7 @@ import {
 } from './ChatInlineAcceptanceCard'
 
 type Block = { k: 'node'; n: TNode; key: string } | { k: 'proc'; nodes: ProcNode[]; key: string }
+type RenderBlockEntry = Block | SilentRunBlock
 
 /** Super Agent bubbles split like a chat history once this much time passes between them. */
 const CHAT_BUBBLE_GAP_MS = 5 * 60 * 1000
@@ -165,9 +168,10 @@ function blockTimeRange(b: Block): { start: number; end: number } | undefined {
   return a !== undefined ? { start: a, end: a } : undefined
 }
 
-function groupTimeRange(group: readonly Block[], turns: FoldedTranscript['turns']): { start: number; end: number } | undefined {
+function groupTimeRange(group: readonly RenderBlockEntry[], turns: FoldedTranscript['turns']): { start: number; end: number } | undefined {
   const first = group[0]
   if (first === undefined) return undefined
+  if (first.k === 'silent_run') return undefined
   if (first.k === 'node' && first.n.k === 'user') {
     const a = validAt(first.n.at)
     return a !== undefined ? { start: a, end: a } : undefined
@@ -181,6 +185,7 @@ function groupTimeRange(group: readonly Block[], turns: FoldedTranscript['turns'
   let minStart: number | undefined
   let maxEnd: number | undefined
   for (const b of group) {
+    if (b.k === 'silent_run') continue
     const r = blockTimeRange(b)
     if (r === undefined) continue
     if (minStart === undefined || r.start < minStart) minStart = r.start
@@ -192,7 +197,8 @@ function groupTimeRange(group: readonly Block[], turns: FoldedTranscript['turns'
   return { start, end }
 }
 
-function turnOfBlock(b: Block): number | undefined {
+function turnOfBlock(b: RenderBlockEntry): number | undefined {
+  if (b.k === 'silent_run') return undefined
   if (b.k === 'node' && (b.n.k === 'user' || b.n.k === 'hub')) return undefined
   const list = b.k === 'proc' ? b.nodes : [b.n]
   const n = list.find((x) => 'turn' in x && typeof x.turn === 'number')
@@ -920,6 +926,10 @@ export const OrcaTranscript = memo(function OrcaTranscript({
   }, [nodes, turns])
   const silentTurns = useMemo(() => silentTurnNumbers(nodes, turns), [nodes, turns])
   const turnAcceptances = useMemo(() => collectTurnAcceptances(nodes), [nodes])
+  const collectedSilent = useMemo(
+    () => collectSilentTurnItems(nodes, turns, silentTurns, turnAcceptances, chiefSession),
+    [nodes, turns, silentTurns, turnAcceptances, chiefSession],
+  )
   const blockTurnAcceptances = useMemo(() => {
     const map = new Map<Block, TurnAcceptanceAttachment[]>()
     if (chiefSession || turnAcceptances.size === 0) return map
@@ -1061,9 +1071,9 @@ export const OrcaTranscript = memo(function OrcaTranscript({
   // Super Agent: each turn stays in one bubble (process header + reply together); only turnless assistant rows split on a long pause.
   // Work Agents: omit blocks that collapse to empty seats (and settled whitespace-only assistant shells without header/closure)
   // before virtualization so `@tanstack/react-virtual` never reserves ghost `.cx-vrow` padding or 96px/stale spacer height.
-  const renderGroups = useMemo(() => {
+  const renderGroups = useMemo<RenderBlockEntry[][]>(() => {
     if (!chiefSession) {
-      const out: Block[][] = []
+      const out: RenderBlockEntry[][] = []
       for (const b of blocks) {
         if (!headers.has(b) && !turnClosures.has(b) && !blockTurnAcceptances.has(b)) {
           if (b.k === 'proc') {
@@ -1080,10 +1090,39 @@ export const OrcaTranscript = memo(function OrcaTranscript({
       }
       return out
     }
-    const out: Block[][] = []
+    const out: RenderBlockEntry[][] = []
+    const emittedSilentTurns = new Set<number>()
+    const appendSilentItem = (item: SilentTurnItem): void => {
+      const last = out[out.length - 1]
+      if (last && last.length === 1 && last[0]!.k === 'silent_run') {
+        last[0]!.items.push(item)
+        return
+      }
+      out.push([{ k: 'silent_run', key: `silent:${item.key}`, items: [item] }])
+    }
+
     for (const b of blocks) {
-      const isStandalone = b.k === 'node' && (b.n.k === 'user' || b.n.k === 'hub' || b.n.k === 'compaction' || b.n.k === 'session')
+      if (b.k === 'node' && b.n.k === 'hub') {
+        const claimedTurn = collectedSilent.claimedHubIds.get(b.n.id)
+        if (claimedTurn !== undefined) {
+          const item = collectedSilent.silentItemsByTurn.get(claimedTurn)
+          if (item && !emittedSilentTurns.has(claimedTurn)) {
+            emittedSilentTurns.add(claimedTurn)
+            appendSilentItem(item)
+          }
+          continue
+        }
+      }
       const turn = turnOfBlock(b)
+      if (turn !== undefined && collectedSilent.foldableSilentTurns.has(turn)) {
+        const item = collectedSilent.silentItemsByTurn.get(turn)
+        if (item && !emittedSilentTurns.has(turn)) {
+          emittedSilentTurns.add(turn)
+          appendSilentItem(item)
+        }
+        continue
+      }
+      const isStandalone = b.k === 'node' && (b.n.k === 'user' || b.n.k === 'hub' || b.n.k === 'compaction' || b.n.k === 'session')
       const last = out[out.length - 1]
       const lastTurn = last !== undefined ? turnOfBlock(last[0]!) : undefined
       let splitTurnless = false
@@ -1106,12 +1145,12 @@ export const OrcaTranscript = memo(function OrcaTranscript({
       }
     }
     return out
-  }, [blocks, chiefSession, turns, headers, turnClosures, blockTurnAcceptances, isTurnCollapsed, tails, liveTails])
+  }, [blocks, chiefSession, collectedSilent, turns, headers, turnClosures, blockTurnAcceptances, isTurnCollapsed, tails, liveTails])
 
   const pendingHeaderGroupIndex = useMemo(() => {
     if (!showPendingHeader || pendingTurn === undefined) return -1
     for (let gi = 0; gi < renderGroups.length; gi++) {
-      if (renderGroups[gi]!.some((b) => headers.get(b) === pendingTurn)) return gi
+      if (renderGroups[gi]!.some((b) => b.k !== 'silent_run' && headers.get(b) === pendingTurn)) return gi
     }
     return -1
   }, [showPendingHeader, pendingTurn, renderGroups, headers])
@@ -1225,6 +1264,13 @@ export const OrcaTranscript = memo(function OrcaTranscript({
       jumpSettleFrame.current = 0
     }
   }, [])
+
+  const prepareSilentExpand = useCallback(() => {
+    cancelSnapBack()
+    cancelJumpToBottom()
+    stick.current = false
+    remember()
+  }, [cancelJumpToBottom, cancelSnapBack, remember])
 
   const toggleTurn = useCallback((turn: number): void => {
     const curTurns = turnsRef.current
@@ -1871,13 +1917,35 @@ export const OrcaTranscript = memo(function OrcaTranscript({
     )
   }
 
-  const renderGroupContent = (group: Block[], gi: number) =>
-    group.map((b) => renderSingleBlock(b, gi))
+  const renderGroupContent = (group: RenderBlockEntry[], gi: number) =>
+    group.map((b) => {
+      if (b.k === 'silent_run') {
+        return (
+          <OrcaSilentDivider
+            key={b.key}
+            run={b}
+            groupIndex={gi}
+            sessions={sessions}
+            go={stableGo}
+            onBeforeExpand={prepareSilentExpand}
+            onOpenFile={stableOpenFile}
+            onOpenSubagent={stableOpenSubagent}
+            onOpenDiff={stableOpenDiff}
+            onOpenTerminal={stableOpenTerminal}
+            onOpenUrl={stableOpenUrl}
+            onOpenWorkSession={stableOpenWorkSession}
+            onOpenAcceptance={stableOpenAcceptance}
+          />
+        )
+      }
+      return renderSingleBlock(b, gi)
+    })
 
   /** Plan B two-tier Bot bubble (Chief / Project Keepers / Custom Bots only): Tier 1 soft drawer (collapsed by default) + Tier 2 crisp reply area. */
-  const renderBotTurnCard = (group: Block[], gi: number, turn: number, extraProps?: { key?: string; dataGidx?: number; dataKey?: string }) => {
+  const renderBotTurnCard = (group: RenderBlockEntry[], gi: number, turn: number, extraProps?: { key?: string; dataGidx?: number; dataKey?: string }) => {
+    const blocksInGroup = group.filter((x): x is Block => x.k !== 'silent_run')
     let rawHTurn: number | undefined
-    for (const b of group) {
+    for (const b of blocksInGroup) {
       const h = headers.get(b)
       if (h !== undefined) { rawHTurn = h; break }
     }
@@ -1890,7 +1958,7 @@ export const OrcaTranscript = memo(function OrcaTranscript({
     const drawerClosures: TurnClosureInfo[] = []
     const procNodes: ProcNode[] = []
 
-    for (const b of group) {
+    for (const b of blocksInGroup) {
       const bClosure = turnClosures.get(b)
       if (b.k === 'proc') {
         drawerBlocks.push(b)
