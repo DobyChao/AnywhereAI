@@ -1,6 +1,6 @@
 {
   "name": "@anywhereai/core",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "private": true,
   "license": "Apache-2.0",
   "description": "AnywhereAI hub: devices, pairing/auth, session timeline store (seq/snapshot/catch-up), device WebSocket link, client REST + SSE API.",
@@ -26,8 +26,8 @@
     "clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\""
   },
   "dependencies": {
-    "@anywhereai/docs": "0.1.4",
-    "@anywhereai/protocol": "0.1.4",
+    "@anywhereai/docs": "0.1.5",
+    "@anywhereai/protocol": "0.1.5",
     "@fastify/websocket": "11.3.7",
     "@modelcontextprotocol/sdk": "^1.32.2",
     "fastify": "5.12.8",

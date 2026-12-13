@@ -1,14 +1,14 @@
-## AnywhereAI v0.1.4
+## AnywhereAI v0.1.5
 
 Personal, self-hosted AI chief of staff for work and life — across macOS, Windows, Linux, Android, iOS, and 24/7 Linux servers.
 
 ---
 
-### What's New in v0.1.4 / 更新内容
+### What's New in v0.1.5 / 更新内容
 
-- **Silent Turn Folding & Transcript Hygiene**: Added `OrcaSilentDivider` and silent-turn collapsing so `[NO_REPLY]` / internal automation turns stay cleanly tucked away without cluttering chat timelines.
-- **Queue Control, Reconnect & Streaming Resilience**: Improved session queue RPC controls, link reconnect handling, nginx proxy configuration, and Bot handoff / hello-revision synchronization across Core, Node, and Agents.
-- **macOS Release Packaging Verification Fix**: Fixed `ENOBUFS` in `desktop/scripts/verify-package.mjs` when verifying large macOS `.zip` update archives so both `arm64` and `x64` macOS installers publish cleanly.
+- **In-App Updater & Managed Server Upgrade Polish**: Improved desktop auto-update, web hot-updater, managed-server SSH target resolution, and Settings / TopBar update UX across macOS, Windows, Linux, and remote hubs.
+- **ACP Middle-Node Fork Rewind (`acp-fork-rewind.ts`)**: Added clean rewind/truncation support when forking from middle turns on ACP and Codex sessions so branched conversations never carry trailing context.
+- **Hub & Live Error Handling Improvements**: Refined Hub session/fork routing and localized live error reporting in the web client.
 
 ---
 
