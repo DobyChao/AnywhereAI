@@ -1,6 +1,7 @@
 import { test, before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
+import { FEATURES } from '@anywhereai/protocol'
 import { makeEnv, TestDevice, ev, waitFor, type Env } from './helpers.ts'
 import { SourcesService } from '../src/sources/service.ts'
 import { buildWindows, claimWindow, windowEvents } from '../src/extract/windows.ts'
@@ -97,6 +98,7 @@ test('Contract A: GET /api/v1/tasks, POST /api/v1/agents/:id/stop, and POST /api
 test('Contract B: DELETE/PATCH/POST steer queue REST endpoints forward to device and return 409 on conflict', async () => {
   const p = await env.pairDevice('q-dev')
   const d = new TestDevice(env, p.token, 'q-dev')
+  d.features = [FEATURES.queueSteerText]
   await d.connect()
   try {
     await d.upsertSession('q-ses', { state: 'running' })
@@ -147,6 +149,99 @@ test('Contract B: DELETE/PATCH/POST steer queue REST endpoints forward to device
     // Validation (400)
     assert.equal((await env.http('PATCH', `/api/v1/sessions/q-ses/queue/not-uuid`, { body: { text: 'x' } })).status, 400)
     assert.equal((await env.http('PATCH', `/api/v1/sessions/q-ses/queue/${id1}`, { body: { text: '' } })).status, 400)
+    assert.equal((await env.http('PATCH', `/api/v1/sessions/q-ses/queue/${id1}`, { body: { text: '   ' } })).status, 400)
+    assert.equal((await env.http('POST', `/api/v1/sessions/q-ses/queue/${id1}/steer`, { body: { text: '   ' } })).status, 400)
+
+    // Atomic edit + steer, stale preview clearing in deliveries ledger, and per-session serialization of concurrent edit -> steer
+    editOk = true; steerOk = true
+    const id3 = randomUUID()
+    await env.db.query(
+      `INSERT INTO deliveries(session_id, client_message_id, input_id, params_hash, status, payload, created_at, updated_at)
+       VALUES ('q-ses', $1, $2, 'h1', 'landed', $3::jsonb, 1000, 1000)`,
+      [`cm_${id3}`, id3, JSON.stringify({ text: 'old', preview: 'stale preview', when: 'after_turn' })],
+    )
+    const callOrder: string[] = []
+    let steerReceivedText: string | undefined
+    d.handlers.set('node.session.queue_edit', async (params) => {
+      callOrder.push(`edit:start:${params.text}`)
+      await new Promise((r) => setTimeout(r, 40))
+      callOrder.push(`edit:end:${params.text}`)
+      return { updated: true, queue: { sessionId: params.sessionId, revision: 10, items: [{ inputId: params.inputId, status: 'queued', position: 0, preview: params.text.slice(0, 200) }] } }
+    })
+    d.handlers.set('node.session.queue_steer', (params) => {
+      callOrder.push(`steer:${params.text ?? ''}`)
+      steerReceivedText = params.text
+      return { steered: true, landed: 'steer', queue: { sessionId: params.sessionId, revision: 11, items: [] } }
+    })
+    const [pEdit, pSteer] = await Promise.all([
+      env.http('PATCH', `/api/v1/sessions/q-ses/queue/${id3}`, { body: { text: 'step1 edit' } }),
+      env.http('POST', `/api/v1/sessions/q-ses/queue/${id3}/steer`, { body: { stopIfUnsupported: true, text: 'step2 atomic steer' } }),
+    ])
+    assert.equal(pEdit.status, 200, JSON.stringify(pEdit.body))
+    assert.equal(pSteer.status, 200, JSON.stringify(pSteer.body))
+    assert.equal(steerReceivedText, 'step2 atomic steer')
+    assert.deepEqual(callOrder, ['edit:start:step1 edit', 'edit:end:step1 edit', 'steer:step2 atomic steer'], 'hub must serialize edit and steer per session')
+
+    const ledgerRow = (await env.db.query<{ payload: { text?: string; preview?: string } }>(
+      `SELECT payload FROM deliveries WHERE session_id='q-ses' AND input_id=$1`,
+      [id3],
+    )).rows[0]
+    assert.equal(ledgerRow?.payload.text, 'step2 atomic steer')
+    assert.equal(ledgerRow?.payload.preview, undefined, 'stale preview must be cleared from deliveries.payload on edit/steer')
+
+    // Inline lease release on POST /sessions/:id/stop skips second node.lease.release RPC when device reports leaseReleased: true
+    let leaseReleaseRpcCount = 0
+    let stopSawReleaseLease = false
+    d.handlers.set('node.lease.release', () => { leaseReleaseRpcCount += 1; return { released: true } })
+    d.handlers.set('node.session.stop', (params) => {
+      stopSawReleaseLease = params.releaseLease === true
+      return { stopped: true, droppedInputs: 0, leaseReleased: true }
+    })
+    await d.upsertSession('q-write-ses', { state: 'running', writes: true, permissionMode: 'write', cwd: '/tmp/q-write-cwd' })
+    const stopRes = await env.http('POST', '/api/v1/sessions/q-write-ses/stop', { body: { dropQueue: false } })
+    assert.equal(stopRes.status, 200, JSON.stringify(stopRes.body))
+    assert.equal(stopSawReleaseLease, true, 'stopSession must request inline lease release for write sessions')
+    assert.equal(leaseReleaseRpcCount, 0, 'hub must skip redundant node.lease.release RPC when leaseReleased: true')
+    assert.equal((await env.store.getRow('q-write-ses'))?.writes, false, 'hub mirror must still release writes')
+
+    // store.setQueue duplicate-revision fast-path ignores stale pushes while preserving wrong-device ownership rejection
+    const applied1 = await env.store.setQueue(p.deviceId, { sessionId: 'q-ses', revision: 20, items: [] })
+    assert.equal(applied1, true)
+    const appliedDup = await env.store.setQueue(p.deviceId, { sessionId: 'q-ses', revision: 20, items: [] })
+    assert.equal(appliedDup, false)
+    await assert.rejects(
+      env.store.setQueue('other-device-id', { sessionId: 'q-ses', revision: 20, items: [] }),
+      (e: { code?: string }) => e.code === 'E_SESSION_NOT_FOUND',
+    )
+
+    // Backward compatibility: older DeviceNode without `queue.steer_text` feature receives sequential queue_edit -> queue_steer
+    const pLegacy = await env.pairDevice('q-legacy-dev')
+    const dLegacy = new TestDevice(env, pLegacy.token, 'q-legacy-dev')
+    dLegacy.features = []
+    await dLegacy.connect()
+    try {
+      await dLegacy.upsertSession('q-legacy-ses', { state: 'running' })
+      const legacyId = randomUUID()
+      const legacyCalls: Array<{ method: string; text?: string }> = []
+      dLegacy.handlers.set('node.session.queue_edit', (params) => {
+        legacyCalls.push({ method: 'queue_edit', text: params.text })
+        return { updated: true, queue: { sessionId: params.sessionId, revision: 1, items: [{ inputId: params.inputId, status: 'queued', position: 0, preview: params.text }] } }
+      })
+      dLegacy.handlers.set('node.session.queue_steer', (params) => {
+        legacyCalls.push({ method: 'queue_steer', ...(params.text !== undefined ? { text: params.text } : {}) })
+        return { steered: true, landed: 'steer', queue: { sessionId: params.sessionId, revision: 2, items: [] } }
+      })
+      const legRes = await env.http('POST', `/api/v1/sessions/q-legacy-ses/queue/${legacyId}/steer`, {
+        body: { stopIfUnsupported: true, text: 'edited on legacy node' },
+      })
+      assert.equal(legRes.status, 200, JSON.stringify(legRes.body))
+      assert.deepEqual(legacyCalls, [
+        { method: 'queue_edit', text: 'edited on legacy node' },
+        { method: 'queue_steer' },
+      ], 'older device without queue.steer_text must receive queue_edit then queue_steer (without text)')
+    } finally {
+      dLegacy.close()
+    }
   } finally {
     d.close()
   }

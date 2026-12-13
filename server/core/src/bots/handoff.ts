@@ -19,7 +19,7 @@ import type { Hub } from '../hub/hub.ts'
 import type { SessionRow } from '../store/rows.ts'
 
 const PRE_TURN_CTX_RE = /^\s*\[Anywhere Pre-Turn Context\]\r?\n[\s\S]*?\r?\n\[\/Anywhere Pre-Turn Context\](?:\r?\n)*/
-const NO_REPLY_RE = /^`?\[(?:NO_REPLY|PASS)\]`?$/i
+const NO_REPLY_RE = /^`?\[(?:NO_REPLY|PASS)\](?:[^\s\p{P}\p{S}]?[\s\p{P}\p{S}]*)`?$/iu
 const DANGEROUS_HTML_TAG_RE = /<(\s*\/?\s*(?:script|iframe|object|embed|style|link|meta|base|form|svg|math|frame|frameset)\b)/gi
 const EVENT_ATTR_RE = /(<[a-z][^>]*[\s/])(on[a-z]+\s*=)/gi
 const SCRIPT_URL_RE = /((?:\]\(|href\s*=\s*["']?|src\s*=\s*["']?)\s*)(?:javascript|vbscript)\s*:/gi

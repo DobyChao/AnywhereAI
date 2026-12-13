@@ -118,6 +118,32 @@ export function isUserQueueOrigin(origin?: { kind?: string } | null): boolean {
   return origin === undefined || origin === null || origin.kind === 'user'
 }
 
+export const QUEUE_LIMIT = 20
+
+export const QueueItemSchema = looseObject({
+  inputId: Uuid,
+  clientMessageId: Id.optional(),
+  status: z.enum(['queued', 'sending', 'failed']),
+  position: z.number().int().min(0),
+  when: DeliverWhenSchema.optional(),
+  origin: InputOriginSchema.optional(),
+  /** True when the user may cancel or force-send this queued input (defaults to true for both user and system items). */
+  cancellable: z.boolean().optional(),
+  interruptRequested: z.boolean().optional(),
+  /** First chars only; full text lives in the event log (or optional `text` for long editable user inputs). */
+  preview: z.string().max(400).optional(),
+  /** Optional full user-authored text when >=200 and <=40,000 chars so inline queue editing does not truncate the message. */
+  text: z.string().max(40_000).optional(),
+  /** True when full user text exceeds the inline `text` cap (>40,000 chars) so UI never silently overwrites it with a 200-char preview. */
+  textTruncated: z.boolean().optional(),
+  enqueuedAt: EpochMs.optional(),
+  /** `queue_dispatch_unknown`: crashed while sending; never auto-resent (dev-standards §4.7). */
+  failure: z.string().max(100).optional(),
+})
+/** Whole queue, pushed in full; clients keep the highest `revision` (no separate seq, resent on recovery). */
+export const SessionQueueStateSchema = looseObject({ sessionId: Id, revision: Seq, items: z.array(QueueItemSchema).max(QUEUE_LIMIT) })
+export type SessionQueueState = z.infer<typeof SessionQueueStateSchema>
+
 /** Where the input landed. `rejected` carries OAR/platform code/reason; the caller still owns the input. */
 export const DeliverResultSchema = looseObject({
   sessionId: Id,
@@ -138,6 +164,8 @@ export const DeliverResultSchema = looseObject({
   code: z.string().max(60).optional(),
   reason: z.string().max(4_000).optional(),
   ledgerId: Id.optional(),
+  /** Optional updated queue state returned inline so callers update UI without waiting for a separate SSE queue frame. */
+  queue: SessionQueueStateSchema.optional(),
   /** Optional executor acknowledgement of an attached `contextEnvelope` for injection drift verification. */
   injectionAck: looseObject({
     receiptId: Id,
@@ -158,28 +186,6 @@ export const DeliverResultSchema = looseObject({
 })
 export type DeliverResult = z.infer<typeof DeliverResultSchema>
 
-export const QUEUE_LIMIT = 20
-
-export const QueueItemSchema = looseObject({
-  inputId: Uuid,
-  clientMessageId: Id.optional(),
-  status: z.enum(['queued', 'sending', 'failed']),
-  position: z.number().int().min(0),
-  when: DeliverWhenSchema.optional(),
-  origin: InputOriginSchema.optional(),
-  /** True when the user may cancel or force-send this queued input (defaults to true for both user and system items). */
-  cancellable: z.boolean().optional(),
-  interruptRequested: z.boolean().optional(),
-  /** First chars only; full text lives in the event log. */
-  preview: z.string().max(400).optional(),
-  enqueuedAt: EpochMs.optional(),
-  /** `queue_dispatch_unknown`: crashed while sending; never auto-resent (dev-standards §4.7). */
-  failure: z.string().max(100).optional(),
-})
-/** Whole queue, pushed in full; clients keep the highest `revision` (no separate seq, resent on recovery). */
-export const SessionQueueStateSchema = looseObject({ sessionId: Id, revision: Seq, items: z.array(QueueItemSchema).max(QUEUE_LIMIT) })
-export type SessionQueueState = z.infer<typeof SessionQueueStateSchema>
-
 /** Withdraw a held input (OAR `withdraw`): accepted only if not yet sent. */
 export const WithdrawParamsSchema = looseObject({ sessionId: Id, inputId: Uuid })
 export const WithdrawResultSchema = looseObject({
@@ -189,7 +195,11 @@ export const WithdrawResultSchema = looseObject({
 })
 
 /** Edit a still-queued input's text (`node.session.queue_edit`): accepted only while still queued. */
-export const QueueEditParamsSchema = looseObject({ sessionId: Id, inputId: Uuid, text: LongText.min(1) })
+export const QueueEditParamsSchema = looseObject({
+  sessionId: Id,
+  inputId: Uuid,
+  text: LongText.min(1).refine((s) => s.trim().length > 0, 'text must not be blank'),
+})
 export type QueueEditParams = z.infer<typeof QueueEditParamsSchema>
 export const QueueEditResultSchema = looseObject({
   updated: z.boolean(),
@@ -204,6 +214,8 @@ export const QueueSteerParamsSchema = looseObject({
   inputId: Uuid,
   /** Explicit user interrupt click: when runtime cannot steer mid-turn (steer=false or steer rejected), cancel current turn and send this queued item next. */
   stopIfUnsupported: z.boolean().optional(),
+  /** Optional updated user text to apply atomically before promoting/steering (prevents edit-then-steer races and saves a round-trip). */
+  text: LongText.min(1).refine((s) => s.trim().length > 0, 'text must not be blank').optional(),
 })
 export type QueueSteerParams = z.infer<typeof QueueSteerParamsSchema>
 export const QueueSteerResultSchema = looseObject({

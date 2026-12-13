@@ -38,6 +38,7 @@ export class DeviceLink {
   /** Timestamp of the most recent valid protocol frame from the device (WS ping/pong alone never advances this). */
   lastAppRxAt: number = Date.now()
   nodeRevision = 0
+  private negotiatedFeatures = new Set<string>()
   private readonly pending = new Map<string, Pending>()
   private seq = 1
   private closed = false
@@ -76,6 +77,7 @@ export class DeviceLink {
   }
 
   get isOpen(): boolean { return !this.closed }
+  hasFeature(feature: string): boolean { return this.negotiatedFeatures.has(feature) }
 
   /**
    * Mark this link as revoked before sending `node.auth.revoked` so if the device closes its WS
@@ -372,11 +374,14 @@ export class DeviceLink {
       activeSessions: p.node.activeSessions,
       pendingOutboxSessions: p.node.pendingOutboxSessions,
     }
+    const negotiated = negotiateFeatures(Object.values(FEATURES), p.features)
+    this.negotiatedFeatures = new Set(negotiated)
     this.log.info({ deviceId: who.deviceId, node: p.client.name, sessions: cursors.length }, 'device hello')
     return {
-      selectedVersion: selected, serverVersion: this.hub.serverVersion, features: negotiateFeatures(Object.values(FEATURES), p.features), deviceId: who.deviceId,
+      selectedVersion: selected, serverVersion: this.hub.serverVersion, features: negotiated, deviceId: who.deviceId,
       connectionId: this.connectionId, serverTime: Date.now(), heartbeatMs: this.hub.cfg.AA_HEARTBEAT_MS,
       limits: { maxFrameBytes: this.hub.cfg.AA_MAX_FRAME_BYTES, maxBatchEvents: LIMITS.maxBatchEvents }, cursors,
+      nodeRevision: this.nodeRevision,
     }
   }
 

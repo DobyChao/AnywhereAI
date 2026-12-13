@@ -42,6 +42,16 @@ const SESSION_COLS = `id, agent_id, device_id, title, title_source, model, effor
   last_human_turn_at, human_lease_until, human_presence_mode, last_human_stopped_at`
 
 /**
+ * Columns returned by `GET /api/v1/sessions` list queries: omits the heavy `commands` catalog (often 10–30 KB of
+ * repeated JSONB per row) so a 100-session page stays ~30–50 KB instead of 600 KB–1.5 MB. Single-session endpoints
+ * (`GET /api/v1/sessions/:id`, `/snapshot`, `/commands`) continue to select `SESSION_COLS` with full `commands`.
+ */
+const LIST_COLS = `id, agent_id, device_id, title, title_source, model, effort, cwd, engine_ref, state, started_by, writes, task_id, queued_count, privacy, kind, parent_session_id,
+  no_project, permission_mode, worker, turn_count, turn_active, last_seq, reset_seq, last_source, pending_requests, queue, queue_revision, created_at, last_at, last_read_at, last_unread_at, last_turn_reason, last_preview,
+  plan_mode, mode_id, available_modes, project_id, project_pin, working_mode, background_tasks, bot_id, execution_mode, executor_kind, rebound_at, rebound_switch_id,
+  last_human_turn_at, human_lease_until, human_presence_mode, last_human_stopped_at`
+
+/**
  * Columns the per-batch append needs. The slash-command / mode catalogs (often 10–30 KB of JSONB) and the queue are left
  * out: a streaming turn appends many small batches, and reading + JSON-parsing the catalogs under the row lock each time
  * was most of the per-batch cost. They are loaded only when a batch changes them or when a full `onMeta` is emitted.
@@ -76,7 +86,7 @@ const PASSIVE_META_KINDS = new Set([
   'unknown_runtime_event',
 ])
 
-const SILENT_NO_REPLY_RE = /^\[(?:NO_REPLY|PASS)\]$/i
+const SILENT_NO_REPLY_RE = /^\[(?:NO_REPLY|PASS)\](?:[^\s\p{P}\p{S}]?[\s\p{P}\p{S}]*)$/iu
 const isSilentNoReplyText = (s: string): boolean => {
   const clean = s.trim().replace(/^`+|`+$/g, '').trim()
   return SILENT_NO_REPLY_RE.test(clean)
@@ -138,7 +148,7 @@ export interface ForkTimelineRow {
   seq: number
   agent_path: unknown
   kind: string
-  payload: unknown
+  payload?: unknown
   received_at: number
 }
 
@@ -291,6 +301,8 @@ export class SessionStore {
   private readonly turnTextStates = new Map<string, TurnTextState>()
   /** Bumped whenever a session's stored events are deleted or renumbered (reset, fork copy); see `timelineEpoch`. */
   private readonly timelineEpochs = new Map<string, number>()
+  /** Highest known applied queue revision per session+device so duplicate/stale pushes skip `lanes.run` + DB locks. */
+  private readonly lastQueueRevisions = new Map<string, { deviceId: string; revision: number }>()
   private readonly now: () => number
   readonly stats = { appended: 0, duplicates: 0, appendBatches: 0 }
 
@@ -724,7 +736,7 @@ export class SessionStore {
     if (!f.includeWorker) where.push('worker = false')
     if (f.before !== undefined) add('last_at < ?', f.before)
     v.push(f.limit + 1)
-    const rows = (await this.db.query<SessionRow>(`SELECT ${SESSION_COLS} FROM sessions ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY last_at DESC, id LIMIT $${v.length}`, v)).rows
+    const rows = (await this.db.query<SessionRow>(`SELECT ${LIST_COLS} FROM sessions ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY last_at DESC, id LIMIT $${v.length}`, v)).rows
     const page = rows.slice(0, f.limit)
     return { sessions: page.map(rowToMeta), nextBefore: rows.length > f.limit ? (page[page.length - 1]?.last_at ?? null) : null }
   }
@@ -1126,7 +1138,7 @@ export class SessionStore {
     opts: { upToAt?: number | undefined; upToSeq?: number | undefined } = {},
   ): Promise<ForkTimelineSelection> {
     const all = (await this.db.query<ForkTimelineRow>(
-      `SELECT seq, agent_path, kind, payload, received_at FROM session_events
+      `SELECT seq, agent_path, kind, received_at FROM session_events
         WHERE session_id=$1
           AND kind NOT IN ('app_request','app_request_cancelled','app_request_answered','app_answered')
         ORDER BY seq ASC`,
@@ -1141,15 +1153,45 @@ export class SessionStore {
    * during `node.session.open`) are shifted cleanly after the copied history so `UNIQUE (session_id, seq)`
    * never collides and chronological order is preserved.
    */
-  async copyForkTimeline(sourceId: string, targetId: string, upToAt?: number, upToSeq?: number): Promise<void> {
+  async copyForkTimeline(sourceId: string, targetId: string, upToAt?: number, upToSeq?: number): Promise<{ copiedCount: number; seqPreserved: boolean; completedTurns: number; lastTurnEndSeq?: number | undefined }> {
     const all = (await this.db.query<ForkTimelineRow>(
-      `SELECT seq, agent_path, kind, payload, received_at FROM session_events
+      `SELECT seq, agent_path, kind, received_at FROM session_events
         WHERE session_id=$1
           AND kind NOT IN ('app_request','app_request_cancelled','app_request_answered','app_answered')
         ORDER BY seq ASC`,
       [sourceId],
     )).rows
-    const { rows } = selectForkTimelineRows(all, { upToAt, upToSeq })
+    const sel = selectForkTimelineRows(all, { upToAt, upToSeq })
+    const { rows } = sel
+    const isExactPrefix = rows.length > 0 && rows.length <= all.length && rows.every((r, i) => r.seq === all[i]!.seq)
+    const cutSeq = rows.at(-1)?.seq
+    const turns = sel.cutCompletedTurns
+    let lastAt = 0
+    const rootTurnEndSeqs: number[] = []
+    const previewGroups: number[][] = []
+    let currentPreviewGroup: number[] | null = null
+    for (const r of rows) {
+      if (r.received_at > lastAt) lastAt = r.received_at
+      const isRoot = Array.isArray(r.agent_path) && r.agent_path.length === 0
+      if (!isRoot) continue
+      if (r.kind === 'turn_ended') {
+        rootTurnEndSeqs.push(r.seq)
+        currentPreviewGroup = null
+      } else if (r.kind === 'turn_started' || r.kind === 'tool_call_started') {
+        currentPreviewGroup = null
+      } else if (r.kind === 'user_message') {
+        currentPreviewGroup = [r.seq]
+        previewGroups.push(currentPreviewGroup)
+      } else if (r.kind === 'text_delta' || r.kind === 'message') {
+        if (!currentPreviewGroup) {
+          currentPreviewGroup = []
+          previewGroups.push(currentPreviewGroup)
+        }
+        currentPreviewGroup.push(r.seq)
+      }
+    }
+
+    let copiedCount = 0
     await this.lanes.run(targetId, async () => {
       await this.db.tx(async (c) => {
         const cur = (await c.query<SessionRow>(`SELECT ${SESSION_COLS} FROM sessions WHERE id=$1 FOR UPDATE`, [targetId])).rows[0]
@@ -1165,86 +1207,123 @@ export class SessionStore {
           return
         }
         const hasExisting = cur.last_seq > 0
-        const copyCount = rows.length
         this.bumpTimelineEpoch(targetId)
         if (hasExisting) {
           await c.query(`UPDATE session_events SET seq = -seq WHERE session_id=$1 AND seq > 0`, [targetId])
         }
-        let seq = 0
-        const seqs: number[] = []
-        const aps: string[] = []
-        const kinds: string[] = []
-        const payloads: string[] = []
-        const ras: number[] = []
-        let turns = 0
-        let lastAt = 0
+        // Server-side INSERT ... SELECT copies JSONB payloads directly inside Postgres without round-tripping MBs through JS.
+        const ins = isExactPrefix && cutSeq !== undefined
+          ? await c.query(
+              `INSERT INTO session_events(session_id, seq, agent_path, kind, payload, source, received_at)
+               SELECT $2, ROW_NUMBER() OVER (ORDER BY seq ASC), agent_path, kind, payload, NULL, received_at
+                 FROM session_events
+                WHERE session_id=$1
+                  AND seq <= $3
+                  AND kind NOT IN ('app_request','app_request_cancelled','app_request_answered','app_answered')
+                ORDER BY seq ASC`,
+              [sourceId, targetId, cutSeq],
+            )
+          : await c.query(
+              `INSERT INTO session_events(session_id, seq, agent_path, kind, payload, source, received_at)
+               SELECT $2, ROW_NUMBER() OVER (ORDER BY seq ASC), agent_path, kind, payload, NULL, received_at
+                 FROM session_events
+                WHERE session_id=$1
+                  AND seq = ANY($3::bigint[])
+                ORDER BY seq ASC`,
+              [sourceId, targetId, rows.map((r) => r.seq)],
+            )
+        const copyCount = ins.rowCount ?? rows.length
+        copiedCount = copyCount
+
         let lastTurnReason: 'done' | 'cancelled' | 'error' | 'overflow' | null = null
-        let lastPreview: string | null = null
-        let textStream: { messageId?: string | undefined; buf: string } | undefined
-        for (const r of rows) {
-          seq += 1
-          const isRoot = Array.isArray(r.agent_path) && r.agent_path.length === 0
-          const payloadObj = r.payload && typeof r.payload === 'object' && !Array.isArray(r.payload)
-            ? (r.payload as Record<string, unknown>)
-            : {}
-          if (isRoot && r.kind === 'turn_ended') {
-            turns += 1
+        if (rootTurnEndSeqs.length > 0) {
+          const tailEndSeqs = rootTurnEndSeqs.slice(-8)
+          const endRows = (await c.query<{ seq: number; kind: string; payload: unknown }>(
+            `SELECT seq, kind, payload FROM session_events
+              WHERE session_id=$1 AND seq = ANY($2::bigint[])
+              ORDER BY seq DESC`,
+            [sourceId, tailEndSeqs],
+          )).rows
+          for (const er of endRows) {
+            const payloadObj = er.payload && typeof er.payload === 'object' && !Array.isArray(er.payload)
+              ? (er.payload as Record<string, unknown>)
+              : {}
             const reason = extractTurnReason({
-              kind: r.kind,
+              kind: er.kind,
               agentPath: [],
               reason: payloadObj['reason'],
               outcome: payloadObj['outcome'],
             })
-            if (reason !== undefined) lastTurnReason = reason
-            textStream = undefined
-          }
-          if (cur.privacy === 'normal' && isRoot) {
-            if (r.kind === 'turn_started' || r.kind === 'tool_call_started') {
-              textStream = undefined
-            } else if (r.kind === 'user_message') {
-              textStream = undefined
-              const input = typeof payloadObj['input'] === 'string' ? payloadObj['input'] : ''
-              const p = collapsePreview(input)
-              if (p !== '') lastPreview = p
-              else if (Array.isArray(payloadObj['attachments']) && payloadObj['attachments'].length > 0) {
-                const names = (payloadObj['attachments'] as Array<{ name?: unknown }>)
-                  .map((a) => (typeof a?.name === 'string' ? `[${a.name}]` : ''))
-                  .filter(Boolean)
-                  .join(' ')
-                const ap = collapsePreview(names)
-                if (ap !== '') lastPreview = ap
-              }
-            } else if (r.kind === 'text_delta') {
-              const msgId = typeof payloadObj['messageId'] === 'string' ? payloadObj['messageId'] : undefined
-              const text = typeof payloadObj['text'] === 'string' ? payloadObj['text'] : ''
-              if (!textStream || (msgId !== undefined && textStream.messageId !== undefined && textStream.messageId !== msgId)) {
-                textStream = { messageId: msgId, buf: '' }
-              } else if (msgId !== undefined && textStream.messageId === undefined) {
-                textStream.messageId = msgId
-              }
-              if (textStream.buf.length < 600) textStream.buf += text
-              const p = collapsePreview(textStream.buf)
-              const cleanP = p.replace(/^`+|`+$/g, '').trim()
-              if (p !== '' && !/^\[(?:NO_REPLY|PASS)\]$/i.test(cleanP)) lastPreview = p
-            } else if (r.kind === 'message') {
-              const text = typeof payloadObj['text'] === 'string' ? payloadObj['text'] : ''
-              const p = collapsePreview(text)
-              if (p !== '') lastPreview = p
+            if (reason !== undefined) {
+              lastTurnReason = reason
+              break
             }
           }
-          lastAt = Math.max(lastAt, r.received_at)
-          seqs.push(seq)
-          aps.push(JSON.stringify(r.agent_path))
-          kinds.push(r.kind)
-          payloads.push(JSON.stringify(r.payload))
-          ras.push(r.received_at)
         }
-        await c.query(
-          `INSERT INTO session_events(session_id, seq, agent_path, kind, payload, source, received_at)
-           SELECT $1, u.seq, u.ap::jsonb, u.kind, u.payload::jsonb, NULL, u.ra
-             FROM unnest($2::bigint[], $3::text[], $4::text[], $5::text[], $6::bigint[]) AS u(seq, ap, kind, payload, ra)`,
-          [targetId, seqs, aps, kinds, payloads, ras],
-        )
+
+        let lastPreview: string | null = null
+        if (cur.privacy === 'normal' && previewGroups.length > 0) {
+          let endIdx = previewGroups.length
+          let batchSize = 4
+          while (endIdx > 0 && lastPreview === null) {
+            const startIdx = Math.max(0, endIdx - batchSize)
+            const chunkGroups = previewGroups.slice(startIdx, endIdx)
+            const neededSeqs = chunkGroups.flat()
+            const evRows = (await c.query<{ seq: number; kind: string; payload: unknown }>(
+              `SELECT seq, kind, payload FROM session_events
+                WHERE session_id=$1 AND seq = ANY($2::bigint[])
+                ORDER BY seq ASC`,
+              [sourceId, neededSeqs],
+            )).rows
+            const bySeq = new Map<number, { kind: string; payload: unknown }>()
+            for (const er of evRows) bySeq.set(er.seq, er)
+            for (let g = chunkGroups.length - 1; g >= 0 && lastPreview === null; g--) {
+              const grp = chunkGroups[g]!
+              let groupPreview: string | null = null
+              let textStream: { messageId?: string | undefined; buf: string } | undefined
+              for (const s of grp) {
+                const er = bySeq.get(s)
+                if (!er) continue
+                const payloadObj = er.payload && typeof er.payload === 'object' && !Array.isArray(er.payload)
+                  ? (er.payload as Record<string, unknown>)
+                  : {}
+                if (er.kind === 'user_message') {
+                  textStream = undefined
+                  const input = typeof payloadObj['input'] === 'string' ? payloadObj['input'] : ''
+                  const p = collapsePreview(input)
+                  if (p !== '') groupPreview = p
+                  else if (Array.isArray(payloadObj['attachments']) && payloadObj['attachments'].length > 0) {
+                    const names = (payloadObj['attachments'] as Array<{ name?: unknown }>)
+                      .map((a) => (typeof a?.name === 'string' ? `[${a.name}]` : ''))
+                      .filter(Boolean)
+                      .join(' ')
+                    const ap = collapsePreview(names)
+                    if (ap !== '') groupPreview = ap
+                  }
+                } else if (er.kind === 'text_delta') {
+                  const msgId = typeof payloadObj['messageId'] === 'string' ? payloadObj['messageId'] : undefined
+                  const text = typeof payloadObj['text'] === 'string' ? payloadObj['text'] : ''
+                  if (!textStream || (msgId !== undefined && textStream.messageId !== undefined && textStream.messageId !== msgId)) {
+                    textStream = { messageId: msgId, buf: '' }
+                  } else if (msgId !== undefined && textStream.messageId === undefined) {
+                    textStream.messageId = msgId
+                  }
+                  if (textStream.buf.length < 600) textStream.buf += text
+                  const p = collapsePreview(textStream.buf)
+                  if (p !== '' && !isSilentNoReplyText(p)) groupPreview = p
+                } else if (er.kind === 'message') {
+                  const text = typeof payloadObj['text'] === 'string' ? payloadObj['text'] : ''
+                  const p = collapsePreview(text)
+                  if (p !== '') groupPreview = p
+                }
+              }
+              if (groupPreview !== null) lastPreview = groupPreview
+            }
+            endIdx = startIdx
+            batchSize = Math.min(batchSize * 4, 64)
+          }
+        }
+
         let finalLastSeq = copyCount
         if (hasExisting) {
           await c.query(`UPDATE session_events SET seq = (-seq) + $2 WHERE session_id=$1 AND seq < 0`, [targetId, copyCount])
@@ -1267,6 +1346,14 @@ export class SessionStore {
       // Bumped again after COMMIT: a scan that started between the first bump and the commit read the old numbering.
       this.bumpTimelineEpoch(targetId)
     })
+    const seqPreserved = rows.length === 0 || (isExactPrefix && cutSeq !== undefined && copiedCount === cutSeq)
+    const lastTurnEndSeq = seqPreserved ? rootTurnEndSeqs.at(-1) : undefined
+    return {
+      copiedCount,
+      seqPreserved,
+      completedTurns: turns,
+      ...(lastTurnEndSeq !== undefined ? { lastTurnEndSeq } : {}),
+    }
   }
 
   /**
@@ -1312,22 +1399,44 @@ export class SessionStore {
   }
 
   // ── queue ─────────────────────────────────────────────────────────────────────────────────────────────────────
+  private recordQueueRevision(sessionId: string, deviceId: string, revision: number): void {
+    if (this.lastQueueRevisions.size >= 4000 && !this.lastQueueRevisions.has(sessionId)) {
+      const oldest = this.lastQueueRevisions.keys().next().value
+      if (oldest !== undefined) this.lastQueueRevisions.delete(oldest)
+    }
+    this.lastQueueRevisions.set(sessionId, { deviceId, revision })
+  }
+
+  /** Drop cached queue revisions after direct SQL `sessions.device_id` reassignment (e.g. `adoptSupersededDevices`). */
+  invalidateQueueRevisionCache(sessionIds: Iterable<string>): void {
+    for (const sid of sessionIds) this.lastQueueRevisions.delete(sid)
+  }
+
   /** Device-pushed full queue state; the highest `revision` wins, older ones are ignored. Returns whether it was applied. */
   async setQueue(deviceId: string, rawQueue: SessionQueueState): Promise<boolean> {
     const q = sanitizePgValue(rawQueue)
     if (q.items.length > QUEUE_LIMIT) throw new ProtocolError('E_VALIDATION', 'queue exceeds limit', { limit: QUEUE_LIMIT })
-    const applied = await this.lanes.run(q.sessionId, () => this.db.tx(async (c) => {
-      const cur = (await c.query<SessionRow>(`SELECT ${SESSION_COLS} FROM sessions WHERE id=$1 FOR UPDATE`, [q.sessionId])).rows[0]
-      if (!cur || cur.device_id !== deviceId) throw new ProtocolError('E_SESSION_NOT_FOUND', 'session not found')
-      if (q.revision <= cur.queue_revision) return null
-      const ds: DerivedState = { turnActive: cur.turn_active, turnCount: cur.turn_count, pending: cur.pending_requests }
-      const state = deriveState(cur.state, ds, q.items.length)
-      await c.query(`UPDATE sessions SET queue=$2, queue_revision=$3, queued_count=$4, state=$5 WHERE id=$1`, [q.sessionId, JSON.stringify(q.items), q.revision, q.items.length, state])
-      return rowToMeta({ ...cur, queued_count: q.items.length, state })
-    }))
-    if (!applied) return false
+    // Fast-path: ignore duplicate or older revisions from the same owning device without waiting on `lanes.run` / DB row locks.
+    const cached = this.lastQueueRevisions.get(q.sessionId)
+    if (cached && cached.deviceId === deviceId && q.revision <= cached.revision) return false
+    const outcome = await this.lanes.run(q.sessionId, async () => {
+      const txRes = await this.db.tx(async (c) => {
+        const cur = (await c.query<SessionRow>(`SELECT ${SESSION_COLS} FROM sessions WHERE id=$1 FOR UPDATE`, [q.sessionId])).rows[0]
+        if (!cur || cur.device_id !== deviceId) throw new ProtocolError('E_SESSION_NOT_FOUND', 'session not found')
+        if (q.revision <= cur.queue_revision) {
+          return { applied: null as SessionMeta | null, committedRev: cur.queue_revision }
+        }
+        const ds: DerivedState = { turnActive: cur.turn_active, turnCount: cur.turn_count, pending: cur.pending_requests }
+        const state = deriveState(cur.state, ds, q.items.length)
+        await c.query(`UPDATE sessions SET queue=$2, queue_revision=$3, queued_count=$4, state=$5 WHERE id=$1`, [q.sessionId, JSON.stringify(q.items), q.revision, q.items.length, state])
+        return { applied: rowToMeta({ ...cur, queued_count: q.items.length, state }), committedRev: q.revision }
+      })
+      this.recordQueueRevision(q.sessionId, deviceId, txRes.committedRev)
+      return txRes.applied
+    })
+    if (!outcome) return false
     this.emit('onQueue', q)
-    this.emit('onMeta', applied)
+    this.emit('onMeta', outcome)
     return true
   }
 
@@ -1462,6 +1571,7 @@ export class SessionStore {
         `UPDATE session_digest_head SET device_id = $2, agent_id = $3 WHERE session_id = $1`,
         [sessionId, target.deviceId, target.agentId],
       )
+      this.lastQueueRevisions.delete(sessionId)
       return {
         meta: rowToMeta(updated),
         previous: {

@@ -1,13 +1,18 @@
 import { describe, test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  FEATURES,
   METHODS,
   DeliverParamsSchema,
   DeliverResultSchema,
   QueueEditParamsSchema,
   QueueEditResultSchema,
+  QueueItemSchema,
   QueueSteerParamsSchema,
   QueueSteerResultSchema,
+  SessionOpenParamsSchema,
+  SessionStopParamsSchema,
+  SessionStopResultSchema,
   deliveryCapabilitiesOf,
   httpStatusOf,
   isKnownErrorCode,
@@ -126,5 +131,85 @@ describe('queue edit / steer protocol contracts', () => {
     })
     assert.equal(r.code, 'E_INTERRUPT_UNSUPPORTED')
     assert.deepEqual(r.supportedModes, ['queue', 'ask'])
+  })
+
+  test('queue_steer atomic text, full QueueItem.text, inline DeliverResult.queue, lazy open, and inline stop releaseLease validate', () => {
+    const steerWithText = parseRequest(
+      { type: 'request', id: 'st1', method: 'node.session.queue_steer', params: { sessionId: 'ses_1', inputId: UUID_1, stopIfUnsupported: true, text: 'updated inline text' } },
+      'hub_to_device',
+    )
+    assert.ok(steerWithText.ok)
+
+    const steerEmptyText = parseRequest(
+      { type: 'request', id: 'st2', method: 'node.session.queue_steer', params: { sessionId: 'ses_1', inputId: UUID_1, text: '' } },
+      'hub_to_device',
+    )
+    assert.ok(!steerEmptyText.ok && steerEmptyText.error.code === 'E_VALIDATION')
+
+    const steerBlankText = parseRequest(
+      { type: 'request', id: 'st3', method: 'node.session.queue_steer', params: { sessionId: 'ses_1', inputId: UUID_1, text: '   \n\t  ' } },
+      'hub_to_device',
+    )
+    assert.ok(!steerBlankText.ok && steerBlankText.error.code === 'E_VALIDATION')
+
+    const editBlankText = parseRequest(
+      { type: 'request', id: 'qe4', method: 'node.session.queue_edit', params: { sessionId: 'ses_1', inputId: UUID_1, text: '   ' } },
+      'hub_to_device',
+    )
+    assert.ok(!editBlankText.ok && editBlankText.error.code === 'E_VALIDATION')
+
+    assert.equal(FEATURES.queueSteerText, 'queue.steer_text')
+
+    const longBody = 'x'.repeat(500)
+    const item = QueueItemSchema.parse({
+      inputId: UUID_1,
+      status: 'queued',
+      position: 0,
+      preview: longBody.slice(0, 200),
+      text: longBody,
+    })
+    assert.equal(item.text, longBody)
+
+    const hugeItem = QueueItemSchema.parse({
+      inputId: UUID_1,
+      status: 'queued',
+      position: 0,
+      preview: 'y'.repeat(200),
+      textTruncated: true,
+    })
+    assert.equal(hugeItem.textTruncated, true)
+
+    const delivered = DeliverResultSchema.parse({
+      sessionId: 'ses_1',
+      inputId: UUID_1,
+      landed: 'queue',
+      queued: true,
+      queue: { sessionId: 'ses_1', revision: 9, items: [item] },
+    })
+    assert.equal(delivered.queue?.revision, 9)
+    assert.equal(delivered.queue?.items[0]?.text, longBody)
+
+    const openLazy = SessionOpenParamsSchema.parse({
+      agentId: 'claude',
+      mode: 'resume',
+      engineRef: 'fork-ref-1',
+      writes: false,
+      lazy: true,
+    })
+    assert.equal(openLazy.lazy, true)
+
+    const stopParams = SessionStopParamsSchema.parse({
+      sessionId: 'ses_1',
+      dropQueue: false,
+      releaseLease: true,
+    })
+    assert.equal(stopParams.releaseLease, true)
+
+    const stopResult = SessionStopResultSchema.parse({
+      stopped: true,
+      droppedInputs: 0,
+      leaseReleased: true,
+    })
+    assert.equal(stopResult.leaseReleased, true)
   })
 })

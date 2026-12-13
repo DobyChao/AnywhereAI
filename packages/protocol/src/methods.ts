@@ -67,6 +67,8 @@ export const SessionOpenParamsSchema = looseObject({
   modeId: z.string().min(1).max(120).optional(),
   /** Known completed turn count on the hub when reopening/resuming an existing session (seeds device turn ordinals). */
   turnCount: z.number().int().min(0).optional(),
+  /** Register session metadata and lineage lazily without blocking on spawning the engine process (e.g. forked sessions open on first send). */
+  lazy: z.boolean().optional(),
   /** Isolated per-Bot executor runtime binding for non-DSH (`claude` / `codex` / verified ACP dialects) Bot sessions. Never persisted in session_events. */
   botRuntime: looseObject({
     botId: Id,
@@ -197,8 +199,19 @@ export const SessionImportHistoryResultSchema = looseObject({
   workingMode: WorkingModeSchema.optional(),
 })
 
-export const SessionStopParamsSchema = looseObject({ sessionId: Id, dropQueue: z.boolean().default(false), stopBackgroundTasks: z.boolean().optional(), reason: z.string().max(500).optional() })
-export const SessionStopResultSchema = looseObject({ stopped: z.boolean(), droppedInputs: z.number().int().min(0) })
+export const SessionStopParamsSchema = looseObject({
+  sessionId: Id,
+  dropQueue: z.boolean().default(false),
+  stopBackgroundTasks: z.boolean().optional(),
+  reason: z.string().max(500).optional(),
+  /** Release this session's directory write lease inline so the hub does not need a second RPC round-trip. */
+  releaseLease: z.boolean().optional(),
+})
+export const SessionStopResultSchema = looseObject({
+  stopped: z.boolean(),
+  droppedInputs: z.number().int().min(0),
+  leaseReleased: z.boolean().optional(),
+})
 
 /** Stop one live background task (monitor, shell, subagent, workflow) inside a running/monitoring session. */
 export const SessionStopTaskParamsSchema = looseObject({ sessionId: Id, taskId: Id })

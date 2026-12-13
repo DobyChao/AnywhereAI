@@ -1097,6 +1097,11 @@ export class BotRegistryService {
   async bindPrimarySession(botId: string, sessionId: string, hostDeviceId?: string, hostAgentId?: string): Promise<void> {
     const bot = await this.getBot(botId)
     if (!bot) return
+    // Defense-in-depth: never let a legacy DSH single-session open (`agentId: 'chief'`) overwrite `host_device_id`
+    // or `host_agent_id` of a Bot that is actively bound to a non-DSH executor (`acp` / `local-cli` / `external-mcp`).
+    const preserveBoundHost = bot.executorKind !== 'dsh-builtin' && Boolean(bot.hostAgentId)
+    const nextHostDeviceId = preserveBoundHost ? bot.hostDeviceId : (hostDeviceId ?? null)
+    const nextHostAgentId = preserveBoundHost ? bot.hostAgentId : (hostAgentId ?? null)
     const t = this.now()
     await this.db.query(
       `UPDATE bots
@@ -1105,7 +1110,7 @@ export class BotRegistryService {
               host_agent_id = COALESCE($4, host_agent_id),
               updated_at = $5
         WHERE id = $1`,
-      [botId, sessionId, hostDeviceId ?? null, hostAgentId ?? null, t],
+      [botId, sessionId, nextHostDeviceId ?? null, nextHostAgentId ?? null, t],
     )
     await this.db.query(
       `UPDATE sessions SET bot_id = $2, execution_mode = $3, executor_kind = $4 WHERE id = $1`,
@@ -1163,15 +1168,30 @@ export class BotRegistryService {
               ? 'reporter'
               : (existing?.kind ?? 'custom')
 
-      // Do not hijack a bot already explicitly switched to a DIFFERENT online host/execution mode!
+      // Do not hijack a bot already explicitly switched to a DIFFERENT online host/execution mode OR
+      // switched away from `dsh-builtin` to `acp` / `local-cli` / `external-mcp` on the same device!
       const alreadyBoundElsewhere = Boolean(
         existing?.hostDeviceId
         && existing.hostDeviceId !== deviceId
         && (existing.executionMode !== inferredMode || this.hub.isOnline(existing.hostDeviceId)),
       )
       if (alreadyBoundElsewhere) continue
+      const switchedOffDsh = Boolean(
+        existing
+        && existing.executorKind !== 'dsh-builtin'
+        && (ag.kind === 'super' || ag.kind === 'server-bot'),
+      )
+      if (switchedOffDsh) continue
 
-      const primarySessionId = proj?.bot_session_id ?? sessByAgent.get(ag.id) ?? existing?.primarySessionId ?? null
+      let activeExistingPrimary: string | null = null
+      if (existing?.primarySessionId) {
+        const alive = (await this.db.query<{ id: string }>(
+          `SELECT id FROM sessions WHERE id = $1 AND state <> 'archived' LIMIT 1`,
+          [existing.primarySessionId],
+        )).rows[0]
+        if (alive) activeExistingPrimary = alive.id
+      }
+      const primarySessionId = proj?.bot_session_id ?? activeExistingPrimary ?? sessByAgent.get(ag.id) ?? null
       const preserveServerMeta = existing?.legacyMirrorSource === 'server_api'
       await this.upsertBot({
         id: botId,

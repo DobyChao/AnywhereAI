@@ -1028,6 +1028,114 @@ export class DigestService {
   }
 
   /**
+   * Fast SQL digest clone for forked sessions when the source session's digest entries already cover the exact
+   * completed-turn prefix `[0, cutCompletedTurns)` without compaction overlap. Returns `true` when cloned cleanly
+   * (avoiding a full 50k-event rescan in JS) or `false` when the caller should fall back to `extractImportedSession`.
+   */
+  async copyForkDigest(
+    sourceId: string,
+    targetId: string,
+    opts: {
+      cutCompletedTurns: number
+      lastEventSeq?: number | undefined
+      lastTurnEndSeq?: number | undefined
+      seqPreserved?: boolean | undefined
+    },
+  ): Promise<boolean> {
+    return this.lane.run(targetId, async () => {
+      const target = await this.d.store.getRow(targetId)
+      if (!target || target.kind === 'ask-fork' || target.worker === true) return true
+      const effectiveLastSeq = opts.lastEventSeq ?? target.last_seq
+      const cutTurns = Math.max(0, Math.trunc(opts.cutCompletedTurns))
+      if (cutTurns === 0) {
+        await this.upsertHead(targetId, {
+          ...(effectiveLastSeq > 0 ? { lastEventSeq: effectiveLastSeq } : {}),
+          turnCount: 0,
+          digestState: 'fresh',
+          clearLive: true,
+        })
+        return true
+      }
+      if (opts.seqPreserved !== true) return false
+      const source = await this.d.store.getRow(sourceId)
+      if (!source || source.privacy !== target.privacy) return false
+      // Execute validation SELECT and INSERT ... SELECT inside a single REPEATABLE READ transaction so concurrent
+      // compaction on `sourceId` can never mutate entries between validation and cloning.
+      const cloned = await this.d.db.tx(async (c) => {
+        const stats = (await c.query<{
+          matched_count: string
+          has_compacted: boolean
+          max_ended_at: string | null
+          max_to_seq: string | null
+        }>(
+          `SELECT
+              COUNT(*) FILTER (
+                WHERE turn >= 0 AND turn < $2
+                  AND source IN ('live', 'import')
+                  AND (turn_ref->>'toSeq') ~ '^[0-9]+$'
+              )::text AS matched_count,
+              BOOL_OR(turn = 0 AND (turn_ref->>'compacted') = 'true') AS has_compacted,
+              MAX(ended_at) FILTER (WHERE turn >= 0 AND turn < $2)::text AS max_ended_at,
+              MAX(CASE WHEN (turn_ref->>'toSeq') ~ '^[0-9]+$' THEN (turn_ref->>'toSeq')::bigint ELSE NULL END)
+                FILTER (WHERE turn >= 0 AND turn < $2)::text AS max_to_seq
+             FROM session_digest_entry
+            WHERE session_id = $1`,
+          [sourceId, cutTurns],
+        )).rows[0]
+        if (!stats || stats.has_compacted === true || Number(stats.matched_count) !== cutTurns) {
+          return null
+        }
+        if (stats.max_to_seq === null) return null
+        const maxToSeq = Number(stats.max_to_seq)
+        if (maxToSeq > effectiveLastSeq) return null
+        if (opts.lastTurnEndSeq !== undefined && maxToSeq !== opts.lastTurnEndSeq) return null
+        const ins = await c.query(
+          `INSERT INTO session_digest_entry (
+              session_id, turn, turn_ref, query_origin, query_text, query_summary, reply_text, reply_summary,
+              reply_len, reply_truncated, outcome, files_touched, tools_used, started_at, ended_at, tokens,
+              redacted, source, fts_tokens
+           )
+           SELECT
+              $2, turn, turn_ref, query_origin, query_text, query_summary, reply_text, reply_summary,
+              reply_len, reply_truncated, outcome, files_touched, tools_used, started_at, ended_at, tokens,
+              redacted, source, fts_tokens
+             FROM session_digest_entry
+            WHERE session_id = $1
+              AND turn >= 0 AND turn < $3
+              AND source IN ('live', 'import')
+              AND NOT (turn = 0 AND (turn_ref->>'compacted') = 'true')
+           ON CONFLICT (session_id, turn) DO NOTHING`,
+          [sourceId, targetId, cutTurns],
+        )
+        if ((ins.rowCount ?? 0) !== cutTurns) {
+          await c.query(`DELETE FROM session_digest_entry WHERE session_id = $1`, [targetId])
+          return null
+        }
+        return { maxEndedAt: stats.max_ended_at }
+      }, { isolation: 'REPEATABLE READ' })
+      if (!cloned) return false
+      const [summaries, topics] = target.privacy === 'normal'
+        ? await Promise.all([
+            this.computeRollingAndBrief(targetId),
+            this.computeTopics(targetId, target.title),
+          ])
+        : [{}, undefined]
+      const lastTurnAt = cloned.maxEndedAt !== null ? Number(cloned.maxEndedAt) : undefined
+      await this.upsertHead(targetId, {
+        ...(lastTurnAt !== undefined && Number.isFinite(lastTurnAt) ? { lastTurnAt } : {}),
+        ...(effectiveLastSeq > 0 ? { lastEventSeq: effectiveLastSeq } : {}),
+        turnCount: cutTurns,
+        ...(summaries.brief !== undefined ? { brief: summaries.brief } : {}),
+        ...(summaries.rolling !== undefined ? { rolling: summaries.rolling } : {}),
+        ...(topics !== undefined ? { topics } : {}),
+        digestState: 'fresh',
+        clearLive: true,
+      })
+      return true
+    })
+  }
+
+  /**
    * Synchronously (awaited) extract per-turn digests, `rolling_summary`, `topics`, and head metadata (including `project_id`)
    * from stored `session_events` for an imported or externally-synced session so the Super Agent, Project Board, and FTS search
    * see complete summaries immediately without emitting fake live `turn_done` wakes for historical turns.

@@ -58,4 +58,5 @@ export const FEATURES = {
   ask: 'ask',
   digestPull: 'digest.pull',
   idempotency: 'idempotency',
+  queueSteerText: 'queue.steer_text',
 } as const

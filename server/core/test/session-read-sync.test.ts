@@ -153,7 +153,7 @@ test('lastUnreadAt ignores startup probes, silent [NO_REPLY] wakes, dispatch rec
     const botAfterReceipt = await getMeta(botSid)
     assert.equal(botAfterReceipt.lastUnreadAt, botRead.lastUnreadAt, 'dispatch receipt must NOT advance bot lastUnreadAt')
 
-    // 6. Silent [NO_REPLY] wake (including split chunks and tool call + trailing [NO_REPLY]) must NOT mark bot unread
+    // 6. Silent [NO_REPLY] wake (including split chunks, stray 1-char EOS artifact `[NO_REPLY]根`, and tool call + trailing [NO_REPLY]) must NOT mark bot unread
     await new Promise((r) => setTimeout(r, 15))
     await dev.append(botSid, [
       ev(botSid, 'user_message', 13, { input: '[user_turn_report] child turn finished', evidence: 'conversation', origin: { kind: 'automation', source: 'wake:user_turn_report' } }),
@@ -162,7 +162,7 @@ test('lastUnreadAt ignores startup probes, silent [NO_REPLY] wakes, dispatch rec
       ev(botSid, 'tool_call_started', 16, { callId: 'tc1', tool: 'doc_write' }),
       ev(botSid, 'tool_call_ended', 17, { callId: 'tc1', result: 'ok' }),
       ev(botSid, 'text_delta', 18, { text: '[NO_', messageId: 'bm2_end' }),
-      ev(botSid, 'text_delta', 19, { text: 'REPLY]', messageId: 'bm2_end' }),
+      ev(botSid, 'text_delta', 19, { text: 'REPLY]根\n', messageId: 'bm2_end' }),
       ev(botSid, 'turn_ended', 20, { turnId: 'bt2', outcome: { kind: 'completed' } }),
     ])
     const botAfterSilent = await getMeta(botSid)

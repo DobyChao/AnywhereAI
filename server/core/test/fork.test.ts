@@ -44,6 +44,7 @@ test('POST /sessions/:id/fork forks on the device and opens a NEW read-only sess
   assert.equal(opens.length, 1)
   assert.equal(opens[0].engineRef, 'native-fork-1')
   assert.equal(opens[0].sessionId, session.id)
+  assert.equal(opens[0].lazy, true, 'fork openSession should request lazy registration on device')
 })
 
 test('fork: an agent whose capability is `none` is 422 E_FORK_UNSUPPORTED with a hint (no device call)', async () => {
@@ -304,4 +305,58 @@ test('middle-node fork forwards upToTurn/totalCompletedTurns/historicalCut, isol
   // 3) Invalid upToSeq rejected cleanly
   const badSeq = await env.http('POST', '/api/v1/sessions/src_mid_idle/fork', { body: { upToSeq: 0 } })
   assert.equal(badSeq.status, 400)
+})
+
+test('server-side SQL copyForkTimeline preserves lastPreview across silent [NO_REPLY] turns and fast-clones digest entries', async () => {
+  reset()
+  await dev.upsertSession('src_sql_fast', { agentId: 'codex', title: 'SQL fork fast path' })
+  await dev.append('src_sql_fast', [
+    { ...ev('src_sql_fast', 'user_message', 1, { input: 'turn 1 question', evidence: 'conversation' }), receivedAt: 1000 },
+    { ...ev('src_sql_fast', 'turn_started', 2), receivedAt: 1010 },
+    { ...ev('src_sql_fast', 'text_delta', 3, { text: 'visible answer 1' }), receivedAt: 1020 },
+    { ...ev('src_sql_fast', 'turn_ended', 4, { outcome: { kind: 'completed' } }), receivedAt: 1030 },
+    { ...ev('src_sql_fast', 'turn_started', 5), receivedAt: 2000 },
+    { ...ev('src_sql_fast', 'text_delta', 6, { text: '[NO_REPLY]' }), receivedAt: 2010 },
+    { ...ev('src_sql_fast', 'turn_ended', 7, { outcome: { kind: 'completed' } }), receivedAt: 2020 },
+  ])
+  // Seed pre-existing source digest entries so copyForkDigest fast-path executes cleanly
+  await env.core.chief.digest.extractImportedSession('src_sql_fast', { truncated: false })
+  const r = await env.http('POST', '/api/v1/sessions/src_sql_fast/fork', { body: {} })
+  assert.equal(r.status, 201, JSON.stringify(r.body))
+  const forkId = r.body.session.id as string
+  assert.equal(r.body.session.turnCount, 2)
+  assert.equal(r.body.session.lastPreview, 'visible answer 1', 'lastPreview must skip trailing silent [NO_REPLY] turn')
+  assert.equal(r.body.session.lastTurnReason, 'done')
+
+  const entries = (await env.db.query<{ turn: number; reply_text: string }>(
+    `SELECT turn, reply_text FROM session_digest_entry WHERE session_id=$1 ORDER BY turn ASC`,
+    [forkId],
+  )).rows
+  assert.equal(entries.length, 2, 'copyForkDigest must clone all completed source digest entries')
+  assert.match(entries[0]!.reply_text, /visible answer 1/)
+
+  // Verify device-pushed digest entries (`source = 'push'` with device-ledger toSeq=1) are NOT blindly cloned
+  // when forking a historical cut — copyForkDigest must reject them and fall back to extractImportedSession.
+  await dev.upsertSession('src_push_fallback', { agentId: 'codex', title: 'Push digest fallback' })
+  await dev.append('src_push_fallback', [
+    { ...ev('src_push_fallback', 'user_message', 1, { input: 'turn 1 real', evidence: 'conversation' }), receivedAt: 1000 },
+    { ...ev('src_push_fallback', 'turn_started', 2), receivedAt: 1010 },
+    { ...ev('src_push_fallback', 'text_delta', 3, { text: 'real answer 1' }), receivedAt: 1020 },
+    { ...ev('src_push_fallback', 'turn_ended', 4, { outcome: { kind: 'completed' } }), receivedAt: 1030 },
+  ])
+  await env.db.query(
+    `INSERT INTO session_digest_entry (session_id, turn, turn_ref, query_text, query_summary, reply_text, reply_summary, reply_len, outcome, source)
+     VALUES ('src_push_fallback', 0, '{"fromSeq":1,"toSeq":1}'::jsonb, 'bogus post-cut', 'bogus', 'BOGUS_PUSH_REPLY', 'BOGUS_PUSH_REPLY', 16, 'done', 'push')
+     ON CONFLICT (session_id, turn) DO UPDATE SET source='push', reply_text='BOGUS_PUSH_REPLY', turn_ref='{"fromSeq":1,"toSeq":1}'::jsonb`,
+  )
+  const rPush = await env.http('POST', '/api/v1/sessions/src_push_fallback/fork', { body: {} })
+  assert.equal(rPush.status, 201, JSON.stringify(rPush.body))
+  const pushForkId = rPush.body.session.id as string
+  const pushEntries = (await env.db.query<{ turn: number; reply_text: string }>(
+    `SELECT turn, reply_text FROM session_digest_entry WHERE session_id=$1 ORDER BY turn ASC`,
+    [pushForkId],
+  )).rows
+  assert.equal(pushEntries.length, 1)
+  assert.match(pushEntries[0]!.reply_text, /real answer 1/, 'copyForkDigest must reject source=push entries and fall back to exact event extraction')
+  assert.doesNotMatch(pushEntries[0]!.reply_text, /BOGUS_PUSH_REPLY/)
 })

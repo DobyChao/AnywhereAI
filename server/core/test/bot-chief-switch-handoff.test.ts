@@ -736,3 +736,95 @@ test('Chief & custom bots default to full permissionMode, PATCH persists & syncs
     await env.close()
   }
 })
+
+test('Rebound Chief (server/acp antigravity) is never hijacked by legacy POST /api/v1/sessions (agentId=chief) or node.hello mirror, and GET /api/v1/sessions omits heavy commands', async () => {
+  const env = await makeEnv({})
+  try {
+    const pair = await env.pairDevice('cloud-acp-host')
+    const srv = new TestDevice(env, pair.token, 'cloud-acp-host')
+    srv.meta = { capabilities: ['chief', 'dsh-host', 'server-bot-host', 'cli-agent-host'] }
+    // Realistic production AgentDecl: DSH `chief` does NOT declare `mcpServers: true`, while ACP `antigravity` DOES.
+    srv.agents = [
+      decl('chief', 'super', 'Anywhere', {
+        engine: { runtime: 'dsh', model: 'deepseek-flash' },
+        capabilities: { fork: 'none', ask: ['snapshot', 'digest'], steer: false, queue: { supported: true, durable: false, unifiedWakes: true }, withdraw: true, discover: false },
+      }),
+      decl('antigravity', 'cli', 'Antigravity', {
+        engine: { runtime: 'acp:antigravity', version: '1.5.28' },
+        capabilities: { fork: 'none', ask: [], steer: false, withdraw: false, discover: false, dialect: 'antigravity', transport: 'acp', mcpServers: true, queue: { supported: true, durable: false }, nativeFs: true, nativeExec: true, nativeWeb: true, nativeSchedule: true, nativeMonitor: true },
+      }),
+    ]
+    srv.handlers.set('node.lease.acquire', (p: any) => ({ granted: true, lease: { leaseId: `ls_${p.sessionId}`, deviceId: pair.deviceId, cwd: p.cwd ?? '/tmp', sessionId: p.sessionId, acquiredAt: Date.now() } }))
+    srv.handlers.set('node.lease.release', () => ({ released: true }))
+    srv.handlers.set('node.session.open', (p: any) => ({
+      session: { id: p.sessionId, agentId: p.agentId, title: p.title ?? 'Anywhere', state: 'idle', startedBy: 'you', writes: p.writes ?? true, engineRef: `eng_${p.agentId}_${p.sessionId}` },
+      engineRef: `eng_${p.agentId}_${p.sessionId}`,
+    }))
+    srv.handlers.set('node.session.list', () => ({ sessions: [] }))
+    srv.handlers.set('node.session.stop', () => ({ stopped: true }))
+    srv.handlers.set('node.session.send', (p: any) => ({ sessionId: p.sessionId, landed: 'prompt', queued: false, inputId: p.inputId }))
+    await srv.connect()
+
+    // 1. Open Chief on DSH first, then switch Chief to server/acp antigravity.
+    const open0 = await env.http('POST', '/api/v1/sessions', {
+      body: { deviceId: pair.deviceId, agentId: 'chief', mode: 'new', title: 'Super Agent · 日常使用' },
+    })
+    assert.equal(open0.status, 201, JSON.stringify(open0.body))
+    const primarySid = open0.body.session.id as string
+
+    const sw = await env.http('POST', '/api/v1/bots/chief/switch-mode', {
+      body: {
+        executionMode: 'server',
+        executorKind: 'acp',
+        targetDeviceId: pair.deviceId,
+        targetAgentId: 'antigravity',
+      },
+    })
+    assert.equal(sw.status, 200, JSON.stringify(sw.body))
+    assert.equal(sw.body.sessionId, primarySid)
+
+    // 2. Simulate an older/mobile client calling POST /api/v1/sessions with agentId='chief'.
+    //    MUST reuse primarySid without creating a duplicate DSH session or clobbering host_agent_id='antigravity'!
+    const reopenChief = await env.http('POST', '/api/v1/sessions', {
+      body: { deviceId: pair.deviceId, agentId: 'chief', mode: 'new' },
+    })
+    assert.equal(reopenChief.status, 201, JSON.stringify(reopenChief.body))
+    assert.equal(reopenChief.body.session.id, primarySid, 'must reuse Chief primary session instead of creating a duplicate DSH session')
+
+    const chiefAfterOpen = await env.core.botRegistry.getBot('chief')
+    assert.equal(chiefAfterOpen?.hostAgentId, 'antigravity', 'host_agent_id must remain antigravity')
+    assert.equal(chiefAfterOpen?.primarySessionId, primarySid, 'primary_session_id must remain unchanged')
+    assert.equal(chiefAfterOpen?.executorKind, 'acp')
+
+    // 3. Re-running mirrorFromNodeHello (e.g. after server chief device reconnects) must also leave Chief untouched.
+    const devRow = await env.core.auth.getDevice(pair.deviceId)
+    await env.core.botRegistry.mirrorFromNodeHello(pair.deviceId, devRow!.node_hello as any)
+    const chiefAfterMirror = await env.core.botRegistry.getBot('chief')
+    assert.equal(chiefAfterMirror?.hostAgentId, 'antigravity')
+    assert.equal(chiefAfterMirror?.primarySessionId, primarySid)
+    assert.equal(chiefAfterMirror?.executorKind, 'acp')
+
+    // 4. Subsequent pre-turn injection prepare MUST pass (NOT fail with E_CAPABILITY_UNSUPPORTED)!
+    const prep = await env.http('POST', '/api/v1/bots/chief/injection/prepare', {
+      body: { sessionId: primarySid, turn: 1 },
+    })
+    assert.equal(prep.status, 200, JSON.stringify(prep.body))
+    assert.equal(prep.body.capabilityParity?.status, 'full')
+
+    // 5. Verify GET /api/v1/sessions omits heavy `commands` while single-session GET keeps `commands`.
+    await env.core.store.updateCommandsAndModes(primarySid, {
+      commands: [{ name: 'compact', description: 'Compact history', source: 'native' }],
+    })
+    const single = await env.http('GET', `/api/v1/sessions/${primarySid}`)
+    assert.equal(single.status, 200)
+    assert.equal(single.body.session.commands?.length, 1, 'single-session GET preserves commands')
+
+    const list = await env.http('GET', '/api/v1/sessions?limit=50')
+    assert.equal(list.status, 200)
+    const listedRow = (list.body.sessions as any[]).find((s) => s.id === primarySid)
+    assert.ok(listedRow, 'primary session appears in list')
+    assert.equal(listedRow.commands, undefined, 'GET /api/v1/sessions list omits heavy commands catalog')
+  } finally {
+    await env.close()
+  }
+})

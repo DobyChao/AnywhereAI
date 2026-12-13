@@ -115,8 +115,9 @@ const EmergencyStopBody = z.object({ dropQueue: z.boolean().default(true), reaso
 const AgentStopQuery = z.object({ deviceId: Id.optional() })
 const AgentStopBody = z.object({ deviceId: Id.optional(), dropQueue: z.boolean().default(true), reason: z.string().max(500).optional() }).default({ dropQueue: true })
 const QueueItemParam = z.object({ id: Id, inputId: z.uuid() })
-const QueueEditBody = z.object({ text: LongText.min(1) })
-const QueueSteerBody = z.object({ stopIfUnsupported: z.boolean().optional() }).default({})
+const NonBlankLongText = LongText.min(1).refine((s) => s.trim().length > 0, 'text must not be blank')
+const QueueEditBody = z.object({ text: NonBlankLongText })
+const QueueSteerBody = z.object({ stopIfUnsupported: z.boolean().optional(), text: NonBlankLongText.optional() }).default({})
 const TasksQuery = z.object({
   state: TaskStateSchema.optional(),
   open: z.enum(['true', 'false']).optional(),
@@ -1836,8 +1837,11 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
     const p = await clientAuth(req, 'write')
     const { id, inputId } = parse(QueueItemParam, req.params)
     const b = parse(QueueSteerBody, req.body ?? {})
-    const r = await hub.steerQueuedInput(id, inputId, { ...(b.stopIfUnsupported !== undefined ? { stopIfUnsupported: b.stopIfUnsupported } : {}) })
-    await hub.auth.audit(p, 'session.queue_steer', 'session', id, { inputId, ...(r.landed ? { landed: r.landed } : {}), ...(r.stopAndSent ? { stopAndSent: true } : {}) })
+    const r = await hub.steerQueuedInput(id, inputId, {
+      ...(b.stopIfUnsupported !== undefined ? { stopIfUnsupported: b.stopIfUnsupported } : {}),
+      ...(b.text !== undefined ? { text: b.text } : {}),
+    })
+    await hub.auth.audit(p, 'session.queue_steer', 'session', id, { inputId, ...(b.text !== undefined ? { textChars: b.text.length } : {}), ...(r.landed ? { landed: r.landed } : {}), ...(r.stopAndSent ? { stopAndSent: true } : {}) })
     return r
   })
   app.post('/api/v1/sessions', async (req, reply) => {
@@ -1878,8 +1882,9 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
     const p = await clientAuth(req, 'write')
     const { id } = parse(IdParam, req.params)
     const b = parse(StopBody, req.body ?? {})
+    const r = await hub.stopSession(id, b.dropQueue, b.reason, b.stopBackgroundTasks)
     await hub.auth.audit(p, 'session.stop', 'session', id, {})
-    return hub.stopSession(id, b.dropQueue, b.reason, b.stopBackgroundTasks)
+    return r
   })
   app.post('/api/v1/sessions/:id/tasks/:taskId/stop', async (req) => {
     const p = await clientAuth(req, 'write')
