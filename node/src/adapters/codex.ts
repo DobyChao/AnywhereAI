@@ -787,6 +787,7 @@ class CodexSession implements AdapterSession {
 
     const hasNodeCut = opts?.upToAt !== undefined || opts?.upToTurn !== undefined
     let targetLastTurnId: string | undefined
+    let completed: readonly CodexCompletedTurn[] = this.completedTurns
 
     if (hasNodeCut) {
       const needRemote =
@@ -794,7 +795,7 @@ class CodexSession implements AdapterSession {
         || (opts?.totalCompletedTurns !== undefined && this.completedTurns.length < opts.totalCompletedTurns)
         || (opts?.upToTurn !== undefined && this.completedTurns.length < opts.upToTurn)
         || (opts?.upToAt !== undefined && this.completedTurns[0]?.startedAtMs !== undefined && opts.upToAt < this.completedTurns[0].startedAtMs)
-      const completed = needRemote ? await this.listPersistedCompletedTurns(threadId) : this.completedTurns
+      completed = needRemote ? await this.listPersistedCompletedTurns(threadId) : this.completedTurns
       targetLastTurnId = resolveCodexForkTurnId(completed, opts)
       if (targetLastTurnId === undefined) {
         if (opts?.historicalCut === false && this.turnId === undefined) {
@@ -810,7 +811,7 @@ class CodexSession implements AdapterSession {
       if (this.lastCompletedTurnId !== undefined) {
         targetLastTurnId = this.lastCompletedTurnId
       } else if (this.turnId !== undefined) {
-        const completed = await this.listPersistedCompletedTurns(threadId)
+        completed = await this.listPersistedCompletedTurns(threadId)
         targetLastTurnId = completed.at(-1)?.id
         if (targetLastTurnId === undefined) {
           throw Object.assign(
@@ -821,13 +822,71 @@ class CodexSession implements AdapterSession {
       }
     }
 
-    const r = (await this.host.peer(this).request('thread/fork', {
-      threadId,
-      excludeTurns: false,
-      ...(targetLastTurnId !== undefined ? { lastTurnId: targetLastTurnId } : {}),
-    }, { timeout: 30_000 })) as { thread?: { id?: string } } | undefined
+    const targetIdx = targetLastTurnId !== undefined ? completed.findIndex((t) => t.id === targetLastTurnId) : -1
+    const nextTurnId = targetIdx >= 0 && targetIdx + 1 < completed.length ? completed[targetIdx + 1]!.id : undefined
+    const peer = this.host.peer(this)
+
+    const rewindForkedThread = async (forkRef: string): Promise<boolean> => {
+      if (nextTurnId !== undefined) {
+        try {
+          await peer.request('thread/revert', { threadId: forkRef, beforeTurnId: nextTurnId }, { timeout: 30_000 })
+          return true
+        } catch { /* thread/revert unsupported or refused */ }
+      }
+      return false
+    }
+
+    const cleanupUnrewoundFork = async (forkRef: string): Promise<void> => {
+      this.host.retireThread(forkRef)
+      await peer.request('thread/delete', { threadId: forkRef }, { timeout: 10_000 }).catch(async () => {
+        await peer.request('thread/archive', { threadId: forkRef }, { timeout: 10_000 }).catch(() => undefined)
+      })
+    }
+
+    type ForkReply = { thread?: { id?: string; turns?: Array<{ id?: unknown }> } } | undefined
+    let r: ForkReply
+    let needsRewind = false
+    try {
+      r = (await peer.request('thread/fork', {
+        threadId,
+        excludeTurns: false,
+        ...(targetLastTurnId !== undefined ? { lastTurnId: targetLastTurnId } : {}),
+      }, { timeout: 30_000 })) as ForkReply
+    } catch (err) {
+      // Older Codex app-server builds reject `lastTurnId` with invalid params (-32602); fall back to fork + revert/rollback.
+      const code = (err as { code?: unknown } | undefined)?.code
+      const msg = err instanceof Error ? err.message : String(err)
+      const rejectedLastTurn = targetLastTurnId !== undefined && nextTurnId !== undefined && (
+        code === -32602 || /unknown field|invalid param|lastTurnId|last_turn_id/i.test(msg)
+      )
+      if (!rejectedLastTurn) throw err
+      r = (await peer.request('thread/fork', {
+        threadId,
+        excludeTurns: false,
+      }, { timeout: 30_000 })) as ForkReply
+      needsRewind = true
+    }
+
     const forkRef = r?.thread?.id
     if (typeof forkRef !== 'string' || forkRef === '') throw new Error('thread/fork returned no thread id')
+
+    // Detect servers that silently ignored `lastTurnId` and returned later turns in the fork response.
+    if (!needsRewind && nextTurnId !== undefined && Array.isArray(r?.thread?.turns) && r.thread.turns.length > 0) {
+      const leakedLaterTurn = r.thread.turns.some((t) => typeof t?.id === 'string' && t.id === nextTurnId)
+      if (leakedLaterTurn) needsRewind = true
+    }
+
+    if (needsRewind) {
+      const ok = await rewindForkedThread(forkRef)
+      if (!ok) {
+        await cleanupUnrewoundFork(forkRef)
+        throw Object.assign(
+          new Error('Codex app-server does not support historical turn forking or thread/revert; refusing to fork from the latest turn'),
+          { code: 'E_FORK_UNSUPPORTED', details: { reason: 'historical_fork_unsupported' } },
+        )
+      }
+    }
+
     // A forked thread is a separate root conversation (opened later by the hub), never a child of this thread.
     this.host.retireThread(forkRef)
     return { forkRef }

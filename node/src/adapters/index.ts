@@ -6,8 +6,24 @@ export { createClaudeAdapter } from './claude.ts'
 export { ClaudeSdkSession, NEVER_AUTO_APPROVE_TOOLS, cloneClaudeTranscriptAsync, rewriteClaudeTranscriptForFork } from './claude-sdk.ts'
 export { createCodexAdapter } from './codex.ts'
 export { CodexSharedServerPool } from './codex-pool.ts'
-export { createAcpAdapter, createDialectAcpAdapter, createCustomAcpAdapter } from './acp.ts'
-export type { AcpAdapterOptions, AcpAgentSpec, AcpDialectHooks, CustomAcpAgentConfig } from './acp.ts'
+export { createAcpAdapter, createDialectAcpAdapter, createCustomAcpAdapter, resolveAcpForkTurnIndex } from './acp.ts'
+export type { AcpAdapterOptions, AcpAgentSpec, AcpDialectHooks, CustomAcpAgentConfig, AcpCompletedTurn } from './acp.ts'
+export {
+  ACP_STORE_REWIND_DIALECTS,
+  supportsAcpStoreRewind,
+  resolveHistoricalTurnCutIndex,
+  rewindAcpForkedSession,
+  cleanupAcpForkedSession,
+  rewindAntigravityLocalDb,
+  rewindOpenCodeLocalStore,
+  rewindClaudeCompatJsonlFile,
+  rewindKimiSessionDir,
+  rewindOmpSessionFile,
+  rewindGooseLocalDb,
+  rewindGeminiSessionFile,
+  rewindHermesLocalDb,
+} from './acp-fork-rewind.ts'
+export type { AcpStoreRewindContext, AcpStoreRewindResult } from './acp-fork-rewind.ts'
 export { AcpJsonRpcPeer, AcpConnectionClosedError, AcpRpcError } from './acp-peer.ts'
 export {
   ACP_LAUNCH_SPECS,

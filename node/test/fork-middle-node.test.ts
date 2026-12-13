@@ -296,3 +296,128 @@ rl.on('line', (line) => {
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('Codex middle-node fork falls back to thread/fork + thread/revert when lastTurnId is rejected or ignored and fails closed with cleanup when revert is unsupported', async () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'aa-codex-revert-fb-')))
+  const fakeScript = join(dir, 'fake-codex-revert.mjs')
+  writeFileSync(fakeScript, `
+import { createInterface } from 'node:readline'
+const mode = process.env.FALLBACK_MODE || 'reject-revert'
+const rl = createInterface({ input: process.stdin })
+const write = (o) => process.stdout.write(JSON.stringify(o) + '\\n')
+const notify = (method, params) => write({ jsonrpc: '2.0', method, params })
+const threads = new Map([
+  ['thr-src', {
+    turns: [
+      { id: '01937c8b-4a20-7000-8000-000000000001', status: 'completed', startedAt: 1733000000, completedAt: 1733000001, text: 'ALPHA' },
+      { id: '01937c8b-5b30-7000-8000-000000000002', status: 'completed', startedAt: 1733000010, completedAt: 1733000011, text: 'BETA' },
+      { id: '01937c8b-6c40-7000-8000-000000000003', status: 'completed', startedAt: 1733000020, completedAt: 1733000021, text: 'GAMMA' },
+    ],
+  }],
+])
+const deleted = []
+let seq = 0
+rl.on('line', (line) => {
+  let m; try { m = JSON.parse(line) } catch { return }
+  const respond = (r) => write({ jsonrpc: '2.0', id: m.id, result: r })
+  const refuse = (c, msg) => write({ jsonrpc: '2.0', id: m.id, error: { code: c, message: msg } })
+  if (m.method === 'initialize') { respond({ userAgent: 'fake/1' }); return }
+  if (m.method === 'initialized') return
+  if (m.method === 'thread/resume') { respond({}); return }
+  if (m.method === 'thread/turns/list') {
+    const t = threads.get(m.params?.threadId)
+    respond({ data: t ? t.turns : [], nextCursor: null, backwardsCursor: null }); return
+  }
+  if (m.method === 'thread/fork') {
+    if (m.params?.lastTurnId && (mode === 'reject-revert' || mode === 'reject-none')) {
+      refuse(-32602, 'unknown field lastTurnId')
+      return
+    }
+    const src = threads.get(m.params?.threadId)
+    const id = 'fork-' + (++seq)
+    // Silently ignore lastTurnId in 'ignore-revert' mode and return un-trimmed turns
+    const copied = src ? src.turns.map((t) => ({ ...t })) : []
+    threads.set(id, { turns: copied })
+    notify('thread/started', { thread: { id, forkedFromId: m.params?.threadId, cwd: '/w', source: 'appServer', status: { type: 'idle' } } })
+    respond({ thread: { id, forkedFromId: m.params?.threadId, turns: copied } })
+    return
+  }
+  if (m.method === 'thread/revert') {
+    if (mode !== 'reject-revert' && mode !== 'ignore-revert') { refuse(-32601, 'unsupported'); return }
+    const t = threads.get(m.params?.threadId)
+    const idx = t.turns.findIndex((x) => x.id === m.params?.beforeTurnId)
+    if (idx < 0) { refuse(-32602, 'unknown turn'); return }
+    t.turns = t.turns.slice(0, idx)
+    respond({}); return
+  }
+  if (m.method === 'thread/delete') {
+    deleted.push(m.params?.threadId)
+    threads.delete(m.params?.threadId)
+    respond({}); return
+  }
+  if (m.method === 'turn/start') {
+    const tid = m.params?.threadId
+    const t = threads.get(tid)
+    const turnId = 'turn-next-' + (++seq)
+    respond({ turn: { id: turnId } })
+    notify('turn/started', { threadId: tid, turn: { id: turnId } })
+    notify('item/completed', { threadId: tid, item: { type: 'agentMessage', id: 'am-' + seq, text: 'CTX=' + (t?.turns ?? []).map((x) => x.text).join(',') + ';DEL=' + deleted.length } })
+    notify('turn/completed', { threadId: tid, turn: { id: turnId, status: 'completed' } })
+    return
+  }
+  if (m.method === 'thread/unsubscribe') { respond({}); return }
+  refuse(-32601, 'unknown: ' + m.method)
+})
+`, 'utf8')
+
+  try {
+    // 1) Server rejects lastTurnId with -32602 -> bare thread/fork + thread/revert { beforeTurnId }
+    const a1 = createCodexAdapter({ command: process.execPath, args: [fakeScript], env: { FALLBACK_MODE: 'reject-revert' } })
+    try {
+      const s = await a1.open({ sessionId: 'ses-fb-1', cwd: dir, engineRef: 'thr-src' })
+      const { forkRef } = await s.fork!('last_turn_end', { upToTurn: 1, totalCompletedTurns: 3, historicalCut: true })
+      const f = await a1.open({ sessionId: 'ses-fb-1-child', cwd: dir, engineRef: forkRef })
+      const evs: SessionEventDraft[] = []
+      f.onEvent((e) => evs.push(e))
+      await f.prompt('p1', 'check')
+      await waitFor(() => evs.some((e) => e.kind === 'turn_ended'))
+      assert.equal(evs.filter((e) => e.kind === 'text_delta').map((e: any) => e.text).join(''), 'CTX=ALPHA;DEL=0')
+    } finally {
+      await a1.dispose()
+    }
+
+    // 2) Server silently ignores lastTurnId & returns un-trimmed turns -> calls thread/revert { beforeTurnId }
+    const a2 = createCodexAdapter({ command: process.execPath, args: [fakeScript], env: { FALLBACK_MODE: 'ignore-revert' } })
+    try {
+      const s = await a2.open({ sessionId: 'ses-fb-2', cwd: dir, engineRef: 'thr-src' })
+      const { forkRef } = await s.fork!('last_turn_end', { upToTurn: 1, totalCompletedTurns: 3, historicalCut: true })
+      const f = await a2.open({ sessionId: 'ses-fb-2-child', cwd: dir, engineRef: forkRef })
+      const evs: SessionEventDraft[] = []
+      f.onEvent((e) => evs.push(e))
+      await f.prompt('p1', 'check')
+      await waitFor(() => evs.some((e) => e.kind === 'turn_ended'))
+      assert.equal(evs.filter((e) => e.kind === 'text_delta').map((e: any) => e.text).join(''), 'CTX=ALPHA;DEL=0')
+    } finally {
+      await a2.dispose()
+    }
+
+    // 3) Neither lastTurnId nor thread/revert supported -> deletes orphan fork & fails closed
+    const a3 = createCodexAdapter({ command: process.execPath, args: [fakeScript], env: { FALLBACK_MODE: 'reject-none' } })
+    try {
+      const s = await a3.open({ sessionId: 'ses-fb-3', cwd: dir, engineRef: 'thr-src' })
+      await assert.rejects(
+        s.fork!('last_turn_end', { upToTurn: 1, totalCompletedTurns: 3, historicalCut: true }),
+        (e: any) => e.code === 'E_FORK_UNSUPPORTED' && e.details?.reason === 'historical_fork_unsupported',
+      )
+      const evs: SessionEventDraft[] = []
+      s.onEvent((e) => evs.push(e))
+      await s.prompt('p1', 'check')
+      await waitFor(() => evs.some((e) => e.kind === 'turn_ended'))
+      assert.match(evs.filter((e) => e.kind === 'text_delta').map((e: any) => e.text).join(''), /;DEL=1$/)
+    } finally {
+      await a3.dispose()
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

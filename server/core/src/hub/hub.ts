@@ -4359,12 +4359,12 @@ export class Hub {
     }
     let forkRef: string
     try {
-      const res = await this.callDevice(deviceId, 'node.session.fork', forkParams, 20_000)
+      const res = await this.callDevice(deviceId, 'node.session.fork', forkParams, 45_000)
       forkRef = res.forkRef
     } catch (e) {
       if (e instanceof ProtocolError && e.code === 'E_SESSION_NOT_FOUND' && s.engine_ref) {
         await this.ensureDeviceSession(sourceId, { forceOpen: true })
-        const res = await this.callDevice(deviceId, 'node.session.fork', forkParams, 20_000)
+        const res = await this.callDevice(deviceId, 'node.session.fork', forkParams, 45_000)
         forkRef = res.forkRef
       } else {
         throw e

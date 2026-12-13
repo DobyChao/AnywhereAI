@@ -15,7 +15,7 @@
  */
 import { extractToolCallDescription } from './background-helpers.ts'
 import { execFile } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -52,10 +52,17 @@ import {
   type CustomAcpAgentConfig,
 } from './acp-dialects.ts'
 import {
+  compareCliVersions,
   mergeAgentCapabilities,
+  parseCliVersion,
   resolveVersionedAcpSpec,
   type AgentProfileConfig,
 } from './agent-profiles.ts'
+import {
+  cleanupAcpForkedSession,
+  rewindAcpForkedSession,
+  supportsAcpStoreRewind,
+} from './acp-fork-rewind.ts'
 import { parseSpawnFailureLine, spawnSupervisedProcess, type SupervisedProcess } from '../runtime/supervisor.ts'
 import type { OwnershipHandle, ProviderOwnershipJournal } from '../runtime/ownership-journal.ts'
 import { finalizeImportedEvents, normalizeImportedCwd, sanitizeImportedEvent } from '../discovery/transcript-import.ts'
@@ -586,6 +593,241 @@ function buildAntigravitySandboxRecoveryPrompt(deniedTools: string, opts?: { rea
   return `[System sandbox notice] Your previous tool call (${clean}) was blocked by AnywhereAI's Bot security boundary (sensitive host credential/config/system paths and unbound personal MCP servers are denied), which halted the step before you could reply. Do NOT retry the blocked call. Continue using your native tools on allowed non-sensitive paths or your authorized \`anywhere\` and \`anywhere-memory\` MCP tools, or reply concisely in text explaining the limitation.`
 }
 
+/** Per-turn fork & cursor anchor metadata recorded on an ACP session (live or via `session/load` replay). */
+export interface AcpCompletedTurn {
+  startedAtMs: number
+  endedAtMs: number
+  userMessageId?: string | undefined
+  agentMessageId?: string | undefined
+  thoughtMessageId?: string | undefined
+  entityIds: Set<string>
+  assistantText: string
+  forkCursorId?: string | undefined
+  rewindCursorId?: string | undefined
+}
+
+interface AcpCursorRecord {
+  cursorId: string
+  anchorType?: string | undefined
+  anchorId?: string | undefined
+  anchorPosition?: string | undefined
+  canFork: boolean
+  canRewind: boolean
+  afterTurnIndex?: number | undefined
+}
+
+function extractAcpMessageId(u: Record<string, unknown>): string | undefined {
+  const raw = u['messageId'] ?? u['message_id']
+  return typeof raw === 'string' && raw.trim().length > 0 ? raw.trim() : undefined
+}
+
+function sha256Fingerprint(text: string): string {
+  return `sha256:${createHash('sha256').update(text, 'utf8').digest('hex')}`
+}
+
+function upsertAcpCursor(
+  cursors: Map<string, AcpCursorRecord>,
+  u: Record<string, unknown>,
+): AcpCursorRecord | undefined {
+  const rawId = u['cursorId'] ?? u['cursor_id']
+  if (typeof rawId !== 'string' || !rawId.trim()) return undefined
+  const cursorId = rawId.trim()
+  const prev = cursors.get(cursorId)
+  const anchorRaw = isRec(u['anchor']) ? u['anchor'] : undefined
+  const entityRaw = isRec(anchorRaw?.['entity']) ? anchorRaw['entity'] : undefined
+  const anchorType = typeof anchorRaw?.['type'] === 'string'
+    ? anchorRaw['type']
+    : typeof entityRaw?.['type'] === 'string'
+      ? entityRaw['type']
+      : prev?.anchorType
+  const anchorIdRaw = anchorRaw?.['messageId'] ?? anchorRaw?.['message_id']
+    ?? anchorRaw?.['toolCallId'] ?? anchorRaw?.['tool_call_id']
+    ?? anchorRaw?.['compactionId'] ?? anchorRaw?.['compaction_id']
+    ?? entityRaw?.['id']
+    ?? entityRaw?.['messageId'] ?? entityRaw?.['message_id']
+    ?? entityRaw?.['toolCallId'] ?? entityRaw?.['tool_call_id']
+  const anchorId = typeof anchorIdRaw === 'string' && anchorIdRaw.trim() ? anchorIdRaw.trim() : prev?.anchorId
+  const anchorPosition = typeof anchorRaw?.['position'] === 'string' ? anchorRaw['position'] : prev?.anchorPosition
+
+  let canFork = prev?.canFork ?? false
+  let canRewind = prev?.canRewind ?? false
+  if ('capabilities' in u) {
+    const caps = isRec(u['capabilities']) ? u['capabilities'] : undefined
+    canFork = Boolean(caps && caps['fork'] !== undefined && caps['fork'] !== null && caps['fork'] !== false)
+    canRewind = Boolean(caps && caps['rewind'] !== undefined && caps['rewind'] !== null && caps['rewind'] !== false)
+  }
+
+  const next: AcpCursorRecord = {
+    cursorId,
+    ...(anchorType ? { anchorType } : {}),
+    ...(anchorId ? { anchorId } : {}),
+    ...(anchorPosition ? { anchorPosition } : {}),
+    canFork,
+    canRewind,
+    ...(prev?.afterTurnIndex !== undefined ? { afterTurnIndex: prev.afterTurnIndex } : {}),
+  }
+  cursors.set(cursorId, next)
+  return next
+}
+
+function linkAcpCursorsToTurns(
+  turns: readonly AcpCompletedTurn[],
+  cursors: ReadonlyMap<string, AcpCursorRecord>,
+): void {
+  for (const t of turns) {
+    t.forkCursorId = undefined
+    t.rewindCursorId = undefined
+  }
+  for (const c of cursors.values()) {
+    let matchedIdx: number | undefined
+    if (c.anchorId) {
+      if (c.anchorPosition === 'before' && c.anchorType === 'user_message') {
+        for (let i = 1; i < turns.length; i++) {
+          if (turns[i]!.userMessageId === c.anchorId) {
+            matchedIdx = i - 1
+            break
+          }
+        }
+      } else if (c.anchorPosition === 'after') {
+        for (let i = turns.length - 1; i >= 0; i--) {
+          const t = turns[i]!
+          if (t.agentMessageId === c.anchorId || t.thoughtMessageId === c.anchorId || t.entityIds.has(c.anchorId)) {
+            matchedIdx = i
+            break
+          }
+        }
+      }
+    }
+    if (matchedIdx !== undefined) {
+      c.afterTurnIndex = matchedIdx
+      const t = turns[matchedIdx]!
+      if (c.canFork) t.forkCursorId = c.cursorId
+      if (c.canRewind) t.rewindCursorId = c.cursorId
+    } else if (c.afterTurnIndex !== undefined && c.afterTurnIndex >= 0 && c.afterTurnIndex < turns.length) {
+      const t = turns[c.afterTurnIndex]!
+      if (c.canFork && !t.forkCursorId) t.forkCursorId = c.cursorId
+      if (c.canRewind && !t.rewindCursorId) t.rewindCursorId = c.cursorId
+    }
+  }
+}
+
+export function resolveAcpForkTurnIndex(
+  completedTurns: readonly AcpCompletedTurn[],
+  opts?: ForkOptions,
+): number | undefined {
+  if (completedTurns.length === 0 || !opts) return undefined
+  if (
+    opts.upToTurn !== undefined
+    && opts.totalCompletedTurns !== undefined
+    && opts.totalCompletedTurns === completedTurns.length
+    && opts.upToTurn >= 1
+    && opts.upToTurn <= completedTurns.length
+  ) {
+    return opts.upToTurn - 1
+  }
+  if (opts.upToAt !== undefined) {
+    const anyTs = completedTurns.some((t) => t.startedAtMs > 0 || t.endedAtMs > 0)
+    if (anyTs) {
+      let selected = -1
+      let tied = 0
+      for (let i = 0; i < completedTurns.length; i++) {
+        const t = completedTurns[i]!
+        const anchor = t.startedAtMs > 0 ? t.startedAtMs : t.endedAtMs
+        if (anchor > 0 && anchor <= opts.upToAt) {
+          if (selected >= 0 && (completedTurns[selected]!.startedAtMs || completedTurns[selected]!.endedAtMs) === anchor) tied += 1
+          else tied = 0
+          selected = i
+        }
+      }
+      if (tied > 0 && opts.upToTurn !== undefined && opts.upToTurn >= 1 && opts.upToTurn <= completedTurns.length) {
+        return opts.upToTurn - 1
+      }
+      if (selected >= 0) return selected
+    }
+  }
+  if (opts.upToTurn !== undefined && opts.upToTurn >= 1 && opts.upToTurn <= completedTurns.length) {
+    return opts.upToTurn - 1
+  }
+  return undefined
+}
+
+/** Captures turn boundaries, messageIds, and cursors during `session/load` replay without emitting platform events. */
+class AcpForkReplayCapture {
+  readonly turns: AcpCompletedTurn[] = []
+  readonly cursors = new Map<string, AcpCursorRecord>()
+  private current: AcpCompletedTurn | undefined
+  private inUserChunks = false
+  sawRewindCursor = false
+
+  private flushCurrent(): void {
+    if (!this.current) return
+    this.turns.push(this.current)
+    if (this.turns.length > 2_000) this.turns.shift()
+    this.current = undefined
+  }
+
+  onUpdate(u: Record<string, unknown>): void {
+    const kind = u['sessionUpdate']
+    const ts = parseEpochMs(u['timestamp'] ?? u['createdAt'] ?? u['created_at']) ?? 0
+    if (kind === 'cursor_update') {
+      const rec = upsertAcpCursor(this.cursors, u)
+      if (rec?.canRewind) this.sawRewindCursor = true
+      return
+    }
+    if (kind === 'user_message_chunk') {
+      const msgId = extractAcpMessageId(u)
+      if (!this.inUserChunks) {
+        this.flushCurrent()
+        this.current = {
+          startedAtMs: ts,
+          endedAtMs: ts,
+          ...(msgId ? { userMessageId: msgId } : {}),
+          entityIds: new Set<string>(msgId ? [msgId] : []),
+          assistantText: '',
+        }
+        this.inUserChunks = true
+      } else if (msgId && this.current && !this.current.userMessageId) {
+        this.current.userMessageId = msgId
+        this.current.entityIds.add(msgId)
+      }
+      return
+    }
+    if (kind === 'agent_message_chunk' || kind === 'agent_thought_chunk' || kind === 'tool_call' || kind === 'tool_call_update') {
+      this.inUserChunks = false
+      if (!this.current) {
+        this.current = { startedAtMs: ts, endedAtMs: ts, entityIds: new Set<string>(), assistantText: '' }
+      }
+      if (ts > 0) this.current.endedAtMs = Math.max(this.current.endedAtMs, ts)
+      if (kind === 'agent_message_chunk') {
+        const msgId = extractAcpMessageId(u)
+        if (msgId) {
+          this.current.agentMessageId = msgId
+          this.current.entityIds.add(msgId)
+        }
+        const txt = textOf(u['content'])
+        if (txt && this.current.assistantText.length < 65_536) {
+          this.current.assistantText += txt.slice(0, 65_536 - this.current.assistantText.length)
+        }
+      } else if (kind === 'agent_thought_chunk') {
+        const msgId = extractAcpMessageId(u)
+        if (msgId) {
+          this.current.thoughtMessageId = msgId
+          this.current.entityIds.add(msgId)
+        }
+      } else {
+        const cid = typeof u['toolCallId'] === 'string' && u['toolCallId'].trim() ? u['toolCallId'].trim() : undefined
+        if (cid) this.current.entityIds.add(cid)
+      }
+    }
+  }
+
+  finalize(): void {
+    this.inUserChunks = false
+    this.flushCurrent()
+    linkAcpCursorsToTurns(this.turns, this.cursors)
+  }
+}
+
 class AcpSession implements AdapterSession {
   readonly sessionId: string
   readonly emitter: DraftEmitter
@@ -633,8 +875,18 @@ class AcpSession implements AdapterSession {
   turnEpoch = 0
   requestSeq = 0
   turnStartedAtMs: number | undefined
-  /** Completed turns observed in this ACP session (guards against silently forking past an earlier node). */
-  readonly completedTurns: Array<{ startedAtMs: number; endedAtMs: number }> = []
+  turnUserMessageId: string | undefined
+  turnAgentMessageId: string | undefined
+  turnThoughtMessageId: string | undefined
+  readonly turnEntityIds = new Set<string>()
+  turnAssistantText = ''
+  /** Completed turns observed in this ACP session (live or via `session/load` replay) for middle-node fork & cursors. */
+  readonly completedTurns: AcpCompletedTurn[] = []
+  /** ACP session cursors announced via `cursor_update` notifications. */
+  readonly cursors = new Map<string, AcpCursorRecord>()
+  /** True once `session/load` replay metadata has been captured for this session. */
+  replayCaptured = false
+  activeReplayCapture: AcpForkReplayCapture | undefined
   readonly ownerProc: SupervisedProcess | undefined
   private idleTimer: ReturnType<typeof setTimeout> | undefined
   private retryTimer: ReturnType<typeof setTimeout> | undefined
@@ -645,6 +897,110 @@ class AcpSession implements AdapterSession {
     this.emitter = new DraftEmitter(sessionId, Date.now, { bufferEarly: true })
     this.host = host
     this.ownerProc = ownerProc
+  }
+
+  resetActiveTurnMeta(): void {
+    this.turnUserMessageId = undefined
+    this.turnAgentMessageId = undefined
+    this.turnThoughtMessageId = undefined
+    this.turnEntityIds.clear()
+    this.turnAssistantText = ''
+  }
+
+  recordCompletedTurn(endedAtMs: number): void {
+    const turn: AcpCompletedTurn = {
+      startedAtMs: this.turnStartedAtMs ?? endedAtMs,
+      endedAtMs,
+      ...(this.turnUserMessageId ? { userMessageId: this.turnUserMessageId } : {}),
+      ...(this.turnAgentMessageId ? { agentMessageId: this.turnAgentMessageId } : {}),
+      ...(this.turnThoughtMessageId ? { thoughtMessageId: this.turnThoughtMessageId } : {}),
+      entityIds: new Set(this.turnEntityIds),
+      assistantText: this.turnAssistantText,
+    }
+    this.completedTurns.push(turn)
+    if (this.completedTurns.length > 2_000) this.completedTurns.shift()
+    this.turnStartedAtMs = undefined
+    this.resetActiveTurnMeta()
+    if (this.cursors.size > 0) {
+      linkAcpCursorsToTurns(this.completedTurns, this.cursors)
+    }
+  }
+
+  beginReplayTracking(): void {
+    this.activeReplayCapture = new AcpForkReplayCapture()
+  }
+
+  finishReplayTracking(): void {
+    const cap = this.activeReplayCapture
+    this.activeReplayCapture = undefined
+    if (!cap) return
+    cap.finalize()
+    if (cap.sawRewindCursor) this.host.rewindCursorsSeen = true
+    if (cap.turns.length > 0 || cap.cursors.size > 0) {
+      this.completedTurns.length = 0
+      for (const t of cap.turns) this.completedTurns.push(t)
+      this.cursors.clear()
+      for (const [k, v] of cap.cursors) this.cursors.set(k, v)
+      linkAcpCursorsToTurns(this.completedTurns, this.cursors)
+    }
+    this.replayCaptured = true
+  }
+
+  resetReplayTracking(): void {
+    this.activeReplayCapture = undefined
+  }
+
+  handleCursorUpdate(u: Record<string, unknown>): void {
+    const rec = upsertAcpCursor(this.cursors, u)
+    if (!rec) return
+    if (rec.canRewind) this.host.rewindCursorsSeen = true
+    if (this.completedTurns.length > 0) {
+      linkAcpCursorsToTurns(this.completedTurns, this.cursors)
+      if (
+        rec.afterTurnIndex === undefined
+        && this.running
+        && rec.anchorPosition === 'before'
+        && rec.anchorType === 'user_message'
+        && rec.anchorId
+        && rec.anchorId === this.turnUserMessageId
+      ) {
+        rec.afterTurnIndex = this.completedTurns.length - 1
+      }
+    }
+  }
+
+  handleSessionRewound(cursorId: string): void {
+    const rec = this.cursors.get(cursorId)
+    const keepTurns = rec?.afterTurnIndex !== undefined ? rec.afterTurnIndex + 1 : undefined
+    this.cursors.delete(cursorId)
+    if (keepTurns !== undefined && keepTurns >= 0 && keepTurns < this.completedTurns.length) {
+      this.completedTurns.length = keepTurns
+      for (const [cid, cur] of [...this.cursors]) {
+        if (cur.afterTurnIndex !== undefined && cur.afterTurnIndex >= keepTurns) {
+          this.cursors.delete(cid)
+        }
+      }
+      linkAcpCursorsToTurns(this.completedTurns, this.cursors)
+    }
+  }
+
+  private async refreshReplayForkMeta(): Promise<void> {
+    if (!this.acpId || this.running || this.dead || !this.host.loadAdvertised || this.replayCaptured) return
+    this.suppressReplay = true
+    this.beginReplayTracking()
+    try {
+      await this.host.peer().request(
+        'session/load',
+        { sessionId: this.acpId, ...(this.cwd ? { cwd: this.cwd } : {}), mcpServers: [] },
+        { timeoutMs: 30_000 },
+      )
+      this.finishReplayTracking()
+    } catch {
+      this.resetReplayTracking()
+      this.replayCaptured = true
+    } finally {
+      this.suppressReplay = false
+    }
   }
 
   clearRetryTimer(): void {
@@ -714,6 +1070,7 @@ class AcpSession implements AdapterSession {
     this.turnTailText = ''
     this.pendingErrorBanner = ''
     this.turnHadActivity = false
+    this.resetActiveTurnMeta()
     this.botDeniedToolsInAttempt = []
     this.producedTextSinceBotDenial = false
     const wireAtts = stripLocalAttachments(attachments)
@@ -732,9 +1089,7 @@ class AcpSession implements AdapterSession {
       this.turnTailText = ''
       this.flushPendingErrorBanner()
       const endedDraft = this.emitter.emit({ kind: 'turn_ended', outcome: { kind: 'failed', failure, reason } })
-      this.completedTurns.push({ startedAtMs: this.turnStartedAtMs ?? endedDraft.receivedAt, endedAtMs: endedDraft.receivedAt })
-      if (this.completedTurns.length > 2_000) this.completedTurns.shift()
-      this.turnStartedAtMs = undefined
+      this.recordCompletedTurn(endedDraft.receivedAt)
       this.scheduleIdle()
     }
 
@@ -835,9 +1190,7 @@ class AcpSession implements AdapterSession {
                 ? { kind: 'failed', failure: 'invalid_request', reason: 'refusal' }
                 : { kind: 'completed' },
           })
-          this.completedTurns.push({ startedAtMs: this.turnStartedAtMs ?? endedDraft.receivedAt, endedAtMs: endedDraft.receivedAt })
-          if (this.completedTurns.length > 2_000) this.completedTurns.shift()
-          this.turnStartedAtMs = undefined
+          this.recordCompletedTurn(endedDraft.receivedAt)
           this.scheduleIdle()
         },
         (e: unknown) => {
@@ -897,33 +1250,267 @@ class AcpSession implements AdapterSession {
         || lastCompletedTurn === undefined
         || (opts?.upToAt !== undefined && lastCompletedTurn.startedAtMs > opts.upToAt)
       ))
-    if (isHistorical) {
-      throw Object.assign(
-        new Error('ACP session/fork only forks from the latest completed turn; forking from an earlier node is not supported by this ACP runtime'),
-        {
-          code: 'E_FORK_UNSUPPORTED',
-          details: {
-            reason: 'historical_fork_unsupported',
-            hint: 'Fork from the latest completed turn instead',
-          },
-        },
-      )
+
+    if (!isHistorical) {
+      if (this.running && boundary === 'last_turn_end') {
+        throw Object.assign(
+          new Error('ACP session is still running; wait for the current turn to finish before forking'),
+          { code: 'E_CONFLICT', details: { reason: 'fork_busy' } },
+        )
+      }
+      const r = (await this.host.peer().request(
+        'session/fork',
+        { sessionId: this.acpId, ...(this.cwd ? { cwd: this.cwd } : {}) },
+        { timeoutMs: 30_000 },
+      )) as { sessionId?: unknown } | undefined
+      if (typeof r?.sessionId !== 'string' || !r.sessionId) {
+        throw Object.assign(new Error('ACP session/fork returned no sessionId'), { code: 'E_FORK_UNSUPPORTED' })
+      }
+      return { forkRef: r.sessionId }
     }
+
+    // ── Historical middle-node fork: ordered native -> protocol rewind -> platform helper fork+rewind ──
+    const effectiveDialect = this.host.effectiveDialectId()
+
+    // Populate turns / messageIds / cursors from `session/load` when session was opened via `session/resume`
+    // (skip the extra replay round-trip on Antigravity < 1.5.28 which never emits messageIds or cursors).
+    const skipPreReplay = this.host.isAntigravity() && !this.host.supportsJetbrainsAirFork()
+    if (
+      !skipPreReplay
+      && !this.running
+      && this.host.loadAdvertised
+      && !this.replayCaptured
+      && (
+        this.completedTurns.length === 0
+        || (opts?.totalCompletedTurns !== undefined && this.completedTurns.length < opts.totalCompletedTurns)
+        || (opts?.upToTurn !== undefined && this.completedTurns.length < opts.upToTurn)
+      )
+    ) {
+      await this.refreshReplayForkMeta()
+    }
+
+    const targetTurnIndex = resolveAcpForkTurnIndex(this.completedTurns, opts)
+    const targetTurn = targetTurnIndex !== undefined ? this.completedTurns[targetTurnIndex] : undefined
+    const targetTurnNumber = opts?.upToTurn ?? (targetTurnIndex !== undefined ? targetTurnIndex + 1 : undefined)
+
+    // Strategy 1: Standard ACP Session Cursor (`session/fork { cursorId }`)
+    if (targetTurn?.forkCursorId) {
+      try {
+        const r = (await this.host.peer().request(
+          'session/fork',
+          {
+            sessionId: this.acpId,
+            ...(this.cwd ? { cwd: this.cwd } : {}),
+            cursorId: targetTurn.forkCursorId,
+          },
+          { timeoutMs: 30_000 },
+        )) as { sessionId?: unknown } | undefined
+        if (typeof r?.sessionId === 'string' && r.sessionId) {
+          return { forkRef: r.sessionId }
+        }
+      } catch (err) {
+        // `-32602` means the cursor was rejected; fall through to other verified strategies or fail closed.
+        const code = (err as { code?: unknown } | undefined)?.code
+        if (code !== -32602) {
+          if (this.running && boundary === 'last_turn_end') {
+            throw Object.assign(
+              new Error('ACP session is still running; wait for the current turn to finish before forking'),
+              { code: 'E_CONFLICT', details: { reason: 'fork_busy' } },
+            )
+          }
+        }
+      }
+    }
+
+    // Strategy 2a: Native JetBrains AIR fork-point (`_meta.jetbrains.air.fork`) — agy >= 1.5.28, claude-acp, codex-acp
+    const targetMsgId = targetTurn?.agentMessageId ?? targetTurn?.thoughtMessageId
+    if (targetMsgId && this.host.supportsJetbrainsAirFork()) {
+      const assistantText = targetTurn?.assistantText ?? ''
+      let occurrence = 1
+      if (assistantText && targetTurnIndex !== undefined) {
+        occurrence = 0
+        for (let i = 0; i <= targetTurnIndex; i++) {
+          if (this.completedTurns[i]?.assistantText === assistantText) occurrence += 1
+        }
+        if (occurrence < 1) occurrence = 1
+      }
+      try {
+        const r = (await this.host.peer().request(
+          'session/fork',
+          {
+            sessionId: this.acpId,
+            ...(this.cwd ? { cwd: this.cwd } : {}),
+            _meta: {
+              jetbrains: {
+                air: {
+                  fork: {
+                    version: 1,
+                    messageId: targetMsgId,
+                    ...(assistantText ? { messageFingerprint: sha256Fingerprint(assistantText), messageOccurrence: occurrence } : {}),
+                  },
+                },
+              },
+            },
+          },
+          { timeoutMs: 30_000 },
+        )) as { sessionId?: unknown } | undefined
+        if (typeof r?.sessionId === 'string' && r.sessionId) {
+          return { forkRef: r.sessionId }
+        }
+      } catch {
+        // Fall through to protocol rewind / platform store rewind when supported
+      }
+    }
+
+    // Strategy 2b: Native Mistral Vibe (`messageId` param on `session/fork`)
+    if (effectiveDialect === 'mistral-vibe' && targetMsgId) {
+      try {
+        const r = (await this.host.peer().request(
+          'session/fork',
+          {
+            sessionId: this.acpId,
+            ...(this.cwd ? { cwd: this.cwd } : {}),
+            messageId: targetMsgId,
+          },
+          { timeoutMs: 30_000 },
+        )) as { sessionId?: unknown } | undefined
+        if (typeof r?.sessionId === 'string' && r.sessionId) {
+          return { forkRef: r.sessionId }
+        }
+      } catch {
+        // Fall through
+      }
+    }
+
+    // Strategy 2c: Native Goose (`_meta.conversationBefore` unix seconds when unambiguous)
+    if (effectiveDialect === 'goose' && targetTurnIndex !== undefined) {
+      const nextTurn = this.completedTurns[targetTurnIndex + 1]
+      if (targetTurn && nextTurn && targetTurn.endedAtMs > 0 && nextTurn.startedAtMs > 0) {
+        const endSec = Math.floor(targetTurn.endedAtMs / 1000)
+        const nextStartSec = Math.floor(nextTurn.startedAtMs / 1000)
+        if (nextStartSec > endSec) {
+          try {
+            const r = (await this.host.peer().request(
+              'session/fork',
+              {
+                sessionId: this.acpId,
+                ...(this.cwd ? { cwd: this.cwd } : {}),
+                _meta: { conversationBefore: nextStartSec },
+              },
+              { timeoutMs: 30_000 },
+            )) as { sessionId?: unknown } | undefined
+            if (typeof r?.sessionId === 'string' && r.sessionId) {
+              return { forkRef: r.sessionId }
+            }
+          } catch {
+            // Fall through to Goose SQLite store rewind
+          }
+        }
+      }
+    }
+
+    // Remaining strategies (protocol fork+rewind and helper fork+store-rewind) require an idle source turn
     if (this.running && boundary === 'last_turn_end') {
       throw Object.assign(
         new Error('ACP session is still running; wait for the current turn to finish before forking'),
         { code: 'E_CONFLICT', details: { reason: 'fork_busy' } },
       )
     }
-    const r = (await this.host.peer().request(
-      'session/fork',
-      { sessionId: this.acpId, ...(this.cwd ? { cwd: this.cwd } : {}) },
-      { timeoutMs: 30_000 },
-    )) as { sessionId?: unknown } | undefined
-    if (typeof r?.sessionId !== 'string' || !r.sessionId) {
-      throw Object.assign(new Error('ACP session/fork returned no sessionId'), { code: 'E_FORK_UNSUPPORTED' })
+
+    // Strategy 3: ACP Protocol Fork + Rewind (`session/fork` -> `session/load` -> `session/rewind`)
+    if (this.host.rewindCursorsSeen && this.host.loadAdvertised) {
+      const rpc = this.host.peer()
+      const forked = (await rpc.request(
+        'session/fork',
+        { sessionId: this.acpId, ...(this.cwd ? { cwd: this.cwd } : {}) },
+        { timeoutMs: 30_000 },
+      )) as { sessionId?: unknown } | undefined
+      const forkRef = typeof forked?.sessionId === 'string' && forked.sessionId ? forked.sessionId : undefined
+      if (forkRef) {
+        let rewoundOk = false
+        try {
+          const replay = await this.host.captureReplayForkMeta(forkRef, this.cwd)
+          const replayIdx = replay ? resolveAcpForkTurnIndex(replay.turns, opts) : undefined
+          const rewindCursorId = replayIdx !== undefined ? replay?.turns[replayIdx]?.rewindCursorId : undefined
+          if (rewindCursorId) {
+            try {
+              await rpc.request('session/rewind', { sessionId: forkRef, cursorId: rewindCursorId }, { timeoutMs: 30_000 })
+            } catch (rwErr) {
+              const code = (rwErr as { code?: unknown } | undefined)?.code
+              if (code === -32601) {
+                await rpc.request('_session/rewind', { sessionId: forkRef, cursorId: rewindCursorId }, { timeoutMs: 30_000 })
+              } else {
+                throw rwErr
+              }
+            }
+            rewoundOk = true
+            if (this.host.closeAdvertised) {
+              await rpc.request('session/close', { sessionId: forkRef }, { timeoutMs: 5_000 }).catch(() => undefined)
+            }
+            return { forkRef }
+          }
+        } catch {
+          rewoundOk = false
+        } finally {
+          if (!rewoundOk) {
+            if (this.host.deleteAdvertised) {
+              await rpc.request('session/delete', { sessionId: forkRef }, { timeoutMs: 5_000 }).catch(() => undefined)
+            } else if (this.host.closeAdvertised) {
+              await rpc.request('session/close', { sessionId: forkRef }, { timeoutMs: 5_000 }).catch(() => undefined)
+            }
+          }
+        }
+      }
     }
-    return { forkRef: r.sessionId }
+
+    // Strategy 4: Platform-orchestrated isolated helper `session/fork` + dialect store rewind
+    if (effectiveDialect && supportsAcpStoreRewind(effectiveDialect) && (targetTurnNumber !== undefined || opts?.upToAt !== undefined)) {
+      const forkRef = await this.host.forkInIsolatedHelper(this.acpId, this.cwd)
+      const rewindCtx = {
+        dialectId: effectiveDialect,
+        forkRef,
+        sourceRef: this.acpId,
+        ...(this.cwd ? { cwd: this.cwd } : {}),
+        homeDir: this.host.resolveHomeDir(),
+        env: this.host.effectiveEnv(),
+        ...(targetTurnNumber !== undefined ? { targetTurn: targetTurnNumber } : {}),
+        ...(opts?.totalCompletedTurns !== undefined ? { totalCompletedTurns: opts.totalCompletedTurns } : {}),
+        ...(opts?.upToAt !== undefined ? { upToAt: opts.upToAt } : {}),
+        ...(this.host.antigravityAppDataDir() ? { antigravityAppDataDir: this.host.antigravityAppDataDir() } : {}),
+        ...(this.host.remoteTransport() ? { remote: this.host.remoteTransport() } : {}),
+      }
+      const res = await rewindAcpForkedSession(rewindCtx)
+      if (res.rewound) {
+        return { forkRef }
+      }
+      // Fail closed: remove orphan un-truncated fork so later turns never leak or clutter storage.
+      if (this.host.deleteAdvertised && this.host.isPeerAlive()) {
+        await this.host.peer().request('session/delete', { sessionId: forkRef }, { timeoutMs: 5_000 }).catch(() => undefined)
+      }
+      await cleanupAcpForkedSession(rewindCtx).catch(() => undefined)
+      throw Object.assign(
+        new Error(`Could not rewind forked ${effectiveDialect} session to the selected turn (${res.reason ?? 'unresolved'}); refusing to fork from the latest turn`),
+        {
+          code: 'E_FORK_UNSUPPORTED',
+          details: {
+            reason: res.reason === 'fork_point_unresolved' ? 'fork_point_unresolved' : 'historical_fork_unsupported',
+            hint: 'Fork from the latest completed turn instead',
+            ...(res.reason ? { rewindReason: res.reason } : {}),
+          },
+        },
+      )
+    }
+
+    throw Object.assign(
+      new Error('ACP session/fork only forks from the latest completed turn; forking from an earlier node is not supported by this ACP runtime'),
+      {
+        code: 'E_FORK_UNSUPPORTED',
+        details: {
+          reason: 'historical_fork_unsupported',
+          hint: 'Fork from the latest completed turn instead',
+        },
+      },
+    )
   }
 
   answer(requestId: string, input: AnswerInput): Promise<boolean> {
@@ -1198,6 +1785,7 @@ class AcpHost {
   readonly historyCache = new Map<string, CachedHistoryCapture>()
   private historyLoadChain: Promise<void> = Promise.resolve()
   readonly sideAskCaptures = new Map<string, SideAskCapture>()
+  readonly forkReplayCaptures = new Map<string, AcpForkReplayCapture>()
   readonly commandProbeCaptures = new Map<string, { commands?: SlashCommandDecl[]; resolve?: () => void }>()
   readonly earlySessionCommands = new Map<string, SlashCommandDecl[]>()
   readonly earlySessionModes = new Map<string, string>()
@@ -1206,6 +1794,7 @@ class AcpHost {
   listed: Listed = { models: [], rawModels: [], config: [] }
   private hasPerModelEfforts = false
   forkAdvertised: boolean | undefined
+  rewindCursorsSeen = false
   loadAdvertised = false
   resumeAdvertised = false
   listAdvertised = false
@@ -1341,7 +1930,9 @@ class AcpHost {
       : undefined
 
     this.forkAdvertised = sessionCaps?.['fork'] !== undefined && sessionCaps['fork'] !== false
-    this.loadAdvertised = caps?.['loadSession'] === true || caps?.['load_session'] === true
+    this.loadAdvertised = caps?.['loadSession'] === true
+      || caps?.['load_session'] === true
+      || (sessionCaps?.['load'] !== undefined && sessionCaps['load'] !== false)
     this.resumeAdvertised = sessionCaps?.['resume'] !== undefined && sessionCaps['resume'] !== false
     this.listAdvertised = sessionCaps?.['list'] !== undefined && sessionCaps['list'] !== false
     this.deleteAdvertised = sessionCaps?.['delete'] !== undefined && sessionCaps['delete'] !== false
@@ -1414,6 +2005,7 @@ class AcpHost {
       || this.openingCount > 0
       || this.historyCaptures.size > 0
       || this.sideAskCaptures.size > 0
+      || this.forkReplayCaptures.size > 0
       || this.commandProbeCaptures.size > 0
   }
 
@@ -1456,6 +2048,225 @@ class AcpHost {
 
   isAntigravity(): boolean {
     return this.opts.dialectId === 'antigravity' || this.opts.agentSpec?.extendsId === 'antigravity'
+  }
+
+  effectiveDialectId(): string | undefined {
+    return this.opts.agentSpec?.extendsId ?? this.opts.dialectId
+  }
+
+  antigravityAppDataDir(): string | undefined {
+    const botRt = this.opts.isolatedBotRuntime
+    if (botRt && this.isAntigravity()) {
+      return botRt.acpAppDataDir ?? `aa-bot-${botRt.botId}`
+    }
+    if (this.isAntigravity()) {
+      const args = this.effectiveLaunchSpec().args ?? []
+      for (let i = 0; i < args.length; i++) {
+        const a = args[i]!
+        if (a === '--app-data-dir' && typeof args[i + 1] === 'string' && args[i + 1]!.trim()) {
+          return args[i + 1]!.trim()
+        }
+        if (a.startsWith('--app-data-dir=')) {
+          const v = a.slice('--app-data-dir='.length).trim()
+          if (v) return v
+        }
+      }
+    }
+    return undefined
+  }
+
+  effectiveEnv(): Record<string, string> {
+    const launchSpec = this.effectiveLaunchSpec()
+    const botRt = this.opts.isolatedBotRuntime
+    if (botRt) return { ...botRt.isolatedEnv }
+    if (this.opts.remote) return { ...(launchSpec.env ?? {}) }
+    return cleanEnv(process.env, launchSpec.env ?? {})
+  }
+
+  resolveHomeDir(): string {
+    return this.effectiveEnv()['HOME']?.trim() || homedir()
+  }
+
+  remoteTransport(): RemoteSpawnTransport | undefined {
+    return this.opts.remote
+  }
+
+  supportsJetbrainsAirFork(): boolean {
+    const eff = this.effectiveDialectId()
+    if (eff === 'claude-acp' || eff === 'codex-acp') return true
+    if (this.isAntigravity()) {
+      const ver = this.serverVersion ?? this.detectedVersion
+      const parsed = ver ? parseCliVersion(ver) : undefined
+      const minNative = parseCliVersion('1.5.28')
+      if (parsed && minNative) {
+        return compareCliVersions(parsed, minNative) >= 0
+      }
+      // Version unknown: allow only if the server actually emitted a messageId (checked by caller).
+      return true
+    }
+    return false
+  }
+
+  private buildClientCapabilities(): Record<string, unknown> {
+    const dialectCaps = this.opts.dialect?.clientCapabilities ?? {}
+    const dialectSessionCaps = isRec(dialectCaps['session']) ? dialectCaps['session'] : {}
+    return {
+      fs: { readTextFile: false, writeTextFile: false },
+      terminal: false,
+      ...dialectCaps,
+      session: {
+        cursors: {},
+        rewind: {},
+        ...dialectSessionCaps,
+      },
+    }
+  }
+
+  async captureReplayForkMeta(acpId: string, cwd?: string): Promise<AcpForkReplayCapture | undefined> {
+    if (!this.loadAdvertised || !this.isPeerAlive()) return undefined
+    const cap = new AcpForkReplayCapture()
+    this.forkReplayCaptures.set(acpId, cap)
+    try {
+      await this.peer().request(
+        'session/load',
+        { sessionId: acpId, ...(cwd ? { cwd } : {}), mcpServers: [] },
+        { timeoutMs: 30_000 },
+      )
+      cap.finalize()
+      if (cap.sawRewindCursor) this.rewindCursorsSeen = true
+      return cap
+    } catch {
+      return undefined
+    } finally {
+      this.forkReplayCaptures.delete(acpId)
+    }
+  }
+
+  /**
+   * Execute `session/fork` in a short-lived, isolated ACP helper process and wait for process exit.
+   *
+   * This keeps the main long-lived `AcpHost` process from caching the un-truncated `forkRef` in memory
+   * and guarantees SQLite WAL / file locks on the forked conversation are fully released before
+   * platform-side store rewind runs.
+   */
+  async forkInIsolatedHelper(sourceAcpId: string, cwd?: string): Promise<string> {
+    const launchSpec = this.effectiveLaunchSpec()
+    const botRt = this.opts.isolatedBotRuntime
+    const effectiveArgs = botRt && this.isAntigravity()
+      ? [
+          'acp',
+          '--app-data-dir',
+          botRt.acpAppDataDir ?? `aa-bot-${botRt.botId}`,
+          '--include-default-customizations=false',
+          '--disable-telemetry',
+        ]
+      : [...(launchSpec.args ?? [])]
+    const finalArgs = botRt && this.isAntigravity() && (launchSpec.args?.length ?? 0) > 0 && launchSpec.args![0] !== 'acp' && !launchSpec.args![0]!.startsWith('-')
+      ? [launchSpec.args![0]!, ...effectiveArgs]
+      : effectiveArgs
+    const env = this.effectiveEnv()
+    const spawnCwd = cwd ?? (botRt ? (this.opts.defaultCwd ?? botRt.workingDir ?? botRt.workspaceDir) : (this.opts.defaultCwd ?? process.cwd()))
+
+    let proc: SupervisedProcess
+    if (this.opts.remote) {
+      const bin = this.lastRemoteBin ?? (await resolveRemoteAcpBinary(launchSpec.command, this.opts))
+      if (!bin) throw Object.assign(new Error(`${launchSpec.command}: not found on ${this.opts.remote.label}`), { code: 'NOT_FOUND' })
+      proc = this.opts.remote.spawn({
+        command: bin,
+        args: finalArgs,
+        ...(spawnCwd ? { cwd: spawnCwd } : {}),
+        env,
+        persistent: false,
+      })
+    } else {
+      const bin = this.lastLocalBin ?? resolveLocalAcpBinary(launchSpec.command, this.opts)
+      if (bin === undefined) throw Object.assign(new Error(`${launchSpec.command}: not found`), { code: 'NOT_FOUND' })
+      const launch = resolveSpawnLaunch(bin, finalArgs)
+      const preserveEnv = collectExplicitPreservedEnv(botRt ? undefined : launchSpec.env, launch.env)
+      proc = spawnSupervisedProcess({
+        command: launch.file,
+        args: launch.args,
+        cwd: spawnCwd,
+        env: launch.env ? { ...env, ...launch.env } : env,
+        lifetime: 'one-shot',
+        closeRequest: 'stdin-end-and-sigterm',
+        direct: this.opts.directSpawn ?? false,
+        ...(launch.options?.windowsVerbatimArguments !== undefined
+          ? { windowsVerbatimArguments: launch.options.windowsVerbatimArguments }
+          : {}),
+        ...(preserveEnv ? { preserveEnv } : {}),
+      })
+    }
+
+    const stdout = proc.child.stdout
+    const stdin = proc.child.stdin
+    if (!stdout || !stdin) {
+      await proc.stop({ immediate: true }).catch(() => undefined)
+      throw new Error('ACP helper process missing stdio pipes')
+    }
+    stdout.on('error', () => {})
+    stdin.on('error', () => {})
+
+    const exitPromise = new Promise<void>((resolve) => {
+      if (proc.child.exitCode !== null || proc.child.signalCode !== null) {
+        resolve()
+        return
+      }
+      proc.child.once('close', () => resolve())
+      proc.child.once('exit', () => resolve())
+    })
+
+    const rpc = new AcpJsonRpcPeer(stdout, stdin, {
+      onNotification: () => {},
+      onRequest: async () => { throw new Error('ACP fork helper declines interactive requests') },
+      onClose: () => {},
+    })
+
+    let forkRef: string | undefined
+    try {
+      const init = (await rpc.request('initialize', {
+        protocolVersion: 1,
+        clientCapabilities: this.buildClientCapabilities(),
+        clientInfo: this.opts.agentSpec?.clientInfo ?? { name: 'anywhereai-node', version: '1' },
+      }, { timeoutMs: 25_000 })) as Record<string, unknown> | undefined
+
+      const authMethodsRaw = init?.['authMethods']
+      const advertisedAuth = Array.isArray(authMethodsRaw)
+        ? authMethodsRaw.map((a) => (isRec(a) && typeof a['id'] === 'string' ? a['id'] : '')).filter(Boolean)
+        : []
+      if (botRt && this.isAntigravity() && botRt.acpAuthMode === 'api_key' && advertisedAuth.includes('gemini-api-key')) {
+        await rpc.request('authenticate', { methodId: 'gemini-api-key' }, { timeoutMs: 15_000 })
+      } else {
+        const methodId = this.opts.dialect?.pickAuthMethod?.(advertisedAuth, env)
+        if (methodId) {
+          await rpc.request('authenticate', { methodId }, { timeoutMs: 15_000 }).catch(() => undefined)
+        }
+      }
+
+      const r = (await rpc.request(
+        'session/fork',
+        { sessionId: sourceAcpId, ...(cwd ? { cwd } : {}) },
+        { timeoutMs: 30_000 },
+      )) as { sessionId?: unknown } | undefined
+      if (typeof r?.sessionId !== 'string' || !r.sessionId) {
+        throw Object.assign(new Error('ACP session/fork returned no sessionId'), { code: 'E_FORK_UNSUPPORTED' })
+      }
+      forkRef = r.sessionId
+      if (this.closeAdvertised) {
+        await rpc.request('session/close', { sessionId: forkRef }, { timeoutMs: 5_000 }).catch(() => undefined)
+      }
+      return forkRef
+    } finally {
+      rpc.close(new Error('ACP fork helper done'))
+      await proc.stop().catch(() => undefined)
+      await Promise.race([
+        exitPromise,
+        new Promise<void>((resolve) => {
+          const t = setTimeout(resolve, 3_000)
+          t.unref?.()
+        }),
+      ])
+    }
   }
 
   transientRetryDelaysMs(): readonly number[] {
@@ -1804,11 +2615,7 @@ class AcpHost {
     try {
       const init = (await rpc.request('initialize', {
         protocolVersion: 1,
-        clientCapabilities: {
-          fs: { readTextFile: false, writeTextFile: false },
-          terminal: false,
-          ...(this.opts.dialect?.clientCapabilities ?? {}),
-        },
+        clientCapabilities: this.buildClientCapabilities(),
         clientInfo: this.opts.agentSpec?.clientInfo ?? { name: 'anywhereai-node', version: '1' },
       }, { timeoutMs: 30_000 })) as Record<string, unknown> | undefined
 
@@ -2907,6 +3714,13 @@ class AcpHost {
       return
     }
 
+    // Fork/rewind replay capture via session/load on a forked session
+    const forkReplay = this.forkReplayCaptures.get(sid)
+    if (forkReplay) {
+      forkReplay.onUpdate(u)
+      return
+    }
+
     // History import capture via session/load
     const cap = this.historyCaptures.get(sid)
     if (cap) {
@@ -2914,12 +3728,21 @@ class AcpHost {
       return
     }
 
-    const s = this.byAcpId(sid)
+    let s: AcpSession | undefined
+    for (const cand of this.sessions) {
+      if (cand.acpId === sid && cand.suppressReplay) {
+        s = cand
+        break
+      }
+    }
+    s ??= this.byAcpId(sid)
     if (this.handleSessionMetaUpdate(s, sid, u)) return
     if (s === undefined) return
 
-    // Suppress historical replay frames while `session/load` attaches an already-imported live session
+    // Suppress historical replay frames while `session/load` attaches an already-imported live session,
+    // while still recording turn boundaries, messageIds, and session cursors for middle-node forks.
     if (s.suppressReplay) {
+      s.activeReplayCapture?.onUpdate(u)
       if (u['sessionUpdate'] === 'config_option_update') {
         const next = configOptionsOf(u['configOptions'])
         if (next.length > 0) {
@@ -2934,7 +3757,20 @@ class AcpHost {
     }
 
     switch (u['sessionUpdate']) {
+      case 'user_message_chunk': {
+        const msgId = extractAcpMessageId(u)
+        if (msgId) {
+          if (!s.turnUserMessageId) s.turnUserMessageId = msgId
+          s.turnEntityIds.add(msgId)
+        }
+        break
+      }
       case 'agent_message_chunk': {
+        const msgId = extractAcpMessageId(u)
+        if (msgId) {
+          s.turnAgentMessageId = msgId
+          s.turnEntityIds.add(msgId)
+        }
         const txt = textOf(u['content'])
         if (txt) {
           const isCandidateAgyBanner =
@@ -2952,12 +3788,20 @@ class AcpHost {
             s.flushPendingErrorBanner()
             s.turnHadActivity = true
             if (txt.trim().length > 0) s.producedTextSinceBotDenial = true
+            if (s.turnAssistantText.length < 65_536) {
+              s.turnAssistantText += txt.slice(0, 65_536 - s.turnAssistantText.length)
+            }
             s.emitter.emit({ kind: 'text_delta', text: txt })
           }
         }
         break
       }
       case 'agent_thought_chunk': {
+        const msgId = extractAcpMessageId(u)
+        if (msgId) {
+          s.turnThoughtMessageId = msgId
+          s.turnEntityIds.add(msgId)
+        }
         const txt = textOf(u['content'])
         if (txt) {
           s.flushPendingErrorBanner()
@@ -2971,6 +3815,7 @@ class AcpHost {
         s.turnTailText = ''
         s.turnHadActivity = true
         const tc = sanitizeAcpToolStart(u, `tc-${randomUUID().slice(0, 8)}`)
+        s.turnEntityIds.add(tc.callId)
         if (!tc.server) {
           const rawToolName = typeof u['name'] === 'string' && u['name'].trim() ? u['name'].trim() : tc.tool
           this.recordObservedNativeTool(s, rawToolName)
@@ -3112,6 +3957,15 @@ class AcpHost {
           const st = u['status'] === 'failed' ? 'failed' : u['status'] === 'stopped' ? 'stopped' : 'completed'
           s.emitter.emit({ kind: 'task_ended', taskId, status: st, ...(typeof u['summary'] === 'string' ? { summary: u['summary'].slice(0, 4_000) } : {}) })
         }
+        break
+      }
+      case 'cursor_update': {
+        s.handleCursorUpdate(u)
+        break
+      }
+      case 'session_rewound': {
+        const cid = typeof u['cursorId'] === 'string' ? u['cursorId'] : typeof u['cursor_id'] === 'string' ? u['cursor_id'] : undefined
+        if (cid) s.handleSessionRewound(cid)
         break
       }
       case 'plan': {
@@ -3531,6 +4385,7 @@ class AcpHost {
     this.sessions.clear()
     this.historyCaptures.clear()
     this.sideAskCaptures.clear()
+    this.forkReplayCaptures.clear()
     this.commandProbeCaptures.clear()
     if (proc) await proc.stop().catch(() => undefined)
     this.ownershipHandle?.remove()
@@ -3991,16 +4846,19 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
             if (method === 'session/load') {
               s.acpId = opts.engineRef
               s.suppressReplay = true
+              s.beginReplayTracking()
               activeHost.sessions.add(s)
             }
             try {
               reply = (await rpc.request(method, { sessionId: opts.engineRef, cwd: effectiveCwd, mcpServers: acpMcpServers }, { timeoutMs: 60_000 })) as Record<string, unknown> | undefined
               s.acpId = typeof reply?.['sessionId'] === 'string' ? reply['sessionId'] : opts.engineRef
               s.mountedAcpMcpServers = acpMcpServers.map((m) => m.name)
+              if (method === 'session/load') s.finishReplayTracking()
               loadedExisting = true
               break
             } catch (err) {
               resumeErr = err instanceof Error ? err.message : String(err)
+              if (method === 'session/load') s.resetReplayTracking()
               activeHost.sessions.delete(s)
               s.acpId = undefined
               s.mountedAcpMcpServers = []
