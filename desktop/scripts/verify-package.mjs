@@ -349,7 +349,11 @@ export function verifyMacPackage(opts = {}) {
     let zipDetail = "missing";
     if (zipCandidates[0] && existsSync(zipPath) && statSync(zipPath).size > 0) {
       try {
-        const listing = execFileSync("unzip", ["-l", zipPath], { encoding: "utf8", stdio: "pipe" });
+        const listing = execFileSync("unzip", ["-l", zipPath, "AnywhereAI.app/Contents/Info.plist"], {
+          encoding: "utf8",
+          stdio: "pipe",
+          maxBuffer: 64 * 1024 * 1024,
+        });
         if (listing.includes("AnywhereAI.app/Contents/Info.plist")) {
           zipOk = true;
           zipDetail = `${zipCandidates[0]} (${statSync(zipPath).size} bytes)`;
