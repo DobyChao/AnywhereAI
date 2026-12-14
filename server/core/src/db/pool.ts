@@ -20,10 +20,18 @@ export class Db {
   readonly pool: pg.Pool
   readonly url: string
   readonly log: Log
-  constructor(url: string, log: Log, max = 16) {
+  constructor(url: string, log: Log, max?: number) {
     this.url = url
     this.log = log
-    this.pool = new pg.Pool({ connectionString: url, max, types: types as unknown as pg.CustomTypesConfig })
+    const envMax = Number.parseInt(process.env.AA_DB_POOL_MAX || '', 10)
+    const poolMax = max ?? (Number.isFinite(envMax) && envMax >= 2 && envMax <= 64 ? envMax : 8)
+    this.pool = new pg.Pool({
+      connectionString: url,
+      max: poolMax,
+      idleTimeoutMillis: 15_000,
+      maxUses: 5_000,
+      types: types as unknown as pg.CustomTypesConfig,
+    })
     this.pool.on('error', (err) => log.error({ err: err.message }, 'idle pg client error'))
   }
   query<R extends pg.QueryResultRow = pg.QueryResultRow>(sql: string, values?: unknown[]): Promise<pg.QueryResult<R>> {

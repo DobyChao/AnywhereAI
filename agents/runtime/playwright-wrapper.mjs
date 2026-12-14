@@ -284,6 +284,61 @@ export function appendNoSandboxArgs(args) {
   return next
 }
 
+export const LOW_MEM_HEADLESS_ARGS = Object.freeze([
+  '--disable-gpu',
+  '--disable-software-rasterizer',
+  '--disable-extensions',
+  '--disable-background-networking',
+  '--disable-sync',
+  '--disable-default-apps',
+  '--disable-component-update',
+  '--no-first-run',
+  '--metrics-recording-only',
+  '--mute-audio',
+  '--renderer-process-limit=2',
+  '--js-flags=--max-old-space-size=192',
+])
+
+export function appendLowMemBrowserArgs(args, { headless = true, env = process.env } = {}) {
+  const next = Array.isArray(args) ? [...args] : []
+  if (!headless || env?.AA_BROWSER_LOW_MEM === '0') return next
+  const existingPrefixes = new Set(next.map((flag) => String(flag).split('=')[0]))
+  for (const flag of LOW_MEM_HEADLESS_ARGS) {
+    const prefix = flag.split('=')[0]
+    if (!existingPrefixes.has(prefix)) {
+      next.push(flag)
+      existingPrefixes.add(prefix)
+    }
+  }
+  return next
+}
+
+function resolveMaxBrowserTabs(env) {
+  const raw = env?.AA_BROWSER_MAX_TABS
+  if (raw === undefined || raw === '') return 6
+  const parsed = Number.parseInt(String(raw), 10)
+  if (!Number.isFinite(parsed) || parsed <= 0) return 0
+  return Math.max(1, Math.min(32, parsed))
+}
+
+function attachTabGuard(context, maxTabs) {
+  if (!maxTabs || !context || typeof context.on !== 'function' || typeof context.pages !== 'function') return context
+  context.on('page', () => {
+    try {
+      const open = context.pages().filter((p) => typeof p?.isClosed !== 'function' || !p.isClosed())
+      if (open.length <= maxTabs) return
+      const excess = open.length - maxTabs
+      for (let i = 0; i < excess; i += 1) {
+        const victim = open[i]
+        if (victim && typeof victim.close === 'function') {
+          void Promise.resolve(victim.close()).catch(() => {})
+        }
+      }
+    } catch { /* best effort tab pruning */ }
+  })
+  return context
+}
+
 export function isSandboxLaunchError(err) {
   const msg = err instanceof Error ? err.message : String(err ?? '')
   return SANDBOX_ERROR_RE.test(msg)
@@ -349,6 +404,9 @@ export function createWrappedChromium(getBaseChromium, hooks = {}) {
       }
       next.executablePath = resolved.executablePath
     }
+    if (headless && env?.AA_BROWSER_LOW_MEM !== '0') {
+      next.args = appendLowMemBrowserArgs(next.args, { headless, env })
+    }
     const useNoSandbox = shouldUseLinuxNoSandbox({
       platform,
       env,
@@ -367,10 +425,12 @@ export function createWrappedChromium(getBaseChromium, hooks = {}) {
     const base = getBaseChromium()
     const rawOpts = invokeArgs[optionsArgIndex] ?? {}
     const { next, useNoSandbox } = prepareLaunchOptions(base, rawOpts)
+    const maxTabs = resolveMaxBrowserTabs(envFn())
     const callArgs = [...invokeArgs]
     callArgs[optionsArgIndex] = next
     try {
-      return await base[methodName](...callArgs)
+      const launched = await base[methodName](...callArgs)
+      return methodName === 'launchPersistentContext' ? attachTabGuard(launched, maxTabs) : launched
     } catch (err) {
       if (platform === 'linux' && !useNoSandbox && isSandboxLaunchError(err)) {
         const retryOpts = {
@@ -380,7 +440,8 @@ export function createWrappedChromium(getBaseChromium, hooks = {}) {
         }
         const retryArgs = [...invokeArgs]
         retryArgs[optionsArgIndex] = retryOpts
-        return await base[methodName](...retryArgs)
+        const launched = await base[methodName](...retryArgs)
+        return methodName === 'launchPersistentContext' ? attachTabGuard(launched, maxTabs) : launched
       }
       throw err
     }

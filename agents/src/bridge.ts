@@ -218,7 +218,12 @@ export class AnywhereBridge {
       else if (skipped === 'vault_overview') this.stats.vaultSkipped += 1
       else if (skipped === 'memory') this.stats.memorySkipped += 1
     }
+    this.unifiedInjectionState.delete(sid)
     this.unifiedInjectionState.set(sid, { contractHash: bundle.contract.hash, sectionHashes: nextHashes, reset: false })
+    if (this.unifiedInjectionState.size > 256) {
+      const oldest = this.unifiedInjectionState.keys().next().value
+      if (oldest !== undefined) this.unifiedInjectionState.delete(oldest)
+    }
 
     if (typeof this.hub.ackInjection === 'function') {
       void this.hub.ackInjection(

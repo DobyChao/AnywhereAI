@@ -12,6 +12,8 @@
  *    `draining` so new sessions start on a fresh server and the bloated process exits once its active chats end.
  */
 import { execFile } from 'node:child_process'
+import { readFileSync } from 'node:fs'
+import { totalmem } from 'node:os'
 import { promisify } from 'node:util'
 import { cleanEnv, findExecutable } from './env.ts'
 import { JsonRpcPeer, wireLines } from './jsonrpc.ts'
@@ -22,7 +24,24 @@ import type { LaunchSpec, RemoteSpawnTransport } from './types.ts'
 const execFileAsync = promisify(execFile)
 
 export const CODEX_SHARED_IDLE_STOP_MS = 60_000
-export const CODEX_SHARED_RSS_CEILING_KB = 1_536 * 1024 // 1.5 GiB
+export const CODEX_SHARED_RSS_CEILING_KB = (() => {
+  const explicitMb = Number.parseInt(process.env.AA_CODEX_RSS_CEILING_MB || '', 10)
+  if (Number.isFinite(explicitMb) && explicitMb >= 128) return explicitMb * 1024
+  let memMb = Math.floor(totalmem() / (1024 * 1024))
+  if (process.platform === 'linux') {
+    for (const p of ['/sys/fs/cgroup/memory.max', '/sys/fs/cgroup/memory/memory.limit_in_bytes']) {
+      try {
+        const raw = readFileSync(p, 'utf8').trim()
+        if (raw && raw !== 'max') {
+          const limMb = Math.floor(Number(raw) / (1024 * 1024))
+          if (Number.isFinite(limMb) && limMb >= 256 && limMb < memMb) memMb = limMb
+        }
+      } catch { /* ignore */ }
+    }
+  }
+  const adaptiveMb = Math.max(384, Math.min(1_536, Math.floor(memMb * 0.35)))
+  return adaptiveMb * 1024
+})()
 
 export interface CodexPoolHandlers {
   onNotification(method: string, params: Record<string, unknown> | undefined): void

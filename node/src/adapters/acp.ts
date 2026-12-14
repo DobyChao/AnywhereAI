@@ -124,7 +124,10 @@ export function buildAcpPromptBlocks(
 }
 
 const CATALOG_CACHE_TTL_MS = 5 * 60_000
-const DEFAULT_IDLE_RECLAIM_MS = 10 * 60_000
+const DEFAULT_IDLE_RECLAIM_MS = (() => {
+  const parsed = Number.parseInt(process.env.AA_CLI_IDLE_RECLAIM_MS || '', 10)
+  return Number.isFinite(parsed) && parsed >= 10_000 ? parsed : 5 * 60_000
+})()
 /** How long to wait for child `close`/`exit` + stderr drain after `stdout`/`stdin` closes before force-reaping. */
 const DEFAULT_EXIT_GRACE_MS = 1_500
 /** Short wait after `exit` for `close` so buffered stderr chunks finish draining even if a grandchild leaked an fd. */
@@ -1548,6 +1551,7 @@ class AcpSession implements AdapterSession {
     if (this.dead || !this.host.isPeerAlive()) {
       return {
         liveVerified: true,
+        liveMcpProbed: true,
         isolated: true,
         mountedTools: [],
         mountedMemoryTools: [],
@@ -1600,6 +1604,7 @@ class AcpSession implements AdapterSession {
     ])
     return {
       liveVerified: true,
+      liveMcpProbed: true,
       isolated: unauthorized.length === 0,
       mountedTools,
       mountedMemoryTools,
@@ -2894,6 +2899,8 @@ class AcpHost {
       proc.child.on('error', (e) => {
         activeRpc.close(new Error(`ACP probe failed to start: ${e.message}`))
       })
+      const initTimeoutMs = this.opts.remote ? 25_000 : 12_000
+      const newSessionTimeoutMs = this.opts.remote ? 25_000 : 18_000
       const initReply = (await rpc.request('initialize', {
         protocolVersion: 1,
         clientCapabilities: {
@@ -2902,9 +2909,9 @@ class AcpHost {
           ...(this.opts.dialect?.clientCapabilities ?? {}),
         },
         clientInfo: agentSpec.clientInfo ?? { name: 'anywhereai-node', version: '1' },
-      }, { timeoutMs: 25_000 })) as Record<string, unknown> | undefined
+      }, { timeoutMs: initTimeoutMs })) as Record<string, unknown> | undefined
       const sessCaps = this.applyInitializeCapabilities(initReply)
-      const reply = (await rpc.request('session/new', { cwd: probeCwd, mcpServers: [] }, { timeoutMs: 25_000 })) as Record<string, unknown> | undefined
+      const reply = (await rpc.request('session/new', { cwd: probeCwd, mcpServers: [] }, { timeoutMs: newSessionTimeoutMs })) as Record<string, unknown> | undefined
       this.rememberModels(reply)
       const config = configOptionsOf(reply?.['configOptions'])
       const { availableModes } = parseAcpModes(reply, config)
@@ -3151,6 +3158,19 @@ class AcpHost {
 
   async probeCatalogIfNeeded(): Promise<void> {
     if (this.listed.models.length > 0 && Date.now() - this.catalogProbedAt < CATALOG_CACHE_TTL_MS) return
+    if (this.listed.models.length > 0) {
+      // Stale-while-revalidate: serve already-discovered runtime models immediately and refresh in the background
+      // so a slow/transient re-probe never blocks the UI or causes DeviceNode's 25 s timeout to degrade to `[]`.
+      if (!this.catalogProbing) {
+        this.catalogProbing = this.doProbeCatalog()
+          .catch(() => undefined)
+          .finally(() => {
+            this.catalogProbing = undefined
+            this.catalogProbedAt = Date.now()
+          })
+      }
+      return
+    }
     if (this.catalogProbing) return this.catalogProbing
     this.catalogProbing = this.doProbeCatalog().finally(() => {
       this.catalogProbing = undefined
@@ -4793,6 +4813,17 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
             if (k.startsWith(`${rt.botId}\u0000`) && k !== hostKey) {
               botHosts.delete(k)
               void prevHost.close().catch(() => undefined)
+            }
+          }
+          // Prune completely idle botHosts when pool grows beyond 4 isolated hosts.
+          if (botHosts.size >= 4) {
+            for (const [k, prevHost] of [...botHosts.entries()]) {
+              const sess = (prevHost as unknown as { sessions?: Map<string, unknown> }).sessions
+              if (sess && sess.size === 0) {
+                botHosts.delete(k)
+                void prevHost.close().catch(() => undefined)
+                if (botHosts.size < 4) break
+              }
             }
           }
           bh = new AcpHost(spec, {

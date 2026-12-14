@@ -1502,9 +1502,9 @@ export async function buildSummary(db: Db, opts: BuildSummaryOptions = {}): Prom
       byAgent: approvalsByAgent,
       byRawDecision,
       remarks: {
-        onApprove: remarksOnApprove,
-        onReject: remarksOnReject,
-        onDefer: remarksOnDefer,
+        onApprove: remarksOnApprove.slice(0, maxRecords),
+        onReject: remarksOnReject.slice(0, maxRecords),
+        onDefer: remarksOnDefer.slice(0, maxRecords),
       },
       records: includeRecords ? mappedApprovals.slice(0, maxRecords) : [],
       recordsTruncated: includeRecords && mappedApprovals.length > maxRecords,

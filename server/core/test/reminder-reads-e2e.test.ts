@@ -247,6 +247,55 @@ describe('Cross-device reminder reads & auto-clear on viewing sessions/approvals
       assert.equal(decided.status, 200)
       const allAfterDecide = await h.http('GET', '/api/v1/notifications', { token: mobileToken, query: { status: 'all' } })
       assert.equal(allAfterDecide.body.notifications.some((n: any) => n.id === revNotifId), false)
+
+      // Regression: active pending items MUST retain their server read receipts even >100 days later
+      // (opportunistic pruning deletes only resolved/inactive old keys, never still-pending ones).
+      await h.core.db.query(
+        `INSERT INTO proposals(id, title, goal, done_when, target, message, side_effects, risk, content_hash, status, created_at, updated_at)
+         VALUES ('prop_long_pending', '长期未决提案', '保持待定', '[]'::jsonb, '{"mode":"new"}'::jsonb, 'hi', '[]'::jsonb, 'low', 'hash_long', 'pending', $1, $1)`,
+        [now],
+      )
+      await h.http('POST', '/api/v1/reminders/reads', {
+        token: desktopToken,
+        body: { keys: ['ext:prop:prop_long_pending', 'ext:prop:resolved_gone_old'] },
+      })
+      // Advance clock 100 days (> 90-day inactive prune threshold) and trigger a new write to fire pruning.
+      now += 100 * 86_400_000
+      await h.http('POST', '/api/v1/reminders/reads', {
+        token: mobileToken,
+        body: { keys: ['ext:prop:brand_new_write'] },
+      })
+      // Give fire-and-forget opportunistic prune a brief moment to complete.
+      await new Promise((r) => setTimeout(r, 120))
+
+      const readsAfter100d = await h.http('GET', '/api/v1/reminders/reads', { token: desktopToken })
+      assert.equal(readsAfter100d.status, 200)
+      assert.ok(
+        typeof readsAfter100d.body.reads[`inbox:${sid}:rq_appr_1`] === 'number',
+        'active pending inbox approval read receipt must survive >100 days',
+      )
+      assert.ok(
+        typeof readsAfter100d.body.reads['ext:prop:prop_long_pending'] === 'number',
+        'active pending proposal read receipt must survive >100 days',
+      )
+      assert.equal(
+        readsAfter100d.body.reads['ext:prop:resolved_gone_old'],
+        undefined,
+        'inactive/resolved >90d read receipt should be pruned cleanly',
+      )
+
+      // Regression: markAcceptanceRead sets last_read_at >= updated_at even if clock is slightly behind updated_at.
+      const futureAcc = await createAcceptance(h.core.db, {
+        title: '时钟偏移验收卡',
+        summary: '验证 last_read_at >= updated_at',
+      }, now + 60_000)
+      const markAccRes = await h.http('POST', `/api/v1/acceptances/${futureAcc.acceptance.id}/read`, { token: desktopToken })
+      assert.equal(markAccRes.status, 200)
+      const fetchedFutureAcc = await h.http('GET', `/api/v1/acceptances/${futureAcc.acceptance.id}`, { token: mobileToken })
+      assert.ok(
+        fetchedFutureAcc.body.acceptance.readAt >= fetchedFutureAcc.body.acceptance.updatedAt,
+        'acceptance readAt must always cover updatedAt',
+      )
     } finally {
       await h.stop()
       if (sharedPg) {

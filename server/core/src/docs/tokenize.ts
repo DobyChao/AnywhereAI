@@ -4,7 +4,9 @@
  * cannot be loaded the hook is simply absent and search falls back to the 'simple' tsvector + substring match (documented in README).
  * The same function tokenises documents (-> documents.fts_tokens) and queries, so a query word matches the words of the body.
  */
+import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
+import { totalmem } from 'node:os'
 import type { Log } from '../util/logger.ts'
 
 export type Tokenizer = (text: string) => string
@@ -31,7 +33,66 @@ export function joinTokens(cut: (s: string) => string[], text: string, maxChars 
   return [...seen].join(' ')
 }
 
-/** Pure-TS opt-in CJK bigram + ASCII word tokenizer for deployments without native `nodejieba`. */
+/** Pure-JS Node `Intl.Segmenter('zh')` tokenizer: strong Chinese word segmentation at ~0 MB native RAM overhead. */
+export function createIntlTokenizer(): Tokenizer {
+  const seg = new Intl.Segmenter('zh', { granularity: 'word' })
+  const tok: Tokenizer = (text) => joinTokens((s) => {
+    const out: string[] = []
+    for (const m of s.matchAll(NON_CJK_WORD_RE)) out.push(m[0])
+    for (const m of s.matchAll(CJK_RUN_RE)) {
+      const run = m[0]
+      for (const part of seg.segment(run)) {
+        if (part.isWordLike) out.push(part.segment)
+      }
+    }
+    return out
+  }, text)
+  engines.set(tok, 'custom')
+  return tok
+}
+
+function effectiveMemMb(): number {
+  let memMb = Math.floor(totalmem() / (1024 * 1024))
+  if (process.platform === 'linux') {
+    for (const p of ['/sys/fs/cgroup/memory.max', '/sys/fs/cgroup/memory/memory.limit_in_bytes']) {
+      try {
+        const raw = readFileSync(p, 'utf8').trim()
+        if (raw && raw !== 'max') {
+          const limMb = Math.floor(Number(raw) / (1024 * 1024))
+          if (Number.isFinite(limMb) && limMb >= 256 && limMb < memMb) memMb = limMb
+        }
+      } catch { /* ignore */ }
+    }
+  }
+  return memMb
+}
+
+/**
+ * Default Core tokenizer loader (`AA_TOKENIZER=auto|jieba|intl|bigram|off`).
+ * Avoids eagerly loading nodejieba's ~120 MB native dictionary on small-RAM Linux hosts (<= 2.6 GB) and upgrades
+ * missing-nodejieba environments to zero-RAM `Intl.Segmenter('zh')` instead of bare substring fallback.
+ */
+export function loadDefaultTokenizer(log?: Log, env: NodeJS.ProcessEnv = process.env): Tokenizer | undefined {
+  const mode = (env.AA_TOKENIZER || 'auto').trim().toLowerCase()
+  if (mode === 'off' || mode === 'none' || mode === '0') return undefined
+  if (mode === 'intl') {
+    log?.info('Intl.Segmenter tokenizer enabled')
+    return createIntlTokenizer()
+  }
+  if (mode === 'bigram') {
+    log?.info('CJK bigram tokenizer enabled')
+    return createCjkBigramTokenizer()
+  }
+  if (mode === 'jieba') return loadJiebaTokenizer(log)
+  if (process.platform === 'linux' && effectiveMemMb() <= 2600) {
+    log?.info('Intl.Segmenter tokenizer enabled (low-memory host; set AA_TOKENIZER=jieba to force nodejieba)')
+    return createIntlTokenizer()
+  }
+  const jieba = loadJiebaTokenizer(log)
+  if (jieba) return jieba
+  log?.info('Intl.Segmenter tokenizer enabled as lightweight fallback')
+  return createIntlTokenizer()
+}
 export function createCjkBigramTokenizer(): Tokenizer {
   const tok: Tokenizer = (text) => joinTokens((s) => {
     const out: string[] = []

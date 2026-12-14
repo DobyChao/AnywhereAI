@@ -502,7 +502,18 @@ export class AuthService {
   private touch(tokenId: string): void {
     const t = this.now()
     if ((this.lastUsedWrite.get(tokenId) ?? 0) > t - 60_000) return
+    this.lastUsedWrite.delete(tokenId)
     this.lastUsedWrite.set(tokenId, t)
+    if (this.lastUsedWrite.size > 4_096) {
+      for (const [k, ts] of this.lastUsedWrite) {
+        if (ts <= t - 60_000) this.lastUsedWrite.delete(k)
+      }
+      while (this.lastUsedWrite.size > 4_096) {
+        const oldest = this.lastUsedWrite.keys().next().value
+        if (oldest === undefined) break
+        this.lastUsedWrite.delete(oldest)
+      }
+    }
     this.db.query(`UPDATE device_tokens SET last_used_at=$2 WHERE id=$1`, [tokenId, t]).catch((e: Error) => this.log.warn({ err: e.message }, 'last_used update failed'))
   }
 

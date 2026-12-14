@@ -11,7 +11,7 @@ import { Hub } from './hub/hub.ts'
 import { SseReplayStore } from './hub/sse-replay.ts'
 import { buildServer } from './http/server.ts'
 import { Maintenance } from './maint/timers.ts'
-import { loadJiebaTokenizer, type Tokenizer } from './docs/tokenize.ts'
+import { loadDefaultTokenizer, type Tokenizer } from './docs/tokenize.ts'
 import { DocEmbedder, embeddingClientFromConfig, type EmbeddingClient } from './docs/embeddings.ts'
 import { ChiefService } from './chief/service.ts'
 import { MarkdownVault } from './docs/vault.ts'
@@ -89,7 +89,7 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
   })
   await maint.runAll()
   maint.start()
-  const tokenize = opts.tokenizer === false ? undefined : (opts.tokenizer ?? loadJiebaTokenizer(log))
+  const tokenize = opts.tokenizer === false ? undefined : (opts.tokenizer ?? loadDefaultTokenizer(log))
   const embedder = opts.embedder ?? embeddingClientFromConfig(cfg)
   const docEmbedder = new DocEmbedder({ db, embedder, pgvectorEnabled: cfg.AA_PGVECTOR, log })
   docEmbedder.start()

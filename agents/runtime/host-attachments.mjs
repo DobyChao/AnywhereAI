@@ -24,6 +24,10 @@ const EXT_TO_RASTER_MIME = new Map([
 ])
 
 const DEFAULT_FS = { readFile, stat, createReadStream }
+// Cap inline base64 image payloads so a multi-image prompt never inflates 200+ MB inside host/IPC RAM;
+// oversized images degrade cleanly to staged file attachments + host-path references.
+const MAX_SINGLE_INLINE_IMAGE_BYTES = 10 * 1024 * 1024
+const MAX_TOTAL_INLINE_IMAGE_BYTES = 24 * 1024 * 1024
 
 function cleanSingleLine(value) {
   if (typeof value !== 'string') return ''
@@ -73,12 +77,14 @@ function inferRasterMime(att) {
   return typeof att?.base64Image === 'string' && att.base64Image.length > 0 ? 'image/png' : undefined
 }
 
-export async function resolveRasterImage(att, fsImpl = DEFAULT_FS) {
+export async function resolveRasterImage(att, fsImpl = DEFAULT_FS, { maxBytes = MAX_SINGLE_INLINE_IMAGE_BYTES } = {}) {
   const declared = inferRasterMime(att)
   if (!declared) return undefined
   if (typeof att.base64Image === 'string' && att.base64Image.trim() !== '') {
     const data = stripDataUrlPrefix(att.base64Image)
     if (data !== '') {
+      const approxBytes = Math.floor((data.length * 3) / 4)
+      if (maxBytes > 0 && approxBytes > maxBytes) return undefined
       let mediaType = declared
       try {
         const sniffed = sniffRasterMime(Buffer.from(data.slice(0, 32), 'base64'))
@@ -93,8 +99,13 @@ export async function resolveRasterImage(att, fsImpl = DEFAULT_FS) {
   }
   if (typeof att.localPath === 'string' && att.localPath !== '') {
     try {
+      if (maxBytes > 0 && typeof fsImpl.stat === 'function') {
+        const info = await fsImpl.stat(att.localPath).catch(() => undefined)
+        if (info && typeof info.size === 'number' && info.size > maxBytes) return undefined
+      }
       const buf = await fsImpl.readFile(att.localPath)
       if (buf && buf.length > 0) {
+        if (maxBytes > 0 && buf.length > maxBytes) return undefined
         const rawBuf = Buffer.isBuffer(buf) ? buf : Buffer.from(buf)
         const mediaType = sniffRasterMime(rawBuf) ?? declared
         return {
@@ -227,6 +238,7 @@ export async function buildPromptContent({ ctx, sessionId, text, attachments, fo
   if (typeof text === 'string' && text.trim() !== '') {
     content.push({ type: 'text', text })
   }
+  let totalInlineBytes = 0
   for (const att of Array.isArray(attachments) ? attachments : []) {
     if (!att || typeof att !== 'object') continue
     const readable = await isReadableFile(att.localPath, fsImpl)
@@ -234,9 +246,11 @@ export async function buildPromptContent({ ctx, sessionId, text, attachments, fo
       trailingRefs.push({ type: 'text', text: formatAttachmentReference(att, { readable, inlineDelivered: false }) })
       continue
     }
-    if (!forceFiles) {
-      const img = await resolveRasterImage(att, fsImpl)
+    const remainingBudget = Math.max(0, MAX_TOTAL_INLINE_IMAGE_BYTES - totalInlineBytes)
+    if (!forceFiles && remainingBudget > 0) {
+      const img = await resolveRasterImage(att, fsImpl, { maxBytes: Math.min(MAX_SINGLE_INLINE_IMAGE_BYTES, remainingBudget) })
       if (img) {
+        totalInlineBytes += Math.floor((img.data.length * 3) / 4)
         content.push({
           type: 'image',
           mediaType: img.mediaType,
@@ -266,11 +280,14 @@ export async function buildPromptContent({ ctx, sessionId, text, attachments, fo
 
 export async function buildCommandSubmittedAttachments({ ctx, sessionId, attachments, forceFiles = false, fsImpl = DEFAULT_FS }) {
   const out = []
+  let totalInlineBytes = 0
   for (const att of Array.isArray(attachments) ? attachments : []) {
     if (!att || typeof att !== 'object') continue
-    if (!forceFiles) {
-      const img = await resolveRasterImage(att, fsImpl)
+    const remainingBudget = Math.max(0, MAX_TOTAL_INLINE_IMAGE_BYTES - totalInlineBytes)
+    if (!forceFiles && remainingBudget > 0) {
+      const img = await resolveRasterImage(att, fsImpl, { maxBytes: Math.min(MAX_SINGLE_INLINE_IMAGE_BYTES, remainingBudget) })
       if (img) {
+        totalInlineBytes += Math.floor((img.data.length * 3) / 4)
         out.push({
           type: 'image',
           mediaType: img.mediaType,

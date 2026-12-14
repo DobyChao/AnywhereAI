@@ -137,7 +137,13 @@ export class ChiefEvents {
       sink: {
         write: (e: ChiefEvent) => {
           if (kinds && !kinds.has(e.kind)) return
-          if (buffering) held.push(e)
+          if (buffering) {
+            if (held.length >= 5_000) {
+              this.drop(sub, 'slow_consumer')
+              return
+            }
+            held.push(e)
+          }
           else sink.write(e)
         },
         backlog: () => sink.backlog(),

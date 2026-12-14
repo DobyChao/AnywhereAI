@@ -228,12 +228,18 @@ function resolveNextPageUrl(endpoint: string, body: unknown): string | null {
   return null
 }
 
-function toGatewayFetch(opts?: { fetchFn?: typeof fetch; timeoutMs?: number; allowPrivateIp?: boolean }): typeof fetch {
+function toGatewayFetch(opts?: {
+  fetchFn?: typeof fetch
+  timeoutMs?: number
+  allowPrivateIp?: boolean
+  allowInsecureHttp?: boolean
+}): typeof fetch {
   if (opts?.fetchFn) return opts.fetchFn
   const allowPrivateIp = opts?.allowPrivateIp ?? process.env['AA_ALLOW_PRIVATE_MODEL_GATEWAY'] === '1'
   return createSsrfGuardedFetch({
     allowRedirects: false,
     allowPrivateIp,
+    allowInsecureHttp: opts?.allowInsecureHttp === true,
     timeoutMs: opts?.timeoutMs ?? 12_000,
     maxBytes: 2 * 1024 * 1024,
   })
@@ -241,7 +247,13 @@ function toGatewayFetch(opts?: { fetchFn?: typeof fetch; timeoutMs?: number; all
 
 function rethrowIfSsrfRefused(err: unknown): void {
   if (err instanceof McpSsrfError) {
-    if (err.code === 'private_endpoint' || err.code === 'embedded_credentials' || err.code === 'insecure' || err.code === 'redirect_origin') {
+    if (err.code === 'insecure') {
+      throw new ProtocolError('E_VALIDATION', `Model gateway URL blocked by security policy (${err.code})`, {
+        reason: err.code,
+        gatewayError: 'E_HTTPS_REQUIRED',
+      })
+    }
+    if (err.code === 'private_endpoint' || err.code === 'embedded_credentials' || err.code === 'redirect_origin') {
       throw new ProtocolError('E_VALIDATION', `Model gateway URL blocked by security policy (${err.code})`, {
         reason: err.code,
       })
@@ -414,6 +426,7 @@ export async function listHubGatewayModels(input: {
   fetchFn?: typeof fetch
   timeoutMs?: number
   allowPrivateIp?: boolean
+  allowInsecureHttp?: boolean
 }): Promise<ListHubModelsResult> {
   const candidates = buildModelListCandidates(input.baseUrl, input.protocol)
   if (candidates.length === 0) {
@@ -423,6 +436,7 @@ export async function listHubGatewayModels(input: {
     ...(input.fetchFn ? { fetchFn: input.fetchFn } : {}),
     ...(input.timeoutMs ? { timeoutMs: input.timeoutMs } : {}),
     ...(input.allowPrivateIp !== undefined ? { allowPrivateIp: input.allowPrivateIp } : {}),
+    ...(input.allowInsecureHttp === true ? { allowInsecureHttp: true } : {}),
   })
   const headerVariants = buildAuthHeaderVariants(input.protocol, input.apiKey)
   let sawAuth = false
@@ -518,6 +532,7 @@ export async function verifyHubGatewayModel(input: {
   fetchFn?: typeof fetch
   timeoutMs?: number
   allowPrivateIp?: boolean
+  allowInsecureHttp?: boolean
 }): Promise<VerifyHubModelResult> {
   const bareUrl = normalizeUrl(input.baseUrl, input.protocol)
   const model = input.model.trim()
@@ -528,6 +543,7 @@ export async function verifyHubGatewayModel(input: {
     ...(input.fetchFn ? { fetchFn: input.fetchFn } : {}),
     ...(input.timeoutMs ? { timeoutMs: input.timeoutMs } : {}),
     ...(input.allowPrivateIp !== undefined ? { allowPrivateIp: input.allowPrivateIp } : {}),
+    ...(input.allowInsecureHttp === true ? { allowInsecureHttp: true } : {}),
   })
   const startedAt = Date.now()
 

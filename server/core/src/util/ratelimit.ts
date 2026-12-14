@@ -110,6 +110,12 @@ export class FailureLimiter {
   private gc(): void {
     const t = this.now()
     for (const [k, e] of this.entries) if (e.lockedUntil <= t && e.fails.every((x) => x <= t - this.opts.windowMs)) this.entries.delete(k)
+    // Hard LRU ceiling if active entries still exceed cap (e.g. distributed spoofed-IP flood).
+    while (this.entries.size > 10_000) {
+      const oldest = this.entries.keys().next().value
+      if (oldest === undefined) break
+      this.entries.delete(oldest)
+    }
   }
 }
 
@@ -129,6 +135,13 @@ export class RateLimiter {
     }
     arr.push(t)
     this.hits.set(key, arr)
-    if (this.hits.size > 10_000) for (const [k, v] of this.hits) if (v.every((x) => x <= t - this.windowMs)) this.hits.delete(k)
+    if (this.hits.size > 10_000) {
+      for (const [k, v] of this.hits) if (v.every((x) => x <= t - this.windowMs)) this.hits.delete(k)
+      while (this.hits.size > 10_000) {
+        const oldest = this.hits.keys().next().value
+        if (oldest === undefined) break
+        this.hits.delete(oldest)
+      }
+    }
   }
 }

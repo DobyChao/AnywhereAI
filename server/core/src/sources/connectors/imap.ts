@@ -362,24 +362,65 @@ class ImapClient {
   }
 
   private onData(chunk: Buffer): void {
-    this.buf = this.buf.length ? Buffer.concat([this.buf, chunk]) : chunk
+    const MAX_IMAP_LITERAL_RETAIN = 4 * 1024 * 1024
+    const MAX_IMAP_LINE_BYTES = 1 * 1024 * 1024
+    // Stream-consume active literal bytes directly without O(N²) full-buffer concatenation per TCP chunk.
+    let offset = 0
+    if (this.expectedLiteral >= 0 && this.buf.length === 0) {
+      const take = Math.min(this.expectedLiteral, chunk.length)
+      const curLit = this.currentLiterals[this.currentLiterals.length - 1]
+      if (curLit) {
+        const remainingCap = Math.max(0, MAX_IMAP_LITERAL_RETAIN - curLit.length)
+        if (remainingCap > 0) {
+          this.currentLiterals[this.currentLiterals.length - 1] = Buffer.concat([curLit, chunk.subarray(0, Math.min(take, remainingCap))])
+        }
+      } else {
+        this.currentLiterals.push(Buffer.from(chunk.subarray(0, Math.min(take, MAX_IMAP_LITERAL_RETAIN))))
+      }
+      this.expectedLiteral -= take
+      offset = take
+      if (this.expectedLiteral === 0) this.expectedLiteral = -1
+      if (offset >= chunk.length) return
+    }
+    const tail = offset > 0 ? chunk.subarray(offset) : chunk
+    this.buf = this.buf.length ? Buffer.concat([this.buf, tail]) : tail
     while (this.buf.length > 0) {
       if (this.expectedLiteral >= 0) {
-        if (this.buf.length < this.expectedLiteral) return
-        const lit = Buffer.from(this.buf.subarray(0, this.expectedLiteral))
-        this.buf = this.buf.subarray(this.expectedLiteral)
-        this.currentLiterals.push(lit)
-        this.expectedLiteral = -1
+        const take = Math.min(this.expectedLiteral, this.buf.length)
+        const slice = this.buf.subarray(0, take)
+        this.buf = this.buf.subarray(take)
+        const curLit = this.currentLiterals[this.currentLiterals.length - 1]
+        if (curLit) {
+          const remainingCap = Math.max(0, MAX_IMAP_LITERAL_RETAIN - curLit.length)
+          if (remainingCap > 0) {
+            this.currentLiterals[this.currentLiterals.length - 1] = Buffer.concat([curLit, slice.subarray(0, Math.min(slice.length, remainingCap))])
+          }
+        } else {
+          this.currentLiterals.push(Buffer.from(slice.subarray(0, Math.min(slice.length, MAX_IMAP_LITERAL_RETAIN))))
+        }
+        this.expectedLiteral -= take
+        if (this.expectedLiteral === 0) this.expectedLiteral = -1
+        else return
         continue
       }
       const idx = this.buf.indexOf('\r\n')
-      if (idx < 0) return
+      if (idx < 0) {
+        if (this.buf.length > MAX_IMAP_LINE_BYTES) {
+          this.buf = Buffer.alloc(0)
+          this.failAll(new ProtocolError('E_CONNECTOR_UNAVAILABLE', 'IMAP response line exceeded safety limit'))
+          this.close()
+        }
+        return
+      }
       const segment = this.buf.subarray(0, idx).toString('utf8')
       this.buf = this.buf.subarray(idx + 2)
       const litMatch = segment.match(/\{(\d+)\}$/)
       if (litMatch) {
         this.currentLine += segment + '\r\n'
         this.expectedLiteral = parseInt(litMatch[1]!, 10)
+        // Reserve a slot for this literal so multi-chunk streaming appends into the right literal entry.
+        this.currentLiterals.push(Buffer.alloc(0))
+        if (this.expectedLiteral === 0) this.expectedLiteral = -1
         continue
       }
       const fullLine = this.currentLine + segment
@@ -510,17 +551,22 @@ class ImapClient {
 
   async uidFetchRaw(uids: number[]): Promise<Array<{ uid: number; raw: Buffer }>> {
     if (!uids.length) return []
-    const seq = uids.join(',')
-    const r = await this.command(`UID FETCH ${seq} (UID BODY.PEEK[])`, 45_000)
-    if (r.status !== 'OK') return []
     const out: Array<{ uid: number; raw: Buffer }> = []
-    for (const u of r.untagged) {
-      const m = u.line.match(/UID\s+(\d+)/i)
-      if (!m) continue
-      const uid = parseInt(m[1]!, 10)
-      const lit = u.literals[0]
-      if (!lit) continue
-      out.push({ uid, raw: lit })
+    // Fetch in small UID slices (5 at a time) so one poll never buffers 50+ full MIME messages in RAM at once.
+    const BATCH = 5
+    for (let i = 0; i < uids.length; i += BATCH) {
+      const slice = uids.slice(i, i + BATCH)
+      const seq = slice.join(',')
+      const r = await this.command(`UID FETCH ${seq} (UID BODY.PEEK[])`, 45_000)
+      if (r.status !== 'OK') continue
+      for (const u of r.untagged) {
+        const m = u.line.match(/UID\s+(\d+)/i)
+        if (!m) continue
+        const uid = parseInt(m[1]!, 10)
+        const lit = u.literals[0]
+        if (!lit) continue
+        out.push({ uid, raw: lit })
+      }
     }
     return out
   }

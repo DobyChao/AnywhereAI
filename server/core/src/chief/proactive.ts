@@ -189,6 +189,8 @@ export class ProactiveScheduler {
   private readonly enqueueManagedDailyDigest: (() => Promise<boolean>) | undefined
   private readonly drainExpiredHumanLeases: ((now: number) => Promise<number>) | undefined
   private readonly now: () => number
+  private readonly calendarDocCache = new Map<string, { revision: number; events: CalEvent[] }>()
+  private lastTodoDigestDay: string | undefined
   constructor(o: { db: Db; log: Log; wakes: ChiefWakes; reminders?: Reminders; daily?: DailyDigest; policy?: ProactivitySettings; rules?: Rules; watchers?: WatchersService; reports?: PeriodicReportRunner; memoryDistiller?: NightlyMemoryDistiller; push?: PushService; notifications?: Notifications; enqueueManagedDailyDigest?: () => Promise<boolean>; drainExpiredHumanLeases?: (now: number) => Promise<number>; now?: () => number }) {
     this.db = o.db; this.log = o.log; this.wakes = o.wakes; this.reminders = o.reminders; this.daily = o.daily; this.policy = o.policy; this.rules = o.rules; this.watchers = o.watchers; this.reports = o.reports; this.memoryDistiller = o.memoryDistiller; this.push = o.push; this.notifications = o.notifications; this.enqueueManagedDailyDigest = o.enqueueManagedDailyDigest; this.drainExpiredHumanLeases = o.drainExpiredHumanLeases; this.now = o.now ?? Date.now
   }
@@ -542,11 +544,38 @@ export class ProactiveScheduler {
 
   private async calendarTick(tz: string, settings?: import('./proactivity.ts').ProactivityData): Promise<void> {
     const now = this.now()
-    const rows = (await this.db.query<{ path: string; body: string }>(
-      `SELECT path, body FROM documents WHERE (body LIKE '%<!-- event:%' OR body LIKE '%@event%' OR path LIKE 'calendar/%') AND ${AGENT_VISIBLE_DOC_SQL} ORDER BY updated_at DESC LIMIT 300`)).rows
+    // Fetch only lightweight (path, revision) headers every 30s; only read full bodies for docs whose revision changed.
+    const metaRows = (await this.db.query<{ path: string; revision: number }>(
+      `SELECT path, revision FROM documents WHERE (body LIKE '%<!-- event:%' OR body LIKE '%@event%' OR path LIKE 'calendar/%') AND ${AGENT_VISIBLE_DOC_SQL} ORDER BY updated_at DESC LIMIT 300`)).rows
+    const livePaths = new Set<string>()
+    const stalePaths: string[] = []
+    for (const r of metaRows) {
+      livePaths.add(r.path)
+      const cached = this.calendarDocCache.get(r.path)
+      if (!cached || cached.revision !== r.revision) stalePaths.push(r.path)
+    }
+    for (const k of this.calendarDocCache.keys()) {
+      if (!livePaths.has(k)) this.calendarDocCache.delete(k)
+    }
+    if (stalePaths.length > 0) {
+      const fresh = (await this.db.query<{ path: string; revision: number; body: string }>(
+        `SELECT path, revision, body FROM documents WHERE path = ANY($1::text[]) AND ${AGENT_VISIBLE_DOC_SQL}`,
+        [stalePaths],
+      )).rows
+      for (const d of fresh) {
+        this.calendarDocCache.set(d.path, { revision: d.revision, events: parseEvents(d.path, d.body) })
+      }
+      while (this.calendarDocCache.size > 500) {
+        const oldest = this.calendarDocCache.keys().next().value
+        if (oldest === undefined) break
+        this.calendarDocCache.delete(oldest)
+      }
+    }
     let contextDocs: Array<{ path: string; body: string }> | undefined
-    for (const d of rows) {
-      for (const ev of parseEvents(d.path, d.body)) {
+    for (const r of metaRows) {
+      const events = this.calendarDocCache.get(r.path)?.events
+      if (!events || events.length === 0) continue
+      for (const ev of events) {
         if (ev.status === 'cancelled') continue
         if (ev.allDay) continue
         const m = /^(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2})/.exec(ev.start)
@@ -568,11 +597,11 @@ export class ProactiveScheduler {
         const contextBlock = contextLines.length > 0 ? `\n相关背景：\n${contextLines.join('\n')}` : ''
         await this.wakes.enqueue({
           kind: 'calendar_soon', priority: 82, hidden: true,
-          dedupeKey: `calendar:${d.path}:${ev.id}:${ev.start}`,
+          dedupeKey: `calendar:${r.path}:${ev.id}:${ev.start}`,
           expiresAt: start + 5 * 60_000,
           text: `日程即将开始：${ev.title}｜时间 ${ev.start.slice(11, 16)}${ev.location ? `｜地点 ${ev.location}` : ''}${ev.project ? `｜相关项目 ${ev.project}` : ''}${peopleStr}（还有约 ${minutes} 分钟）。${contextBlock}\n请用简洁友好的一两句话提醒用户做好准备（可带出相关项目/人物重点与 [[路径|标题]] 链接），不要暴露裸文件路径或内部编号。`,
           payload: {
-            path: d.path,
+            path: r.path,
             eventId: ev.id,
             title: ev.title,
             start: ev.start,
@@ -590,6 +619,7 @@ export class ProactiveScheduler {
 
   private async todosTick(today: string, tz: string, settings?: import('./proactivity.ts').ProactivityData): Promise<void> {
     if (settings?.enabled === false) return
+    if (this.lastTodoDigestDay === today) return
     const now = this.now()
     const p = localParts(now, tz)
     const mins = Number(p.time.slice(0, 2)) * 60 + Number(p.time.slice(3, 5))
@@ -602,6 +632,14 @@ export class ProactiveScheduler {
     const morningAt = (mh ?? 8) * 60 + (mm ?? 30)
     const earliestMins = morningEnabled ? Math.max(morningAt + 90, 10 * 60) : 9 * 60
     if (mins < earliestMins) return
+
+    const dedupeKey = `todo:digest:${today}`
+    // Skip scanning 500 full document bodies every 30s once today's todo digest wake has already been enqueued.
+    const alreadySent = await this.db.query(`SELECT 1 FROM chief_wakes WHERE dedupe_key = $1 LIMIT 1`, [dedupeKey])
+    if ((alreadySent.rowCount ?? 0) > 0) {
+      this.lastTodoDigestDay = today
+      return
+    }
 
     // Markdown is the source of truth; bound the scan to docs that carry a due tag and have changed recently.
     const rows = (await this.db.query<{ path: string; body: string }>(
@@ -630,7 +668,7 @@ export class ProactiveScheduler {
 
     const dayEnd = localDayStart(today, tz) + 24 * 3_600_000
     await this.wakes.enqueue({
-      kind: 'todo_due', priority: 75, dedupeKey: `todo:digest:${today}`, hidden: true,
+      kind: 'todo_due', priority: 75, dedupeKey, hidden: true,
       expiresAt: Math.max(now + 3_600_000, dayEnd),
       text: `待办跟进提醒（今日 ${today} 汇总，共 ${total} 项未完成）：\n${parts.join('\n')}\n请用清晰简短的结构提醒用户优先处理最紧急的项（可用 [[inbox/tasks|待办清单]] 引导查看全部），避免逐条啰嗦，也不要输出内部编号或裸文件路径。`,
       payload: {
@@ -639,5 +677,6 @@ export class ProactiveScheduler {
         topItems: [...overdue, ...dueToday, ...upcoming].slice(0, 3).map((i) => i.text),
       },
     })
+    this.lastTodoDigestDay = today
   }
 }

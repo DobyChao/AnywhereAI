@@ -96,12 +96,14 @@ const ChiefModelListBody = z.object({
   protocol: z.enum(['openai', 'anthropic']),
   baseUrl: z.string().min(1).max(500),
   apiKey: z.string().max(1000).optional(),
+  allowInsecureHttp: z.boolean().optional(),
 }).strict()
 const ChiefModelTestBody = z.object({
   protocol: z.enum(['openai', 'anthropic']),
   baseUrl: z.string().min(1).max(500),
   apiKey: z.string().max(1000).optional(),
   model: z.string().min(1).max(200),
+  allowInsecureHttp: z.boolean().optional(),
 }).strict()
 const DigestTestBody = z.object({
   protocol: z.enum(['openai', 'anthropic']).optional(),
@@ -219,13 +221,24 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
     await userAuth(req, 'write')
     const b = parse(ChiefModelListBody, req.body ?? {})
     const { baseUrl, apiKey } = await chief.modelConfig.resolveApiKeyForUrl(b.protocol, b.baseUrl, b.apiKey)
-    return listHubGatewayModels({ protocol: b.protocol, baseUrl, apiKey })
+    return listHubGatewayModels({
+      protocol: b.protocol,
+      baseUrl,
+      apiKey,
+      ...(b.allowInsecureHttp === true ? { allowInsecureHttp: true } : {}),
+    })
   })
   app.post('/api/v1/server/chief-model/test', async (req) => {
     await userAuth(req, 'write')
     const b = parse(ChiefModelTestBody, req.body ?? {})
     const { baseUrl, apiKey } = await chief.modelConfig.resolveApiKeyForUrl(b.protocol, b.baseUrl, b.apiKey)
-    return verifyHubGatewayModel({ protocol: b.protocol, baseUrl, apiKey, model: b.model })
+    return verifyHubGatewayModel({
+      protocol: b.protocol,
+      baseUrl,
+      apiKey,
+      model: b.model,
+      ...(b.allowInsecureHttp === true ? { allowInsecureHttp: true } : {}),
+    })
   })
   app.put('/api/v1/server/chief-model', async (req) => {
     const p = await userAuth(req, 'write')

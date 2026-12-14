@@ -288,3 +288,78 @@ test('DeviceNode self-heals when an older Hub omits nodeRevision from core.hello
     rmSync(root, { recursive: true, force: true })
   }
 })
+
+test('DeviceNode.agentCatalog preserves last known non-empty catalogue on transient refresh timeout or error', async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'aa-catalog-preserve-')))
+  const homeDir = join(root, 'home'); mkdirSync(homeDir)
+  const workspace = join(root, 'workspace'); mkdirSync(workspace)
+  const hub = await FakeHub.start()
+
+  let mode: 'ok' | 'hang' | 'throw' = 'ok'
+  let releaseHang: (() => void) | undefined
+  const adapter: AgentAdapter = {
+    kind: 'acp:antigravity',
+    detect: async () => ({ found: true, signedIn: 'yes' }),
+    listModels: async () => [],
+    async catalog(): Promise<CatalogInfo> {
+      if (mode === 'hang') {
+        await new Promise<void>((resolve) => { releaseHang = resolve })
+      }
+      if (mode === 'throw') {
+        throw new Error('transient probe failure')
+      }
+      return {
+        models: [
+          { id: 'gemini-4-neon', name: 'Gemini 4 Neon', efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'high' },
+          { id: 'claude-opus-5-5', name: 'Claude Opus 5.5' },
+        ],
+        model: 'gemini-4-neon',
+        effort: 'high',
+        canSwitch: true,
+        source: 'runtime',
+      }
+    },
+    capabilities: () => ({ fork: 'native', ask: ['fork'], steer: false, queue: { supported: true, durable: false }, withdraw: false, discover: true }),
+    dispose: async () => undefined,
+    open: async () => { throw new Error('not opened in test') },
+  }
+
+  const node = new DeviceNode({
+    hubUrl: hub.url,
+    homeDir,
+    stateDir: join(root, 'state'),
+    locations: resolveLocations({ homeDir, userDataDir: join(root, 'shell'), args: { home: join(root, 'data'), vault: join(root, 'vault'), workspace } }),
+    store: fileTokenStore(join(root, 'state', 'token')),
+    device: { name: 'mac-catalog', platform: 'macos', os: { name: 'darwin' }, app: { name: 'AnywhereAI', version: '0.1.5' } },
+    agents: [{ id: 'antigravity', name: 'Antigravity', adapter }],
+  })
+
+  try {
+    const first = await node.agentCatalog('antigravity')
+    assert.equal(first.models.length, 2)
+    assert.equal(first.model, 'gemini-4-neon')
+
+    // Expire catalogCache so the next call triggers a refresh probe, then simulate a timeout
+    ;(node as unknown as { catalogCache: Map<string, { at: number; catalog: unknown }> }).catalogCache.delete('antigravity')
+    mode = 'hang'
+    const onTimeout = await node.agentCatalog('antigravity', { timeoutMs: 35 })
+    assert.equal(onTimeout.models.length, 2, 'transient timeout must preserve previously discovered models instead of degrading to []')
+    assert.equal(onTimeout.model, 'gemini-4-neon')
+    releaseHang?.()
+
+    // Simulate an exception on refresh: must also preserve lastGoodCatalog
+    ;(node as unknown as { catalogCache: Map<string, { at: number; catalog: unknown }> }).catalogCache.delete('antigravity')
+    mode = 'throw'
+    const onThrow = await node.agentCatalog('antigravity', { timeoutMs: 35 })
+    assert.equal(onThrow.models.length, 2, 'transient probe error must preserve previously discovered models')
+
+    // Explicit bypassCache (used by recheckAgents) still reports degraded empty state truthfully
+    const bypassed = await node.agentCatalog('antigravity', { bypassCache: true, timeoutMs: 35 })
+    assert.equal(bypassed.models.length, 0)
+  } finally {
+    releaseHang?.()
+    await node.stop().catch(() => undefined)
+    await hub.close().catch(() => undefined)
+    rmSync(root, { recursive: true, force: true })
+  }
+})

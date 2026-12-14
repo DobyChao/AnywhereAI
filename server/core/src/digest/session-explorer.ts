@@ -246,8 +246,14 @@ function finalizeTurn(b: TurnBuilder, ordinal: number, outcome: string, endEvent
   }
 }
 
+export interface LoadSessionTurnsOpts {
+  /** Skip loading large tool input/output strings (used by `sessionOutline` and text-only `sessionRead`). */
+  omitToolPayloads?: boolean | undefined
+}
+
 /** Reconstruct complete per-turn records from `session_events`, falling back to `session_digest_entry` if empty. */
-export async function loadSessionTurns(db: Db, sessionId: string): Promise<LoadedSessionTurns> {
+export async function loadSessionTurns(db: Db, sessionId: string, opts: LoadSessionTurnsOpts = {}): Promise<LoadedSessionTurns> {
+  const omitToolPayloads = opts.omitToolPayloads === true
   const turns: ExploredTurn[] = []
   const nextMinTurn = (): number => (turns.length > 0 ? turns[turns.length - 1]!.turn + 1 : 0)
   let b = newTurnBuilder()
@@ -255,15 +261,21 @@ export async function loadSessionTurns(db: Db, sessionId: string): Promise<Loade
   let totalRead = 0
   let endedCount = 0
 
-  while (totalRead < MAX_EVENTS_PER_SESSION) {
-    const rows = (await db.query<RawEventRow>(
-      `SELECT seq, kind, agent_path, payload, received_at
+  const sql = omitToolPayloads
+    ? `SELECT seq, kind, agent_path, payload, received_at
+         FROM session_events
+        WHERE session_id = $1 AND seq > $2
+          AND kind NOT IN ('tool_call_input', 'tool_call_input_delta', 'tool_call_progress')
+        ORDER BY seq ASC
+        LIMIT $3`
+    : `SELECT seq, kind, agent_path, payload, received_at
          FROM session_events
         WHERE session_id = $1 AND seq > $2
         ORDER BY seq ASC
-        LIMIT $3`,
-      [sessionId, afterSeq, EVENT_PAGE_SIZE],
-    )).rows
+        LIMIT $3`
+
+  while (totalRead < MAX_EVENTS_PER_SESSION) {
+    const rows = (await db.query<RawEventRow>(sql, [sessionId, afterSeq, EVENT_PAGE_SIZE])).rows
     if (rows.length === 0) break
     totalRead += rows.length
     afterSeq = rows[rows.length - 1]!.seq
@@ -397,7 +409,7 @@ export async function loadSessionTurns(db: Db, sessionId: string): Promise<Loade
             ...(typeof p['server'] === 'string' ? { server: p['server'] } : {}),
             ...(typeof p['toolKind'] === 'string' ? { toolKind: p['toolKind'] } : {}),
             ...(typeof p['title'] === 'string' ? { title: p['title'] } : {}),
-            input: typeof p['input'] === 'string' ? p['input'].slice(0, MAX_TOOL_INPUT_CHARS) : '',
+            input: !omitToolPayloads && typeof p['input'] === 'string' ? p['input'].slice(0, MAX_TOOL_INPUT_CHARS) : '',
             output: '',
             result: 'running',
             exitCode: null,
@@ -434,8 +446,10 @@ export async function loadSessionTurns(db: Db, sessionId: string): Promise<Loade
           const callId = typeof p['callId'] === 'string' ? p['callId'] : ''
           const tc = b.toolById.get(callId)
           if (tc) {
-            const txt = extractToolContent(p['content'])
-            if (txt !== '') tc.output = txt.slice(0, MAX_TOOL_OUTPUT_CHARS)
+            if (!omitToolPayloads) {
+              const txt = extractToolContent(p['content'])
+              if (txt !== '') tc.output = txt.slice(0, MAX_TOOL_OUTPUT_CHARS)
+            }
             tc.result = p['result'] === 'failed' ? 'failed' : 'ok'
             tc.exitCode = typeof p['exitCode'] === 'number' ? p['exitCode'] : null
             tc.isError = tc.result === 'failed' || (tc.exitCode !== null && tc.exitCode !== 0)
@@ -557,7 +571,7 @@ export interface SessionOutlineOpts {
 }
 
 export async function sessionOutline(db: Db, s: SessionRow, opts: SessionOutlineOpts = {}): Promise<Record<string, unknown>> {
-  const loaded = await loadSessionTurns(db, s.id)
+  const loaded = await loadSessionTurns(db, s.id, { omitToolPayloads: true })
   const offset = Math.max(0, opts.offsetTurn ?? 0)
   const limit = Math.min(Math.max(1, opts.limit ?? 50), 200)
   const page = loaded.turns.slice(offset, offset + limit)
@@ -657,7 +671,7 @@ function compactToolCall(tc: ExploredToolCall): Record<string, unknown> {
 }
 
 export async function sessionRead(db: Db, s: SessionRow, opts: SessionReadOpts = {}): Promise<Record<string, unknown>> {
-  const loaded = await loadSessionTurns(db, s.id)
+  const loaded = await loadSessionTurns(db, s.id, { omitToolPayloads: opts.callId === undefined && opts.includeTools !== true })
   const charOffset = Math.max(0, opts.charOffset ?? 0)
   const charLimit = Math.min(Math.max(200, opts.charLimit ?? 6_000), 24_000)
 

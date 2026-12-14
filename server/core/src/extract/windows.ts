@@ -18,6 +18,7 @@ export interface WindowRow {
   session_archived?: boolean
 }
 export interface EventRow { id: number; external_id: string; subject_id: string | null; subject_kind: string | null; kind: string; occurred_at: number; received_at: number; actor: string; conversation: string; title: string; text: string }
+type WindowBuildEventRow = Pick<EventRow, 'id' | 'subject_id' | 'subject_kind' | 'kind' | 'occurred_at' | 'received_at'>
 
 export interface WindowOpts { idleMinutes?: number; maxEvents?: number; maxSources?: number; scanEvents?: number }
 const newId = (): string => 'win_' + randomBytes(9).toString('base64url')
@@ -38,11 +39,11 @@ function floorsOf(db: Db): Map<string, number> {
   return m
 }
 
-interface Group { subjectId: string | null; subjectKind: string | null; events: EventRow[] }
+interface Group { subjectId: string | null; subjectKind: string | null; events: WindowBuildEventRow[] }
 
-const isDocEvent = (e: EventRow): boolean => e.kind === 'meeting' || e.kind === 'note'
+const isDocEvent = (e: WindowBuildEventRow): boolean => e.kind === 'meeting' || e.kind === 'note'
 
-function occurredRange(win: readonly EventRow[]): { first: number; last: number } {
+function occurredRange(win: readonly WindowBuildEventRow[]): { first: number; last: number } {
   let first = win[0]!.occurred_at
   let last = win[0]!.occurred_at
   for (let i = 1; i < win.length; i++) {
@@ -54,9 +55,9 @@ function occurredRange(win: readonly EventRow[]): { first: number; last: number 
 }
 
 /** Split one subject's events into windows by idle gap / size; a trailing window stays open until it is idle. */
-function split(events: EventRow[], idleMs: number, maxEvents: number, now: number): { closed: EventRow[][]; openRemainder: number } {
-  const closed: EventRow[][] = []
-  let cur: EventRow[] = []
+function split(events: WindowBuildEventRow[], idleMs: number, maxEvents: number, now: number): { closed: WindowBuildEventRow[][]; openRemainder: number } {
+  const closed: WindowBuildEventRow[][] = []
+  let cur: WindowBuildEventRow[] = []
   let curMaxOccurredAt = 0
   let curDocBatch = true
   const flush = (): void => {
@@ -110,8 +111,8 @@ export async function buildWindows(db: Db, opts: WindowOpts = {}, now = Date.now
     created += await db.tx(async (tx) => {
       await tx.query(`SELECT pg_advisory_xact_lock($1::int, hashtext($2))`, [WINDOW_BUILD_LOCK_NS, s.id])
       // Track watermark per (source_id, subject_id) so closing a window on subject B never skips open events of subject A.
-      const events = (await tx.query<EventRow>(
-        `SELECT e.id, e.external_id, e.subject_id, e.subject_kind, e.kind, e.occurred_at, e.received_at, e.actor, e.conversation, e.title, e.text
+      const events = (await tx.query<WindowBuildEventRow>(
+        `SELECT e.id, e.subject_id, e.subject_kind, e.kind, e.occurred_at, e.received_at
            FROM source_events e
            LEFT JOIN (
              SELECT COALESCE(subject_id, '') AS subject_key, MAX(to_event_id) AS max_id
@@ -143,8 +144,8 @@ export async function buildWindows(db: Db, opts: WindowOpts = {}, now = Date.now
         const { closed, openRemainder } = split(g.events, idleMs, maxEvents, now)
         if (openRemainder > 0) nextFloor = Math.min(nextFloor, Number(g.events[g.events.length - openRemainder]!.id))
         for (const win of closed) {
-          const first = win[0] as EventRow
-          const last = win[win.length - 1] as EventRow
+          const first = win[0] as WindowBuildEventRow
+          const last = win[win.length - 1] as WindowBuildEventRow
           const range = occurredRange(win)
           const reason = g.subjectKind === 'meeting' || win.every((e) => e.kind === 'meeting') ? 'meeting_end' : win.length >= maxEvents ? 'size' : 'idle'
           // Guard NULL subject_id explicitly (standard SQL UNIQUE treats NULL != NULL).
@@ -172,8 +173,8 @@ export async function closePendingTail(db: Db, sourceId: string, now = Date.now(
   const chunkCap = Math.max(1, maxEvents)
   const created = await db.tx(async (tx) => {
     await tx.query(`SELECT pg_advisory_xact_lock($1::int, hashtext($2))`, [WINDOW_BUILD_LOCK_NS, sourceId])
-    const events = (await tx.query<EventRow>(
-      `SELECT e.id, e.external_id, e.subject_id, e.subject_kind, e.kind, e.occurred_at, e.received_at, e.actor, e.conversation, e.title, e.text
+    const events = (await tx.query<WindowBuildEventRow>(
+      `SELECT e.id, e.subject_id, e.subject_kind, e.kind, e.occurred_at, e.received_at
          FROM source_events e
          LEFT JOIN (
            SELECT COALESCE(subject_id, '') AS subject_key, MAX(to_event_id) AS max_id
@@ -195,8 +196,8 @@ export async function closePendingTail(db: Db, sourceId: string, now = Date.now(
     for (const g of groups.values()) {
       for (let i = 0; i < g.events.length; i += chunkCap) {
         const chunk = g.events.slice(i, i + chunkCap)
-        const first = chunk[0] as EventRow
-        const last = chunk[chunk.length - 1] as EventRow
+        const first = chunk[0] as WindowBuildEventRow
+        const last = chunk[chunk.length - 1] as WindowBuildEventRow
         const range = occurredRange(chunk)
         const r = await tx.query(
           `INSERT INTO source_windows(id, source_id, subject_id, subject_kind, from_event_id, to_event_id, event_count, first_occurred_at, last_occurred_at, closed_reason, state, closed_at)

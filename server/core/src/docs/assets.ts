@@ -114,7 +114,7 @@ export interface SavedDocAsset {
 }
 
 export type AssetMirrorEvent =
-  | { kind: 'put'; path: string; sha256: string; data: Buffer }
+  | { kind: 'put'; path: string; sha256: string; data?: Buffer }
   | { kind: 'delete'; path: string }
 
 const assetMirrors = new WeakMap<Db, (ev: AssetMirrorEvent) => Promise<void>>()
@@ -556,7 +556,8 @@ export class DocAssetStore {
           // Zero plaintext persistence of sealed/hidden assets on bot-readable Vault mirror.
           await assetMirrors.get(this.db)?.({ kind: 'delete', path: targetPath })
         } else {
-          await assetMirrors.get(this.db)?.({ kind: 'put', path: targetPath, sha256, data: input.data })
+          // Pass only `(path, sha256)` — blob is already durable on disk, avoiding pinning 25 MiB Buffers in Vault queues.
+          await assetMirrors.get(this.db)?.({ kind: 'put', path: targetPath, sha256 })
         }
       } catch (e) {
         this.log?.warn({ code: 'E_VAULT_ASSET_MIRROR', path: targetPath, error: e instanceof Error ? e.message : String(e) }, 'asset saved in DB; vault disk mirror failed')

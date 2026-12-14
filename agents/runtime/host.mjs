@@ -3,6 +3,16 @@ import { fileURLToPath } from 'node:url'
 import { join, dirname } from 'node:path'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
+import { totalmem } from 'node:os'
+// Prevent libvips (sharp) multi-threaded worker pools and unbounded native caches from spiking RSS / OOMing small servers.
+if (!process.env.VIPS_CONCURRENCY) process.env.VIPS_CONCURRENCY = '1'
+if (!process.env.MALLOC_ARENA_MAX) process.env.MALLOC_ARENA_MAX = '2'
+try {
+  const sharpMod = await import('sharp')
+  const sharpFn = sharpMod?.default ?? sharpMod
+  if (typeof sharpFn?.cache === 'function') sharpFn.cache(false)
+  if (typeof sharpFn?.concurrency === 'function') sharpFn.concurrency(1)
+} catch { /* sharp optional */ }
 import { initProfile, loadLayeredEnv, loadProfileDirectory, resolveProfileDir } from '@deepseek-ai/dsh-app-boot'
 import { runProfile } from '@deepseek-ai/dsh/profile-boot'
 import * as bridge from '@anywhereai/agents'
@@ -394,7 +404,10 @@ if (role === 'agent') {
     isMonitorBot,
     isReporterBot,
     projectBotsByAgentId,
+    lazyWakeNonChief:true,
   })
+  const isAgentLive=sid=>Boolean(typeof sid==='string'&&sid!==''&&ctx.get('agents')?.get?.(sid))
+  const pinnedWorkerSessionIds=new Set()
 
   const setBotApprovalPolicy=(targetAgent,policy)=>{
     if(!targetAgent)return
@@ -675,7 +688,11 @@ if (role === 'agent') {
   // edits a Bot's role or instructions.
   const internalBotUpdateExpiry=new Map()
   const markInternalBotUpdate=botOrId=>{
-    const exp=Date.now()+30_000
+    const now=Date.now()
+    if(internalBotUpdateExpiry.size>64){
+      for(const [k,exp] of internalBotUpdateExpiry){if(exp<now)internalBotUpdateExpiry.delete(k)}
+    }
+    const exp=now+30_000
     const ids=typeof botOrId==='string'?[botOrId]:[botOrId?.id,botOrId?.sessionId]
     for(const id of ids){if(typeof id==='string'&&id!=='')internalBotUpdateExpiry.set(id,exp)}
   }
@@ -742,7 +759,9 @@ if (role === 'agent') {
         monitorToken=provisioned.monitorToken
         monitorMcpConfig={...mcpConfig,headers:{authorization:'Bearer '+monitorToken}}
       }
-      await pinBotTools(provisioned.bot).catch(()=>emit({type:'status',code:'E_DSH_MONITOR_POLICY'}))
+      if(isAgentLive(provisioned.bot?.sessionId??provisioned.bot?.id)){
+        await pinBotTools(provisioned.bot).catch(()=>emit({type:'status',code:'E_DSH_MONITOR_POLICY'}))
+      }
     }
   }
   if(role==='chief'&&process.env.AA_REPORTER_BOT!=='0'){
@@ -760,7 +779,9 @@ if (role === 'agent') {
         reporterToken=provisioned.reporterToken
         reporterMcpConfig={...mcpConfig,headers:{authorization:'Bearer '+reporterToken}}
       }
-      await pinBotTools(provisioned.bot).catch(()=>emit({type:'status',code:'E_DSH_REPORTER_POLICY'}))
+      if(isAgentLive(provisioned.bot?.sessionId??provisioned.bot?.id)){
+        await pinBotTools(provisioned.bot).catch(()=>emit({type:'status',code:'E_DSH_REPORTER_POLICY'}))
+      }
     }
   }
   const toolNames=()=>chiefTools.toolNames
@@ -905,8 +926,10 @@ if (role === 'agent') {
         const regSync=reconcileBotFromRegistry({bot:botForReg,regEntry,provider,isChief:false,baseInstructions:subBase,availableModels:liveCatalogModels})
         if(regSync.changed)Object.assign(botPatch,regSync.patch)
         await applyBotPatch(bot,botPatch)
-        await pinBotTools(bot).catch(()=>emit({type:'status',code:'E_DSH_SUBORDINATE_BOT_TOOLS'}))
-        await syncBotRegistryPermission(bot,regEntry,false)
+        if(isAgentLive(bot.sessionId??bot.id)){
+          await pinBotTools(bot).catch(()=>emit({type:'status',code:'E_DSH_SUBORDINATE_BOT_TOOLS'}))
+          await syncBotRegistryPermission(bot,regEntry,false)
+        }
       }else{
         const botPatch={}
         if(migratedModel!==undefined)botPatch.model=migratedModel
@@ -920,12 +943,13 @@ if (role === 'agent') {
           if(regSync.changed)Object.assign(botPatch,regSync.patch)
         }
         await applyBotPatch(bot,botPatch)
+        const live=isChiefBot||isAgentLive(bot.sessionId??bot.id)
         if(monitor){
-          await pinBotTools(bot).catch(()=>emit({type:'status',code:'E_DSH_MONITOR_POLICY'}))
+          if(live)await pinBotTools(bot).catch(()=>emit({type:'status',code:'E_DSH_MONITOR_POLICY'}))
         }else if(reporter){
-          await pinBotTools(bot).catch(()=>emit({type:'status',code:'E_DSH_REPORTER_POLICY'}))
+          if(live)await pinBotTools(bot).catch(()=>emit({type:'status',code:'E_DSH_REPORTER_POLICY'}))
         }else if(projectBot){
-          await pinBotTools(bot).catch(()=>emit({type:'status',code:'E_DSH_PROJECT_BOT_POLICY'}))
+          if(live)await pinBotTools(bot).catch(()=>emit({type:'status',code:'E_DSH_PROJECT_BOT_POLICY'}))
         }else if(isChiefBot){
           // Ensure Chief keeps `mcp__anywhere__*` and its scoped Chief contract mounted after DS-Bot rotates to a fresh part.
           await pinBotTools(bot).catch(()=>emit({type:'status',code:'E_DSH_CHIEF_TOOLS'}))
@@ -986,8 +1010,129 @@ if (role === 'agent') {
       if(!feedAbort.signal.aborted)await new Promise(r=>setTimeout(r,500))
     }
   }
+  // Lazy Bot hydration guard: because dormant non-Chief Bots are no longer eagerly hydrated in `refresh()` or passive
+  // `open`, intercept `agent/created` (serial hook before first turn) so any Bot activated by DS-Bot (`message_bot`,
+  // rooms, cron, or direct send) immediately receives its scoped policy, MCP tools, and registry permission preset.
+  ctx.on('agent/created',async({agent})=>{
+    const sid=typeof agent?.id==='string'&&agent.id!==''?agent.id:agent?.session?.id
+    if(!sid||pinnedWorkerSessionIds.has(sid)||sid===chiefId||sid===chief?.id)return
+    let bot=latestBotsById.get(sid)
+    if(!bot){
+      for(const b of latestBotsById.values()){
+        if(b?.sessionId===sid||b?.id===sid){bot=b;break}
+      }
+    }
+    if(!bot||deletedBotIds.has(bot.id))return
+    const isChiefTarget=bot.id===chief?.id||bot.name==='Chief'
+    await pinBotTools(bot).catch(()=>undefined)
+    if(!isMonitorBot(bot)&&!isReporterBot(bot)&&!isProjectBot(bot,projectBotsByAgentId)){
+      await syncBotRegistryPermission(bot,findRegistryBot(bot,isChiefTarget),isChiefTarget,agent).catch(()=>undefined)
+    }
+  })
+
+  // Browser idle auto-close & global concurrency cap (full browser functionality preserved: profile & cookies stay on
+  // disk via ds-bot's native close path and transparently re-open on the next browser_* tool call).
+  const activeBrowsers=new Map()
+  let browserSweepTimer=null
+  const browserIdleMs=(()=>{
+    const raw=process.env.AA_BROWSER_IDLE_MS
+    if(raw!==undefined&&raw!==''){
+      const n=Number.parseInt(raw,10)
+      return Number.isFinite(n)&&n>0?Math.max(15_000,n):0
+    }
+    return 180_000
+  })()
+  const maxConcurrentBrowsers=(()=>{
+    const raw=process.env.AA_MAX_BROWSERS
+    if(raw!==undefined&&raw!==''){
+      const n=Number.parseInt(raw,10)
+      return Number.isFinite(n)&&n>0?n:0
+    }
+    if(process.platform==='linux'){
+      let memMb=Math.floor(totalmem()/(1024*1024))
+      for(const p of ['/sys/fs/cgroup/memory.max','/sys/fs/cgroup/memory/memory.limit_in_bytes']){
+        try{const s=readFileSync(p,'utf8').trim();if(s&&s!=='max'){const lm=Math.floor(Number(s)/(1024*1024));if(Number.isFinite(lm)&&lm>=256&&lm<memMb)memMb=lm}}catch{}
+      }
+      return memMb<=3072?1:2
+    }
+    return 2
+  })()
+  const resolveBrowserBotId=exec=>{
+    const sid=exec?.agent?.session?.header?.id??exec?.agent?.session?.id??exec?.agent?.id
+    if(typeof sid!=='string'||sid==='')return undefined
+    if(sid===chief?.id||sid===chief?.sessionId||sid===chiefId)return chief?.id
+    const direct=latestBotsById.get(sid)
+    if(direct?.id)return direct.id
+    for(const held of bindings.values()){
+      if(held?.sessionId===sid&&typeof held.botId==='string'&&held.botId!=='')return held.botId
+    }
+    return undefined
+  }
+  const closeIdleBotBrowser=async(botId)=>{
+    const entry=activeBrowsers.get(botId)
+    if(!entry||entry.inFlight>0||entry.closing)return false
+    entry.closing=true
+    try{
+      const state=await api('state',{locale:'zh'}).catch(()=>undefined)
+      // Never disturb a browser currently held by the user or waiting on a login/captcha handoff.
+      if(state?.browserHolds&&state.browserHolds[botId])return false
+      if(entry.inFlight>0)return false
+      await api('browser-takeover',{botId}).catch(()=>undefined)
+      await api('browser-give-back',{botId}).catch(()=>undefined)
+      activeBrowsers.delete(botId)
+      return true
+    }finally{
+      entry.closing=false
+    }
+  }
+  const scheduleBrowserSweep=()=>{
+    if(browserIdleMs<=0||browserSweepTimer||activeBrowsers.size===0)return
+    browserSweepTimer=setInterval(()=>{
+      if(stopping||activeBrowsers.size===0){
+        clearInterval(browserSweepTimer);browserSweepTimer=null;return
+      }
+      const now=Date.now()
+      for(const [bid,entry] of [...activeBrowsers]){
+        if(entry.inFlight===0&&!entry.closing&&now-entry.lastUsedAt>=browserIdleMs){
+          void closeIdleBotBrowser(bid)
+        }
+      }
+    },Math.min(30_000,Math.max(5_000,Math.floor(browserIdleMs/3))))
+    browserSweepTimer.unref?.()
+  }
+  if(browserCfg.plugin&&(browserIdleMs>0||maxConcurrentBrowsers>0)){
+    ctx.on('tools/execute',async(exec,next)=>{
+      if(typeof exec?.name!=='string'||!exec.name.startsWith('browser_'))return next()
+      const bid=resolveBrowserBotId(exec)
+      if(!bid)return next()
+      let entry=activeBrowsers.get(bid)
+      if(!entry){
+        if(maxConcurrentBrowsers>0&&activeBrowsers.size>=maxConcurrentBrowsers){
+          const candidates=[...activeBrowsers.entries()]
+            .filter(([id,e])=>id!==bid&&e.inFlight===0&&!e.closing)
+            .sort((a,b)=>a[1].lastUsedAt-b[1].lastUsedAt)
+          for(const [victimId] of candidates){
+            if(activeBrowsers.size<maxConcurrentBrowsers)break
+            await closeIdleBotBrowser(victimId).catch(()=>undefined)
+          }
+        }
+        entry={inFlight:0,lastUsedAt:Date.now(),closing:false}
+        activeBrowsers.set(bid,entry)
+      }
+      entry.inFlight+=1
+      entry.lastUsedAt=Date.now()
+      try{
+        return await next()
+      }finally{
+        entry.inFlight=Math.max(0,entry.inFlight-1)
+        entry.lastUsedAt=Date.now()
+        scheduleBrowserSweep()
+      }
+    })
+  }
+
   ctx.on('subagent/start',info=>{const child=ctx.get('agents')?.get?.(info.id),parent=child?.session?.header?.parentSession;if(parent){childParents.set(info.id,parent);emit({type:'subagent-start',id:parent,childId:info.id,runId:info.runId,info})}})
-  ctx.on('subagent/end',info=>{const parent=childParents.get(info.id);if(parent)emit({type:'subagent-end',id:parent,childId:info.id,runId:info.runId,info})})
+  ctx.on('subagent/end',info=>{const parent=childParents.get(info.id);childParents.delete(info.id);if(parent)emit({type:'subagent-end',id:parent,childId:info.id,runId:info.runId,info})})
   process.on('message',async message=>{
     if(message?.type==='vault-observation-result'&&typeof message.requestId==='string'){
       const p=pendingObserve.get(message.requestId)
@@ -998,7 +1143,7 @@ if (role === 'agent') {
       if(message.ok!==false&&Number(message.accepted??0)>0){projectBotsSyncedAt=0;botOrgSyncedAt=0;botRegistrySyncedAt=0;void update()}
       return
     }
-    if(message?.type==='shutdown'){stopping=true;feedAbort.abort();await mcpSync.close().catch(()=>undefined);await app.shutdown.shutdown(0);if(process.connected)process.disconnect();return}
+    if(message?.type==='shutdown'){stopping=true;if(browserSweepTimer){clearInterval(browserSweepTimer);browserSweepTimer=null}feedAbort.abort();await mcpSync.close().catch(()=>undefined);await app.shutdown.shutdown(0);if(process.connected)process.disconnect();return}
     if(message?.type!=='request'||stopping)return
     try{
       let value;const p=message.params??{}
@@ -1039,6 +1184,7 @@ if (role === 'agent') {
             if(wantPlan!==undefined&&workerAgent)setPlanState(ctx,workerAgent,wantPlan)
             const planState=workerAgent?readPlanState(ctx,workerAgent):undefined
             const contextWindow=readSessionContextWindow(workerAgent,targetReporter.model??model)
+            pinnedWorkerSessionIds.add(workerSessionId)
             bindings.set(p.platformSessionId,{sessionId:workerSessionId,botId:targetReporter.id,pinned:true})
             if(!ownSessionIds.includes(p.platformSessionId))ownSessionIds.push(p.platformSessionId)
             value={engineRef:workerSessionId,botId:targetReporter.id,...(planState!==undefined?{planMode:planState.active,modeId:planState.modeId}:{}),...(contextWindow!==undefined?{contextWindow}:{})}
@@ -1071,6 +1217,7 @@ if (role === 'agent') {
             if(wantPlan!==undefined&&workerAgent)setPlanState(ctx,workerAgent,wantPlan)
             const planState=workerAgent?readPlanState(ctx,workerAgent):undefined
             const contextWindow=readSessionContextWindow(workerAgent,workerBot.model??model)
+            pinnedWorkerSessionIds.add(workerSessionId)
             bindings.set(p.platformSessionId,{sessionId:workerSessionId,botId:workerBot.id,pinned:true})
             if(!ownSessionIds.includes(p.platformSessionId))ownSessionIds.push(p.platformSessionId)
             value={engineRef:workerSessionId,botId:workerBot.id,...(planState!==undefined?{planMode:planState.active,modeId:planState.modeId}:{}),...(contextWindow!==undefined?{contextWindow}:{})}
@@ -1085,27 +1232,35 @@ if (role === 'agent') {
         const sessionId=bot.sessionId??bot.id
         bindings.set(p.platformSessionId,{sessionId,botId:bot.id,...(typeof bot.role==='string'?{botRole:bot.role}:{}),...(typeof bot.brief==='string'?{botBrief:bot.brief}:{}),...(typeof bot.name==='string'?{botName:bot.name}:{}),...(typeof bot.instructions==='string'&&bot.instructions.includes('职责：项目管家')?{isProjectBotHint:true}:{})})
         if(!ownSessionIds.includes(p.platformSessionId))ownSessionIds.push(p.platformSessionId)
-        // A Bot bound to a platform session must have the platform tools, even when the Bind happens in
-        // a later host process (idempotent for the Chief and for a Bot created by `bot.create`).
-        const mounted=await pinBotTools(bot)
+        const isChiefOpen=bot.id===chief.id||bot.name==='Chief'
         const lockPermissions=isPolicyLockedBot(bot,bindings.get(p.platformSessionId))
-        const agent=mounted?.agent??(await resolveLiveAgent(ctx,sessionId).catch(()=>undefined))
-        const running=Boolean(
-          (typeof agent?.isRunning==='function'?agent.isRunning():undefined)
-          ??(typeof agent?.state==='function'?agent.state()==='running':undefined)
-          ??agent?.running,
-        )
-        if(agent&&hasModeIntent(p)){
-          const applied=applyDshMode(ctx,agent,p,{lockPermissions})
-          const appliedPerm=applied?permissionModeForDshPreset(applied.modeId):undefined
-          if(!lockPermissions&&appliedPerm)lastAppliedRegistryPermission.set(bot.id===chief.id||bot.name==='Chief'?'chief':bot.id,appliedPerm)
-        }else if(agent&&!lockPermissions){
-          const isChiefOpen=bot.id===chief.id||bot.name==='Chief'
-          await syncBotRegistryPermission(bot,findRegistryBot(bot,isChiefOpen),isChiefOpen,agent)
+        // Lazy hydration: passive `open`/`bind` of a dormant non-Chief Bot (e.g. startup eagerResume) binds its
+        // routing without decompressing its entire `.zstd` history into RAM; `agent/created` and `send` pin tools
+        // and policies synchronously before its first actual turn.
+        if(!isChiefOpen&&!hasModeIntent(p)&&!isAgentLive(sessionId)){
+          const contextWindow=lookupContextWindow(bot.model??p.model??model)
+          value={engineRef:sessionId,botId:bot.id,...(contextWindow!==undefined?{contextWindow}:{})};botRegistrySyncedAt=0;void update()
+        }else{
+          // A Bot bound to a platform session must have the platform tools, even when the Bind happens in
+          // a later host process (idempotent for the Chief and for a Bot created by `bot.create`).
+          const mounted=await pinBotTools(bot)
+          const agent=mounted?.agent??(await resolveLiveAgent(ctx,sessionId).catch(()=>undefined))
+          const running=Boolean(
+            (typeof agent?.isRunning==='function'?agent.isRunning():undefined)
+            ??(typeof agent?.state==='function'?agent.state()==='running':undefined)
+            ??agent?.running,
+          )
+          if(agent&&hasModeIntent(p)){
+            const applied=applyDshMode(ctx,agent,p,{lockPermissions})
+            const appliedPerm=applied?permissionModeForDshPreset(applied.modeId):undefined
+            if(!lockPermissions&&appliedPerm)lastAppliedRegistryPermission.set(isChiefOpen?'chief':bot.id,appliedPerm)
+          }else if(agent&&!lockPermissions){
+            await syncBotRegistryPermission(bot,findRegistryBot(bot,isChiefOpen),isChiefOpen,agent)
+          }
+          const modeState=agent?readDshModeState(ctx,agent,{lockPermissions}):undefined
+          const contextWindow=readSessionContextWindow(agent,bot.model??p.model??model)
+          value={engineRef:sessionId,botId:bot.id,...(running?{running:true}:{}),...(modeState!==undefined?{planMode:modeState.active,modeId:modeState.modeId}:{}),...(contextWindow!==undefined?{contextWindow}:{})};botRegistrySyncedAt=0;void update()
         }
-        const modeState=agent?readDshModeState(ctx,agent,{lockPermissions}):undefined
-        const contextWindow=readSessionContextWindow(agent,bot.model??p.model??model)
-        value={engineRef:sessionId,botId:bot.id,...(running?{running:true}:{}),...(modeState!==undefined?{planMode:modeState.active,modeId:modeState.modeId}:{}),...(contextWindow!==undefined?{contextWindow}:{})};botRegistrySyncedAt=0;void update()
         }
       }else if(message.method==='models'){
         // Catalog for the UI: every model the provider advertises (with real live reasoning effort levels from
@@ -1181,6 +1336,11 @@ if (role === 'agent') {
         customBotMcpConfigs.delete(agentId)
         createdBotMetaById.delete(agentId)
         latestBotsById.delete(agentId)
+        vaultConfigured.delete(agentId)
+        lastAppliedBotPatchSig.delete(agentId)
+        lastAppliedRegistryPermission.delete(agentId)
+        internalBotUpdateExpiry.delete(agentId)
+        activeBrowsers.delete(agentId)
         await mcpSync.unmountBot(agentId).catch(()=>undefined)
         void update()
         value={deleted:true}
@@ -1373,7 +1533,10 @@ if (role === 'agent') {
           // A pinned worker binding: archive THIS native session (stopping its window work) and keep a closed
           // tombstone. The monitor Bot's permanent conversation is never stopped.
           if(held.closed!==true){
-            await closePinnedWorkerSession({held,workspaceRegistry:ctx.get('workspaceRegistry'),controller:ctx.get('sessionController')})
+            await closePinnedWorkerSession({held,workspaceRegistry:ctx.get('workspaceRegistry'),controller:ctx.get('sessionController'),agents:ctx.get('agents'),rootCtx:ctx})
+            pinnedWorkerSessionIds.delete(held.sessionId)
+            const ownIdx=ownSessionIds.indexOf(p.platformSessionId)
+            if(ownIdx>=0)ownSessionIds.splice(ownIdx,1)
             rememberClosedBinding(bindings,p.platformSessionId,held)
           }
           value={archived:true,closed:true}
@@ -1442,7 +1605,7 @@ if (role === 'agent') {
   })
   bootStage='first-refresh'
   void feed();const initialState=await refresh()
-  const shutdown=()=>{feedAbort.abort();void mcpSync.close().catch(()=>undefined).finally(()=>void app.shutdown.shutdown(0))}
+  const shutdown=()=>{if(browserSweepTimer){clearInterval(browserSweepTimer);browserSweepTimer=null}feedAbort.abort();void mcpSync.close().catch(()=>undefined).finally(()=>void app.shutdown.shutdown(0))}
   process.once('disconnect',shutdown);process.once('SIGTERM',shutdown)
   // Bots beyond the Chief are advertised here as well as in every `runtime-state`, so a restarted device
   // node can declare them from the boot handshake (DS-Bot keeps them in its own state).

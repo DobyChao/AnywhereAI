@@ -507,6 +507,68 @@ export function isRelevantLocalStoreWatchFile(filename: string | null | undefine
   return name.includes('conversation_summaries.db') || name.includes('state_') || name.endsWith('.jsonl')
 }
 
+const DEFAULT_EVENT_COALESCE_MS = (() => {
+  const raw = process.env.AA_EVENT_COALESCE_MS
+  if (raw !== undefined && raw !== '') {
+    const n = Number.parseInt(raw, 10)
+    return Number.isFinite(n) && n >= 0 ? Math.min(n, 500) : 50
+  }
+  return 50
+})()
+const MAX_COALESCED_DELTA_CHARS = 8_192
+
+function isMergeableStreamDelta(d: SessionEventDraft): boolean {
+  if (d.kind === 'text_delta' || d.kind === 'tool_call_input_delta') return true
+  if (d.kind === 'reasoning') {
+    const c = (d as { content?: { kind?: string; text?: unknown } }).content
+    return c?.kind === 'text' && typeof c.text === 'string'
+  }
+  if (d.kind === 'tool_call_progress') {
+    const x = d as { outputDelta?: unknown; output?: unknown }
+    return typeof x.outputDelta === 'string' && x.output === undefined
+  }
+  return false
+}
+
+function tryMergeStreamDelta(prev: SessionEventDraft, next: SessionEventDraft): SessionEventDraft | null {
+  if (prev.sessionId !== next.sessionId || prev.kind !== next.kind) return null
+  if (prev.agentPath.length !== next.agentPath.length) return null
+  for (let i = 0; i < prev.agentPath.length; i += 1) {
+    if (prev.agentPath[i] !== next.agentPath[i]) return null
+  }
+  if (prev.kind === 'text_delta' && next.kind === 'text_delta') {
+    if (prev.messageId !== next.messageId || prev.phase !== next.phase) return null
+    if (prev.text.length + next.text.length > MAX_COALESCED_DELTA_CHARS) return null
+    return { ...prev, text: prev.text + next.text, receivedAt: next.receivedAt }
+  }
+  if (prev.kind === 'reasoning' && next.kind === 'reasoning') {
+    if (prev.messageId !== next.messageId) return null
+    if (prev.content.kind !== 'text' || next.content.kind !== 'text') return null
+    if (prev.content.text.length + next.content.text.length > MAX_COALESCED_DELTA_CHARS) return null
+    return { ...prev, content: { ...prev.content, text: prev.content.text + next.content.text }, receivedAt: next.receivedAt }
+  }
+  if (prev.kind === 'tool_call_input_delta' && next.kind === 'tool_call_input_delta') {
+    if (prev.callId !== next.callId) return null
+    if (prev.delta.length + next.delta.length > MAX_COALESCED_DELTA_CHARS) return null
+    return { ...prev, delta: prev.delta + next.delta, receivedAt: next.receivedAt }
+  }
+  if (prev.kind === 'tool_call_progress' && next.kind === 'tool_call_progress') {
+    if (prev.callId !== next.callId || prev.output !== undefined || next.output !== undefined) return null
+    if (typeof prev.outputDelta !== 'string' || typeof next.outputDelta !== 'string') return null
+    if (prev.outputDelta.length + next.outputDelta.length > MAX_COALESCED_DELTA_CHARS) return null
+    return { ...prev, outputDelta: prev.outputDelta + next.outputDelta, receivedAt: next.receivedAt }
+  }
+  return null
+}
+
+function deltaPayloadChars(d: SessionEventDraft): number {
+  if (d.kind === 'text_delta') return d.text.length
+  if (d.kind === 'reasoning' && d.content.kind === 'text') return d.content.text.length
+  if (d.kind === 'tool_call_input_delta') return d.delta.length
+  if (d.kind === 'tool_call_progress' && typeof d.outputDelta === 'string') return d.outputDelta.length
+  return 0
+}
+
 export class DeviceNode {
   readonly link: HubLink
   readonly leases: LeaseStore
@@ -515,6 +577,7 @@ export class DeviceNode {
   readonly digest: DigestLedger
   private readonly o: DeviceNodeOptions
   private readonly recs = new Map<string, Rec>()
+  private readonly deltaCoalescer = new Map<string, { draft?: SessionEventDraft; timer?: NodeJS.Timeout }>()
   /** Last discovered metadata keyed by `dev:<agentId>:<engineRef>` so first-touch auto-adoption keeps cwd/title/model. */
   private readonly discoveredMetaCache = new Map<string, SessionMeta>()
   private revision = 1
@@ -564,6 +627,8 @@ export class DeviceNode {
   private workspace: z.infer<typeof WorkspaceState>
   /** `node.agent.catalog` results, cached 60 s (a CLI catalogue probe can start a process). */
   private readonly catalogCache = new Map<string, { at: number; catalog: AgentCatalog }>()
+  /** Last non-empty catalogue per agent (cleared on sign-out / cache clear) so a transient refresh timeout never wipes models to `[]`. */
+  private readonly lastGoodCatalog = new Map<string, AgentCatalog>()
   /** In-flight `agentCatalog` probes keyed by agentId so background enrichment and on-demand RPCs share one probe. */
   private readonly catalogInFlight = new Map<string, Promise<AgentCatalog>>()
   /** Per-agent monotonic generation counter so a slow catalog probe never overwrites a newer `bypassCache` result. */
@@ -1022,7 +1087,7 @@ export class DeviceNode {
    * options). The current model/effort is the last value an adapter actually applied (a runtime fact), else the
    * catalogue's own default.
    */
-  async agentCatalog(agentId: string, opts: { bypassCache?: boolean } = {}): Promise<AgentCatalog> {
+  async agentCatalog(agentId: string, opts: { bypassCache?: boolean; timeoutMs?: number } = {}): Promise<AgentCatalog> {
     const cached = this.catalogCache.get(agentId)
     const ttlMs = cached !== undefined && cached.catalog.models.length === 0 ? 5_000 : 60_000
     if (!opts.bypassCache && cached !== undefined && Date.now() - cached.at < ttlMs) return cached.catalog
@@ -1034,12 +1099,21 @@ export class DeviceNode {
     const gen = (this.catalogGen.get(agentId) ?? 0) + 1
     this.catalogGen.set(agentId, gen)
     const epoch = this.startEpoch
+    const staleGood = !opts.bypassCache
+      ? (cached !== undefined && cached.catalog.models.length > 0 ? cached.catalog : this.lastGoodCatalog.get(agentId))
+      : undefined
+    const timeoutMs = opts.timeoutMs ?? 25_000
     const run = (async (): Promise<AgentCatalog> => {
       // A catalogue probe may start a CLI; never let it delay hello or a request indefinitely (the UI degrades instead).
       let timer: NodeJS.Timeout | undefined
+      let timedOut = false
+      let failed = false
       const degraded: CatalogInfo = { models: [], canSwitch: false, source: 'static' }
       // Cold start may spawn the engine (codex app-server, agy acp disposable probe, or a gateway wrapper), so 25 s.
-      const timeout = new Promise<CatalogInfo>((resolve) => { timer = setTimeout(() => { resolve(degraded) }, 25_000); timer.unref() })
+      const timeout = new Promise<CatalogInfo>((resolve) => {
+        timer = setTimeout(() => { timedOut = true; resolve(degraded) }, timeoutMs)
+        timer.unref()
+      })
       let info: CatalogInfo
       try {
         const probe = a.adapter.catalog !== undefined
@@ -1047,9 +1121,24 @@ export class DeviceNode {
           : a.adapter.listModels().then((models): CatalogInfo => ({ models, canSwitch: true, source: 'static' }))
         info = await Promise.race([probe, timeout])
       } catch {
+        failed = true
         info = degraded
       } finally {
         clearTimeout(timer)
+      }
+      // Preserve the last known non-empty catalogue if a refresh probe transiently times out or throws.
+      if (info.models.length === 0 && staleGood !== undefined && (timedOut || failed)) {
+        const applied = this.applied.get(agentId)
+        const preserved: AgentCatalog = {
+          ...staleGood,
+          ...(applied?.model ? { model: applied.model } : {}),
+          ...(applied?.effort ? { effort: applied.effort } : {}),
+        }
+        if (this.catalogGen.get(agentId) === gen && !this.stopped && this.startEpoch === epoch) {
+          // Hold a brief 10 s grace window before allowing the next background refresh attempt.
+          this.catalogCache.set(agentId, { at: Date.now() - 50_000, catalog: preserved })
+        }
+        return preserved
       }
       const applied = this.applied.get(agentId)
       const model = applied?.model ?? info.model
@@ -1078,6 +1167,7 @@ export class DeviceNode {
         this.catalogCache.set(agentId, { at: Date.now(), catalog })
         // Self-heal agents that booted as `needs_login` once the user authenticates their CLI and a live catalog succeeds.
         if (catalog.models.length > 0) {
+          this.lastGoodCatalog.set(agentId, catalog)
           if (!this.markAgentReady(agentId, catalog.model ?? catalog.models[0]?.id)) {
             this.syncAgentCapabilities(agentId, { model: catalog.model ?? catalog.models[0]?.id })
           }
@@ -1227,6 +1317,7 @@ export class DeviceNode {
 
   private clearAgentCaches(agentId: string): void {
     this.catalogCache.delete(agentId)
+    this.lastGoodCatalog.delete(agentId)
     for (const k of this.commandsCache.keys()) {
       if (k.startsWith(`${agentId}\u0000`)) this.commandsCache.delete(k)
     }
@@ -2896,6 +2987,7 @@ export class DeviceNode {
       }
     }
     if (activeCloseTasks.length > 0) await Promise.allSettled(activeCloseTasks)
+    this.flushAllCoalescedDeltas()
     if (hadActive && this.link.state() === 'online' && this.link.outbox.size() > 0) {
       await Promise.race([
         this.link.flush().catch(() => undefined),
@@ -3605,7 +3697,79 @@ export class DeviceNode {
   }
   private agent(id: string): AgentEntry { const a = this.o.agents.find((x) => x.id === id); if (a === undefined) throw new ProtocolError('E_NO_AGENT', 'unknown agent', { agentId: id } as never); return a }
 
-  private nodeEvent(r: Rec, body: { kind: string; [k: string]: unknown }): void { this.link.emit(r.node.emit(body)) }
+  private flushCoalescedDelta(sessionId: string): void {
+    const slot = this.deltaCoalescer.get(sessionId)
+    if (!slot) return
+    if (slot.timer) clearTimeout(slot.timer)
+    this.deltaCoalescer.delete(sessionId)
+    if (slot.draft) this.link.emit(slot.draft)
+  }
+
+  private flushAllCoalescedDeltas(): void {
+    for (const sid of [...this.deltaCoalescer.keys()]) this.flushCoalescedDelta(sid)
+  }
+
+  private armDeltaSlot(sessionId: string, slot: { draft?: SessionEventDraft; timer?: NodeJS.Timeout }): void {
+    slot.timer = setTimeout(() => {
+      slot.timer = undefined
+      if (this.deltaCoalescer.get(sessionId) !== slot) return
+      if (slot.draft) {
+        const ready = slot.draft
+        slot.draft = undefined
+        this.link.emit(ready)
+        this.armDeltaSlot(sessionId, slot)
+      } else {
+        this.deltaCoalescer.delete(sessionId)
+      }
+    }, DEFAULT_EVENT_COALESCE_MS)
+    slot.timer.unref?.()
+  }
+
+  /**
+   * Leading-edge adjacent stream-delta coalescing (`reasoning`, `text_delta`, `tool_call_input_delta`,
+   * `tool_call_progress` delta). First token goes out immediately (0ms latency); subsequent tokens arriving
+   * within `DEFAULT_EVENT_COALESCE_MS` merge into one durable draft, and any barrier event flushes synchronously
+   * first so ordering is strictly preserved while cutting outbox I/O and Postgres `session_events` rows by ~10x.
+   */
+  private emitToLink(d: SessionEventDraft): void {
+    if (DEFAULT_EVENT_COALESCE_MS <= 0 || !isMergeableStreamDelta(d)) {
+      this.flushCoalescedDelta(d.sessionId)
+      this.link.emit(d)
+      return
+    }
+    let slot = this.deltaCoalescer.get(d.sessionId)
+    if (!slot) {
+      slot = {}
+      this.deltaCoalescer.set(d.sessionId, slot)
+      this.link.emit(d)
+      this.armDeltaSlot(d.sessionId, slot)
+      return
+    }
+    if (!slot.draft) {
+      slot.draft = d
+      if (deltaPayloadChars(d) >= MAX_COALESCED_DELTA_CHARS) {
+        const ready = slot.draft
+        slot.draft = undefined
+        this.link.emit(ready)
+      }
+      return
+    }
+    const merged = tryMergeStreamDelta(slot.draft, d)
+    if (merged !== null) {
+      slot.draft = merged
+      if (deltaPayloadChars(merged) >= MAX_COALESCED_DELTA_CHARS) {
+        const ready = slot.draft
+        slot.draft = undefined
+        this.link.emit(ready)
+      }
+      return
+    }
+    const prev = slot.draft
+    slot.draft = d
+    this.link.emit(prev)
+  }
+
+  private nodeEvent(r: Rec, body: { kind: string; [k: string]: unknown }): void { this.emitToLink(r.node.emit(body)) }
   private setState(r: Rec, state: SessionMeta['state'], workingMode?: SessionMeta['workingMode']): void {
     const nextMode = state === 'archived' ? undefined : workingMode
     if (r.meta.state === state && r.meta.workingMode === nextMode) return
@@ -3984,7 +4148,7 @@ export class DeviceNode {
         d = { ...d, input: stripContextEnvelopePrefix(d.input) }
       }
     }
-    this.link.emit(d)
+    this.emitToLink(d)
     if (d.kind === 'user_message' && nativeQuestionReply(d.input)) return
     // Read the just-finished turn BEFORE the digest capture clears it (engine-model title fallback).
     if (d.kind === 'turn_ended') this.maybeGenerateTitle(r)
@@ -4424,6 +4588,7 @@ export class DeviceNode {
       if (result.deleted !== true) throw new ProtocolError('E_INTERNAL', 'the runtime did not delete the bot', { agentId: p.agentId } as never)
       const index = this.o.agents.indexOf(agent)
       if (index >= 0) this.o.agents.splice(index, 1)
+      try { (agent.adapter as { detach?: () => void }).detach?.() } catch { /* best effort */ }
       this.clearAgentCaches(p.agentId)
       await this.refreshAgents({ incremental: true })
       // Publish the removal before answering: a hub that receives this reply may immediately re-list agents.
@@ -5020,12 +5185,14 @@ export class DeviceNode {
           const statusMap = new Map<string, { name: string; status: string; error?: string; toolCount?: number }>()
           let isolated = true
           let liveVerified = false
+          let liveMcpProbed = false
           const failureReasons: string[] = []
 
           if (typeof s.inspectCapabilities === 'function') {
             try {
               const snap = await s.inspectCapabilities()
               liveVerified = snap.liveVerified
+              liveMcpProbed = snap.liveMcpProbed === true
               isolated = snap.isolated
               mountedHub = snap.mountedTools.map((t) => stripPrefix(t, 'mcp__anywhere__'))
               mountedMem = snap.mountedMemoryTools.map((t) => stripPrefix(t, 'mcp__anywhere-memory__'))
@@ -5059,7 +5226,9 @@ export class DeviceNode {
 
           // Live stateless MCP probe with THIS Bot's bearer token catches mid-session token revocation or
           // server-side tool reduction even if the long-lived CLI child process still caches startup tool lists.
-          if (liveVerified && failureReasons.length === 0) {
+          // Skip duplicating the exact same HTTP probe when `s.inspectCapabilities()` already performed it
+          // for this turn (e.g. isolated ACP sessions).
+          if (liveVerified && !liveMcpProbed && failureReasons.length === 0) {
             const [hubProbe, memProbe] = await Promise.all([
               probeLiveMcpServerTools(rt.mcpUrl, rt.botToken),
               probeLiveMcpServerTools(rt.memoryMcpUrl, rt.botToken),
@@ -5455,8 +5624,12 @@ export class DeviceNode {
         this.clearQueueFlushTimer(p.sessionId)
         for (const q of [...r.queue.all()]) r.queue.withdraw(q.inputId)
         await this.terminals.closeSession(p.sessionId)
+        this.flushCoalescedDelta(p.sessionId)
         r.gate.dispose()
-        r.off?.(); await r.session?.close(); r.session = undefined
+        r.off?.(); r.off = undefined; await r.session?.close(); r.session = undefined
+        r.displayInputs?.clear()
+        r.botRuntime = undefined
+        r.capture = undefined
         await this.attachments.cleanupSession(p.sessionId).catch(() => undefined)
         this.leases.releaseBySession(r.meta.id)
         r.meta.writes = false

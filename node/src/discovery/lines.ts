@@ -6,24 +6,64 @@ export interface JsonlWindow { head: unknown[]; tail: unknown[]; skipped: number
 
 const MAX_ZST_READ_BYTES = 24 * 1024 * 1024
 
+function readTailSync(file: string, maxBytes: number): { text: string; truncated: boolean } {
+  const fd = openSync(file, 'r')
+  try {
+    const size = fstatSync(fd).size
+    if (size <= 0) return { text: '', truncated: false }
+    const truncated = size > maxBytes
+    const len = truncated ? maxBytes : size
+    const start = truncated ? size - len : 0
+    const buf = Buffer.allocUnsafe(len)
+    let offset = 0
+    while (offset < len) {
+      const n = readSync(fd, buf, offset, len - offset, start + offset)
+      if (n <= 0) break
+      offset += n
+    }
+    return { text: buf.subarray(0, offset).toString('utf8'), truncated }
+  } finally {
+    closeSync(fd)
+  }
+}
+
 /** Read a plain UTF-8 text file or a `.zst` zstd-compressed file into a bounded UTF-8 string. */
 export function readPossiblyZstText(file: string, maxBytes = MAX_ZST_READ_BYTES): { text: string; truncated: boolean } {
   if (file.toLowerCase().endsWith('.zst')) {
-    const zstdDecompress = (zlib as unknown as { zstdDecompressSync?: (buf: Buffer) => Buffer }).zstdDecompressSync
+    const zstdDecompress = (zlib as unknown as {
+      zstdDecompressSync?: (buf: Buffer, opts?: { maxOutputLength?: number }) => Buffer
+    }).zstdDecompressSync
     if (typeof zstdDecompress !== 'function') return { text: '', truncated: false }
-    const compressed = readFileSync(file)
-    if (compressed.length > maxBytes) return { text: '', truncated: true }
-    const decompressed = zstdDecompress(compressed)
+    const fd = openSync(file, 'r')
+    let compressed: Buffer
+    try {
+      const size = fstatSync(fd).size
+      if (size > maxBytes) return { text: '', truncated: true }
+      compressed = Buffer.allocUnsafe(size)
+      let offset = 0
+      while (offset < size) {
+        const n = readSync(fd, compressed, offset, size - offset, offset)
+        if (n <= 0) break
+        offset += n
+      }
+      if (offset < size) compressed = compressed.subarray(0, offset)
+    } finally {
+      closeSync(fd)
+    }
+    // Cap decompressed allocation to avoid OOM on high-ratio zstd logs (e.g. repeated event storms).
+    const hardOutputCap = Math.max(maxBytes * 2, 32 * 1024 * 1024)
+    let decompressed: Buffer
+    try {
+      decompressed = zstdDecompress(compressed, { maxOutputLength: hardOutputCap })
+    } catch {
+      return { text: '', truncated: true }
+    }
     if (decompressed.length <= maxBytes) {
       return { text: decompressed.toString('utf8'), truncated: false }
     }
     return { text: decompressed.subarray(decompressed.length - maxBytes).toString('utf8'), truncated: true }
   }
-  const buf = readFileSync(file)
-  if (buf.length <= maxBytes) {
-    return { text: buf.toString('utf8'), truncated: false }
-  }
-  return { text: buf.subarray(buf.length - maxBytes).toString('utf8'), truncated: true }
+  return readTailSync(file, maxBytes)
 }
 
 function readRange(fd: number, start: number, length: number): string {

@@ -5,11 +5,12 @@
  */
 import EmbeddedPostgres from 'embedded-postgres'
 import { spawn, spawnSync } from 'node:child_process'
+import { readFileSync } from 'node:fs'
 import { chmod, mkdtemp, open, rm, mkdir, readFile, stat, writeFile } from 'node:fs/promises'
 import { randomBytes } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { createServer } from 'node:net'
-import { tmpdir } from 'node:os'
+import { tmpdir, totalmem } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { writeFileAtomic } from '../util/atomic.ts'
@@ -228,8 +229,46 @@ export async function startEmbedded(opts: StartEmbeddedOptions = {}): Promise<Em
     }
     if (password.length < 16) throw new Error('invalid persistent embedded PG password file')
   } else password = randomBytes(32).toString('base64url')
-  // Scratch tests trade durability for speed. Persistent deployments retain PostgreSQL's fsync/WAL guarantees.
-  const tuning = persistent ? ['-c', 'max_connections=30', '-c', 'shared_buffers=64MB'] : ['-c', 'fsync=off', '-c', 'synchronous_commit=off', '-c', 'full_page_writes=off', '-c', 'max_connections=100']
+  // Scratch tests trade durability for speed. Persistent deployments retain PostgreSQL's fsync/WAL guarantees
+  // while adapting PG memory parameters to host/cgroup RAM so autovacuum/parallel workers never OOM small servers.
+  const persistentTuning = (): string[] => {
+    let memMb = Math.floor(totalmem() / (1024 * 1024))
+    if (process.platform === 'linux') {
+      for (const p of ['/sys/fs/cgroup/memory.max', '/sys/fs/cgroup/memory/memory.limit_in_bytes']) {
+        try {
+          const raw = readFileSync(p, 'utf8').trim()
+          if (raw && raw !== 'max') {
+            const limMb = Math.floor(Number(raw) / (1024 * 1024))
+            if (Number.isFinite(limMb) && limMb >= 256 && limMb < memMb) memMb = limMb
+          }
+        } catch { /* cgroup file absent */ }
+      }
+    }
+    const lowRam = memMb <= 2600
+    const midRam = !lowRam && memMb <= 4600
+    const maxConn = process.env.AA_PG_MAX_CONNECTIONS || (lowRam ? '20' : midRam ? '25' : '30')
+    const sharedBuffers = process.env.AA_PG_SHARED_BUFFERS || (lowRam ? '32MB' : '64MB')
+    const workMem = process.env.AA_PG_WORK_MEM || (lowRam ? '2MB' : midRam ? '3MB' : '4MB')
+    const maintWorkMem = process.env.AA_PG_MAINTENANCE_WORK_MEM || (lowRam ? '16MB' : midRam ? '32MB' : '48MB')
+    const autovacWorkers = process.env.AA_PG_AUTOVACUUM_MAX_WORKERS || (lowRam ? '1' : '2')
+    const parallelWorkers = process.env.AA_PG_MAX_PARALLEL_WORKERS || (lowRam ? '0' : midRam ? '1' : '2')
+    const tempBuffers = process.env.AA_PG_TEMP_BUFFERS || (lowRam ? '2MB' : '4MB')
+    const walBuffers = process.env.AA_PG_WAL_BUFFERS || (lowRam ? '2MB' : '4MB')
+    const maxWalSize = process.env.AA_PG_MAX_WAL_SIZE || (lowRam ? '256MB' : '512MB')
+    return [
+      '-c', `max_connections=${maxConn}`,
+      '-c', `shared_buffers=${sharedBuffers}`,
+      '-c', `work_mem=${workMem}`,
+      '-c', `maintenance_work_mem=${maintWorkMem}`,
+      '-c', `autovacuum_max_workers=${autovacWorkers}`,
+      '-c', `max_parallel_workers=${parallelWorkers}`,
+      '-c', `max_parallel_workers_per_gather=${parallelWorkers}`,
+      '-c', `temp_buffers=${tempBuffers}`,
+      '-c', `wal_buffers=${walBuffers}`,
+      '-c', `max_wal_size=${maxWalSize}`,
+    ]
+  }
+  const tuning = persistent ? persistentTuning() : ['-c', 'fsync=off', '-c', 'synchronous_commit=off', '-c', 'full_page_writes=off', '-c', 'max_connections=100']
   const postgresFlags = ['-c', 'listen_addresses=127.0.0.1', ...tuning]
   let bootLog = ''
   let captureBootLog = true

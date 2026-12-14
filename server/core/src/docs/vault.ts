@@ -282,7 +282,9 @@ export class MarkdownVault {
       if(this.closing)return
       const file=this.assetFile(ev.path)
       if(ev.kind==='put'&&!isSealedPath(ev.path)){
-        const stamp=await this.atomicBytes(file,ev.data)
+        const data=ev.data ?? (this.assetStore ? await readFile(this.assetStore.blobPath(ev.sha256)) : undefined)
+        if(!data)return
+        const stamp=await this.atomicBytes(file,data)
         this.assetStamps.set(ev.path,stamp)
       }else{
         await unlink(file).catch(()=>{})

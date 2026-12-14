@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import type { SessionEventDraft } from '@anywhereai/protocol'
 import {
+  DEFAULT_LIVE_MCP_PROBE_TIMEOUT_MS,
   buildScrubbedBotEnv,
   checkBotCommandSensitivePaths,
   checkBotSensitiveHostPath,
@@ -262,6 +263,65 @@ test('probeLiveMcpServerTools reports tool list on 200 and surfaces 401 token re
   assert.equal(revoked.ok, false)
   assert.equal(revoked.status, 401)
   assert.ok(revoked.error?.includes('E_TOKEN_REVOKED'))
+})
+
+test('probeLiveMcpServerTools defaults to 10 s, retries transient timeout/503 once, and never retries 401', async () => {
+  assert.ok(DEFAULT_LIVE_MCP_PROBE_TIMEOUT_MS >= 10_000)
+
+  let transientAttempts = 0
+  const retryFetch = (async () => {
+    transientAttempts++
+    if (transientAttempts === 1) {
+      throw new DOMException('The operation was aborted due to timeout', 'TimeoutError')
+    }
+    return new Response(
+      JSON.stringify({ jsonrpc: '2.0', id: 1, result: { tools: [{ name: 'agent_list' }] } }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    )
+  }) as unknown as typeof fetch
+
+  const recovered = await probeLiveMcpServerTools('http://127.0.0.1:4310/mcp', 'valid_tok', {
+    fetchImpl: retryFetch,
+    retryDelayMs: 5,
+  })
+  assert.equal(recovered.ok, true)
+  assert.deepEqual(recovered.tools, ['agent_list'])
+  assert.equal(transientAttempts, 2)
+
+  let fiveOhThreeAttempts = 0
+  const fiveOhThreeFetch = (async () => {
+    fiveOhThreeAttempts++
+    if (fiveOhThreeAttempts === 1) return new Response('bad gateway', { status: 502 })
+    return new Response(
+      JSON.stringify({ jsonrpc: '2.0', id: 1, result: { tools: [{ name: 'memory_read' }] } }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    )
+  }) as unknown as typeof fetch
+
+  const recovered502 = await probeLiveMcpServerTools('http://127.0.0.1:4310/mcp', 'valid_tok', {
+    fetchImpl: fiveOhThreeFetch,
+    retryDelayMs: 5,
+  })
+  assert.equal(recovered502.ok, true)
+  assert.deepEqual(recovered502.tools, ['memory_read'])
+  assert.equal(fiveOhThreeAttempts, 2)
+
+  let authAttempts = 0
+  const authFailFetch = (async () => {
+    authAttempts++
+    return new Response(
+      JSON.stringify({ error: { code: 'E_TOKEN_REVOKED', message: 'revoked' } }),
+      { status: 401, headers: { 'content-type': 'application/json' } },
+    )
+  }) as unknown as typeof fetch
+
+  const denied = await probeLiveMcpServerTools('http://127.0.0.1:4310/mcp', 'bad_tok', {
+    fetchImpl: authFailFetch,
+    retryDelayMs: 5,
+  })
+  assert.equal(denied.ok, false)
+  assert.equal(denied.status, 401)
+  assert.equal(authAttempts, 1, '401 auth rejections must never be retried')
 })
 
 test('isAllowedAcpBotMcpTool strictly allows authorized ACP MCP tools and blocks all host built-ins and personal MCPs', () => {
@@ -1975,5 +2035,132 @@ rl.on('line', (line) => {
     }
   } finally {
     rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('DeviceNode skips redundant second MCP HTTP probe when inspectCapabilities sets liveMcpProbed=true', async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'aa-node-live-probed-')))
+  const homeDir = join(root, 'home'); mkdirSync(homeDir, { recursive: true })
+  const stateDir = join(root, 'state'); mkdirSync(stateDir, { recursive: true })
+  const projectDir = join(root, 'proj'); mkdirSync(projectDir, { recursive: true })
+  const hub = await FakeHub.start()
+  const originalFetch = globalThis.fetch
+  let extraFetchCalls = 0
+  globalThis.fetch = (async () => {
+    extraFetchCalls++
+    throw new Error('redundant probeLiveMcpServerTools should not be called when liveMcpProbed=true')
+  }) as unknown as typeof fetch
+
+  let emit: ((d: SessionEventDraft) => void) | undefined
+  let seq = 0
+  const sid = 'S_ACP_NO_DOUBLE_PROBE'
+  let state: 'idle' | 'running' | 'closed' = 'idle'
+  const session: AdapterSession = {
+    sessionId: sid,
+    engineRef: () => 'eng-acp-nodup',
+    whenEngineRef: () => Promise.resolve('eng-acp-nodup'),
+    state: () => state,
+    canSteer: () => false,
+    activeTasks: () => 0,
+    pendingRequests: () => 0,
+    onEvent: (fn) => { emit = fn; return () => { emit = undefined } },
+    inspectCapabilities: async () => ({
+      isolated: true,
+      liveVerified: true,
+      liveMcpProbed: true,
+      mountedTools: ['session_list'],
+      mountedMemoryTools: ['memory_read'],
+      mcpServerStatuses: [
+        { name: 'anywhere', status: 'connected', toolCount: 1 },
+        { name: 'anywhere-memory', status: 'connected', toolCount: 1 },
+      ],
+    }),
+    prompt: async (id, text) => {
+      state = 'running'
+      emit?.({ sessionId: sid, agentPath: [], kind: 'user_message', input: text, inputId: id, evidence: 'acknowledged', receivedAt: Date.now(), source: { streamId: 'st', seq: ++seq, index: 0 } })
+      emit?.({ sessionId: sid, agentPath: [], kind: 'text_delta', text: 'ok', receivedAt: Date.now(), source: { streamId: 'st', seq: ++seq, index: 0 } })
+      state = 'idle'
+      emit?.({ sessionId: sid, agentPath: [], kind: 'turn_ended', outcome: { kind: 'completed' }, receivedAt: Date.now(), source: { streamId: 'st', seq: ++seq, index: 0 } })
+    },
+    cancel: async () => { state = 'idle' },
+    answer: async () => false,
+    close: async () => { state = 'closed' },
+  }
+  const adapter: AgentAdapter = {
+    kind: 'acp:antigravity',
+    detect: async () => ({ found: true, signedIn: 'yes' }),
+    listModels: async () => [],
+    capabilities: () => ({
+      fork: 'none',
+      ask: [],
+      steer: false,
+      queue: { supported: true, durable: false },
+      withdraw: false,
+      discover: false,
+      transport: 'acp',
+      mcpServers: true,
+    }),
+    open: async () => session,
+    dispose: async () => {},
+  }
+
+  const node = new DeviceNode({
+    hubUrl: hub.url,
+    homeDir,
+    stateDir,
+    locations: resolveLocations({ homeDir, userDataDir: join(root, 'shell'), args: { home: join(root, 'data'), vault: join(root, 'vault'), workspace: projectDir } }),
+    store: fileTokenStore(join(stateDir, 'token')),
+    device: { name: 'mac-nodup', platform: 'macos', os: { name: 'darwin' }, app: { name: 'AnywhereAI', version: '0.1.5' } },
+    agents: [{ id: 'antigravity', name: 'Antigravity', adapter }],
+  })
+  try {
+    hub.pairCodes.add('nodup-pair')
+    await node.link.pair('nodup-pair')
+    await node.start()
+    await waitFor(() => node.link.state() === 'online', 3_000, 'node online')
+    await hub.call('node.session.open', {
+      sessionId: sid,
+      agentId: 'antigravity',
+      mode: 'new',
+      writes: true,
+      cwd: projectDir,
+      botRuntime: {
+        botId: 'bot_acp_nodup',
+        botKind: 'project',
+        executorEngine: 'antigravity',
+        botToken: 'aa_tok_nodup',
+        mcpPath: '/api/v1/mcp',
+        memoryMcpPath: '/api/v1/bots/bot_acp_nodup/mcp',
+        expectedTools: ['session_list'],
+        expectedMemoryTools: ['memory_read'],
+        isolated: true,
+        strictMcp: true,
+        permissionMode: 'full',
+      },
+    })
+    const res = await hub.call('node.session.send', {
+      sessionId: sid,
+      inputId: '00000000-0000-4000-8000-0000000000f1',
+      text: 'ping',
+      when: 'now',
+      contextEnvelope: {
+        botId: 'bot_acp_nodup',
+        receiptId: 'rcpt-1',
+        contractHash: 'h1',
+        bundleHash: 'b1',
+        sections: [{ kind: 'contract', sourceKind: 'anywhere-contract', text: 'contract' }],
+        expectedTools: ['session_list'],
+        expectedMemoryTools: ['memory_read'],
+      },
+    }) as { landed?: string; injectionAck?: { mountedTools?: string[]; mountedMemoryTools?: string[] } }
+    assert.equal(res.landed, 'prompt')
+    assert.equal(extraFetchCalls, 0, 'DeviceNode must not duplicate HTTP MCP probe when inspectCapabilities already probed live')
+    assert.deepEqual(res.injectionAck?.mountedTools, ['session_list'])
+    assert.deepEqual(res.injectionAck?.mountedMemoryTools, ['memory_read'])
+  } finally {
+    globalThis.fetch = originalFetch
+    await node.stop().catch(() => undefined)
+    await hub.close().catch(() => undefined)
+    rmSync(root, { recursive: true, force: true })
   }
 })

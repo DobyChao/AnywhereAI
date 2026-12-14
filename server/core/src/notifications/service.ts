@@ -17,6 +17,11 @@ const REPORT_NOTIFICATION_KINDS = new Set([
   'report_handoff', 'daily_digest', 'morning_brief', 'evening_brief', 'weekly_review', 'monthly_review', 'quiet_digest',
 ])
 
+const REMINDER_READ_LIST_MAX_AGE_MS = 180 * 86_400_000
+const REMINDER_READ_PRUNE_AGE_MS = 90 * 86_400_000
+const REMINDER_READ_DEFAULT_LIMIT = 2_000
+const REMINDER_READ_MAX_LIMIT = 5_000
+
 const encodeDocHash = (path: string): string => `#/docs/${encodeURIComponent(path).replace(/%2F/g, '/')}`
 
 export function mapPushNotification(n: Pick<CreateNotification, 'kind' | 'ref'>): { kind: WebPushKind; url: string } {
@@ -179,19 +184,96 @@ export class Notifications {
     return count
   }
 
+  /**
+   * Collect `reminder_reads.item_key` entries corresponding to items that are STILL active/pending
+   * across Inbox / Extraction / Calendar Sync / fired Reminders.
+   * Used so active pending items NEVER lose their read receipts to age-based pruning or row caps.
+   */
+  private async collectActiveReminderKeys(): Promise<{ keys: Set<string>; complete: boolean }> {
+    const keys = new Set<string>()
+    let complete = true
+    const safeQuery = async <T extends Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<T[]> => {
+      try {
+        return (await this.db.query<T>(sql, params)).rows
+      } catch {
+        complete = false
+        return []
+      }
+    }
+
+    const [sessRows, propRows, candRows, confRows, calRows, remRows] = await Promise.all([
+      safeQuery<{ id: string; pending_requests: unknown }>(
+        `SELECT id, pending_requests FROM sessions
+          WHERE kind = 'normal' AND worker = false AND state <> 'archived'
+            AND jsonb_array_length(COALESCE(pending_requests, '[]'::jsonb)) > 0`,
+      ),
+      safeQuery<{ id: string }>(`SELECT id FROM proposals WHERE status IN ('pending', 'awaiting_acceptance')`),
+      safeQuery<{ id: string }>(`SELECT id FROM candidates WHERE status IN ('pending', 'needs_review')`),
+      safeQuery<{ id: string }>(`SELECT id FROM session_action_confirmations WHERE status = 'pending'`),
+      safeQuery<{ id: string }>(`SELECT id FROM calendar_sync_conflicts WHERE status = 'pending'`),
+      safeQuery<{ id: string }>(
+        `SELECT id FROM reminders WHERE status = 'fired' ORDER BY COALESCE(fired_at, due_at, created_at) DESC LIMIT 200`,
+      ),
+    ])
+
+    for (const s of sessRows) {
+      if (!s.id || !Array.isArray(s.pending_requests)) continue
+      for (const reqId of s.pending_requests) {
+        if (typeof reqId === 'string' && reqId.trim() !== '') keys.add(`inbox:${s.id}:${reqId.trim()}`)
+      }
+    }
+    for (const p of propRows) if (p.id) keys.add(`ext:prop:${p.id}`)
+    for (const c of candRows) if (c.id) keys.add(`ext:cand:${c.id}`)
+    for (const c of confRows) if (c.id) keys.add(`ext:conf:${c.id}`)
+    for (const c of calRows) if (c.id) keys.add(`calsync:${c.id}`)
+    for (const r of remRows) if (r.id) keys.add(`rem:${r.id}`)
+
+    return { keys, complete }
+  }
+
+  private async pruneInactiveReminderReads(cutoff: number): Promise<void> {
+    const { keys, complete } = await this.collectActiveReminderKeys()
+    // Never risk deleting active receipts if any source table query failed transiently.
+    if (!complete) return
+    if (keys.size > 0) {
+      await this.db.query(
+        `DELETE FROM reminder_reads WHERE read_at < $1 AND NOT (item_key = ANY($2::text[]))`,
+        [cutoff, [...keys]],
+      )
+    } else {
+      await this.db.query(`DELETE FROM reminder_reads WHERE read_at < $1`, [cutoff])
+    }
+  }
+
   async listReminderReads(o: { limit?: number; maxAgeMs?: number } = {}): Promise<Record<string, number>> {
     const now = this.now()
-    const limit = Math.min(Math.max(1, o.limit ?? 500), 1_000)
-    const maxAgeMs = Math.max(60_000, o.maxAgeMs ?? 30 * 86_400_000)
+    const limit = Math.min(Math.max(1, o.limit ?? REMINDER_READ_DEFAULT_LIMIT), REMINDER_READ_MAX_LIMIT)
+    const maxAgeMs = Math.max(60_000, o.maxAgeMs ?? REMINDER_READ_LIST_MAX_AGE_MS)
     const cutoff = now - maxAgeMs
-    const rows = (await this.db.query<{ item_key: string; read_at: string | number }>(
-      `SELECT item_key, read_at FROM reminder_reads WHERE read_at > $1 ORDER BY read_at DESC LIMIT $2`,
-      [cutoff, limit],
-    )).rows
+    const [recentRes, active] = await Promise.all([
+      this.db.query<{ item_key: string; read_at: string | number }>(
+        `SELECT item_key, read_at FROM reminder_reads WHERE read_at > $1 ORDER BY read_at DESC LIMIT $2`,
+        [cutoff, limit],
+      ),
+      this.collectActiveReminderKeys(),
+    ])
     const out: Record<string, number> = {}
-    for (const r of rows) {
+    for (const r of recentRes.rows) {
       const ts = Number(r.read_at)
       if (r.item_key && Number.isFinite(ts)) out[r.item_key] = ts
+    }
+    if (active.keys.size > 0) {
+      const missingActive = [...active.keys].filter((k) => out[k] === undefined)
+      if (missingActive.length > 0) {
+        const activeRows = (await this.db.query<{ item_key: string; read_at: string | number }>(
+          `SELECT item_key, read_at FROM reminder_reads WHERE item_key = ANY($1::text[])`,
+          [missingActive],
+        )).rows
+        for (const r of activeRows) {
+          const ts = Number(r.read_at)
+          if (r.item_key && Number.isFinite(ts)) out[r.item_key] = ts
+        }
+      }
     }
     return out
   }
@@ -206,8 +288,8 @@ export class Notifications {
        ON CONFLICT (item_key) DO UPDATE SET read_at = GREATEST(reminder_reads.read_at, EXCLUDED.read_at)`,
       [clean, now],
     )
-    // Opportunistic pruning of old receipts (>30 days)
-    void this.db.query(`DELETE FROM reminder_reads WHERE read_at < $1`, [now - 30 * 86_400_000]).catch(() => undefined)
+    // Opportunistic pruning of old receipts (>90 days) ONLY for items that are no longer active/pending.
+    void this.pruneInactiveReminderReads(now - REMINDER_READ_PRUNE_AGE_MS).catch(() => undefined)
     const count = r.rowCount ?? 0
     if (count > 0 && opts.emit !== false) inboxBus.emit()
     return count
@@ -270,7 +352,7 @@ export class Notifications {
       if (!botProj) {
         const accRows = (await this.db.query<{ id: string }>(
           `UPDATE acceptances
-              SET last_read_at = GREATEST(COALESCE(last_read_at, 0), $2)
+              SET last_read_at = GREATEST(COALESCE(last_read_at, 0), COALESCE(updated_at, 0), COALESCE(created_at, 0), $2)
             WHERE session_id = $1 AND status = 'pending'
               AND (last_read_at IS NULL OR last_read_at < COALESCE(updated_at, created_at))
             RETURNING id`,

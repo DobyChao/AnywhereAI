@@ -100,22 +100,45 @@ export function wireLines(child: ChildProcess, onLine: (line: string) => void): 
   child.stdout?.on('data', lineSplitter(onLine))
 }
 
+const MAX_PENDING_LINE_CHARS = 32 * 1024 * 1024
+
 /**
  * Chunk → trimmed non-empty lines. Only the new chunk is searched for newlines and a partial line is kept as a list
  * of pieces, so a single multi-megabyte line arriving in 64 KB chunks costs O(n), not O(n²) rescans/copies.
+ * Oversized unterminated lines beyond `maxLineChars` are discarded until the next newline to prevent unbounded RAM growth.
  */
-export function lineSplitter(onLine: (line: string) => void): (chunk: string) => void {
+export function lineSplitter(onLine: (line: string) => void, maxLineChars = MAX_PENDING_LINE_CHARS): (chunk: string) => void {
   let pending: string[] = []
+  let pendingChars = 0
+  let droppingOversized = false
   return (chunk: string) => {
     let start = 0
     let at: number
     while ((at = chunk.indexOf('\n', start)) !== -1) {
+      if (droppingOversized) {
+        droppingOversized = false
+        pending = []
+        pendingChars = 0
+        start = at + 1
+        continue
+      }
       const piece = chunk.slice(start, at)
       const line = (pending.length > 0 ? pending.join('') + piece : piece).trim()
       pending = []
+      pendingChars = 0
       start = at + 1
       if (line !== '') onLine(line)
     }
-    if (start < chunk.length) pending.push(start === 0 ? chunk : chunk.slice(start))
+    if (start < chunk.length && !droppingOversized) {
+      const tail = start === 0 ? chunk : chunk.slice(start)
+      pendingChars += tail.length
+      if (maxLineChars > 0 && pendingChars > maxLineChars) {
+        pending = []
+        pendingChars = 0
+        droppingOversized = true
+      } else {
+        pending.push(tail)
+      }
+    }
   }
 }

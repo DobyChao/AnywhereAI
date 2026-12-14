@@ -30,6 +30,12 @@ export interface TurnRecord {
   engineTurnId?: string | undefined
 }
 
+const DEFAULT_DIGEST_MAX_ENTRIES = (() => {
+  const parsed = Number.parseInt(process.env.AA_DIGEST_MAX_ENTRIES || '', 10)
+  return Number.isFinite(parsed) && parsed >= 100 ? Math.min(parsed, 20_000) : 2_000
+})()
+const MAX_TRACKED_TURN_SESSIONS = 5_000
+
 export class DigestLedger {
   private entries: LedgerEntry[] = []
   private nextSeq = 1
@@ -39,7 +45,7 @@ export class DigestLedger {
 
   constructor(opts: DigestLedgerOptions = {}) {
     this.file = opts.file
-    this.maxEntries = opts.maxEntries ?? 5_000
+    this.maxEntries = opts.maxEntries ?? DEFAULT_DIGEST_MAX_ENTRIES
     if (this.file !== undefined && existsSync(this.file)) this.load(this.file)
   }
 
@@ -56,10 +62,20 @@ export class DigestLedger {
     }
   }
 
+  private setTurn(sessionId: string, turn: number): void {
+    this.turns.delete(sessionId)
+    this.turns.set(sessionId, turn)
+    while (this.turns.size > MAX_TRACKED_TURN_SESSIONS) {
+      const oldest = this.turns.keys().next().value
+      if (oldest === undefined) break
+      this.turns.delete(oldest)
+    }
+  }
+
   private index(e: LedgerEntry): void {
     this.entries.push(e)
     this.nextSeq = Math.max(this.nextSeq, e.seq + 1)
-    this.turns.set(e.sessionId, Math.max(this.turns.get(e.sessionId) ?? -1, e.turn))
+    this.setTurn(e.sessionId, Math.max(this.turns.get(e.sessionId) ?? -1, e.turn))
   }
 
   /** Record one finished turn. Idempotent per (sessionId, turn) is the hub's job; the node numbers turns itself. */
@@ -101,7 +117,7 @@ export class DigestLedger {
     if (!Number.isFinite(turnCount) || turnCount <= 0) return
     const minLastTurn = Math.trunc(turnCount) - 1
     const cur = this.turns.get(sessionId) ?? -1
-    if (minLastTurn > cur) this.turns.set(sessionId, minLastTurn)
+    if (minLastTurn > cur) this.setTurn(sessionId, minLastTurn)
   }
   lastSeq(): number { return this.nextSeq - 1 }
 

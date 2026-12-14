@@ -2958,7 +2958,7 @@ export async function decideAcceptance(deps: DecideProposalDeps, id: string, inp
 export async function markAcceptanceRead(db: Db, id: string, now = Date.now()): Promise<boolean> {
   const r = await db.query<{ id: string }>(
     `UPDATE acceptances
-        SET last_read_at = GREATEST(COALESCE(last_read_at, 0), $2)
+        SET last_read_at = GREATEST(COALESCE(last_read_at, 0), COALESCE(updated_at, 0), COALESCE(created_at, 0), $2)
       WHERE id = $1 AND status = 'pending'
       RETURNING id`,
     [id, now],

@@ -2,6 +2,7 @@
 // Kept out of host.mjs/device.mjs (both boot-level scripts) so the DS-Bot wiring is unit-testable:
 // create-bot parameters, Bot binding for open/models/configure, the per-Bot Anywhere MCP mount and
 // the runtime-state -> server-bot agent synchronisation.
+import { unregisterSessionLlmToolFilter } from './policy-core.mjs'
 export const DEFAULT_BOT_ROLE = 'AnywhereAI Bot'
 export const CHIEF_BOT_NAME = 'Chief'
 export const MONITOR_BOT_NAME = '信息源Bot'
@@ -280,6 +281,22 @@ export async function resolveOpenBot({ api, p = {}, chief, role = 'chief', needs
 const inFlightBotMounts = new WeakMap()
 const mountedBotForks = new WeakMap()
 const appliedBotContracts = new WeakMap()
+
+/** Dispose any mounted MCP client fork and platform-contract section owned by a closing/archived agent. */
+export async function disposeBotTools(agent) {
+  if (!agent || typeof agent !== 'object') return
+  const contract = appliedBotContracts.get(agent)
+  appliedBotContracts.delete(agent)
+  if (typeof contract?.dispose === 'function') {
+    try { contract.dispose() } catch { /* best effort */ }
+  }
+  const mounted = mountedBotForks.get(agent)
+  mountedBotForks.delete(agent)
+  inFlightBotMounts.delete(agent)
+  if (typeof mounted?.fork?.dispose === 'function') {
+    await Promise.resolve(mounted.fork.dispose()).catch(() => undefined)
+  }
+}
 
 /**
  * Register or update the `anywhere-platform-contract` system-prompt section strictly on one Bot's
@@ -768,6 +785,7 @@ export function removeMissingBotAgents({ agents, bots, chiefName = CHIEF_BOT_NAM
   for (const agent of [...agents]) {
     if (agent.kind === 'server-bot' && !live.has(agent.id)) {
       agents.splice(agents.indexOf(agent), 1)
+      try { agent.adapter?.detach?.() } catch { /* best effort */ }
       changed = true
     }
   }
@@ -1240,25 +1258,51 @@ async function archiveQuietly(workspaceRegistry, sessionId) {
   try { await workspaceRegistry.archiveSession(sessionId, { stopActivity: true }) } catch { /* best effort */ }
 }
 
+async function disposeWorkerAgentQuietly(liveAgent, sessionId, rootCtx) {
+  unregisterSessionLlmToolFilter(rootCtx, sessionId, liveAgent?.id)
+  if (!liveAgent || typeof liveAgent !== 'object') return
+  await disposeBotTools(liveAgent)
+  const disposeFn = typeof liveAgent?.ctx?.scope?.dispose === 'function'
+    ? () => liveAgent.ctx.scope.dispose()
+    : (typeof liveAgent?.dispose === 'function' ? () => liveAgent.dispose() : undefined)
+  if (!disposeFn) return
+  let timer
+  try {
+    await Promise.race([
+      Promise.resolve().then(disposeFn).catch(() => undefined),
+      new Promise((resolve) => {
+        timer = setTimeout(resolve, 3_000)
+        timer.unref?.()
+      }),
+    ])
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+}
+
 /**
  * Archive the native session behind one pinned worker binding (the host `stop` path). Archiving stops the window's
- * running work; when the archive call is unavailable/fails the activity is stopped instead, and the caller always
- * closes the binding afterwards. The Bot's permanent conversation is never touched.
+ * running work; when the archive call is unavailable/fails the activity is stopped instead, and the live worker agent's
+ * Cordis scope, MCP client fork, and LLM tool filter are disposed so completed worker rounds never leak RAM.
+ * The Bot's permanent conversation is never touched.
  */
-export async function closePinnedWorkerSession({ held, workspaceRegistry, controller } = {}) {
+export async function closePinnedWorkerSession({ held, workspaceRegistry, controller, agents, rootCtx } = {}) {
   if (held === undefined || held === null || held.pinned !== true) return { archived: false, closed: false }
   const sessionId = typeof held.sessionId === 'string' && held.sessionId !== '' ? held.sessionId : undefined
   if (sessionId === undefined) return { archived: false, closed: true }
+  const liveAgent = typeof agents?.get === 'function' ? agents.get(sessionId) : undefined
+  let archived = false
   if (workspaceRegistry !== undefined && typeof workspaceRegistry.archiveSession === 'function') {
     try {
       await workspaceRegistry.archiveSession(sessionId, { stopActivity: true })
-      return { archived: true, closed: true }
+      archived = true
     } catch { /* fall through to stopping the activity only */ }
   }
-  if (controller !== undefined && controller !== null && typeof controller.cancel === 'function') {
+  if (!archived && controller !== undefined && controller !== null && typeof controller.cancel === 'function') {
     try { await controller.cancel({ sessionId }) } catch { /* the binding is closed either way */ }
   }
-  return { archived: false, closed: true }
+  await disposeWorkerAgentQuietly(liveAgent, sessionId, rootCtx)
+  return { archived, closed: true }
 }
 
 /**

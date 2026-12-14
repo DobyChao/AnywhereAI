@@ -45,6 +45,7 @@ export function createHostMcpSyncController({
   isReporterBot = () => false,
   projectBotsByAgentId,
   resolveAgent,
+  lazyWakeNonChief = false,
   bridge: providedBridge,
   log,
 } = {}) {
@@ -121,7 +122,9 @@ export function createHostMcpSyncController({
       return
     }
 
-    const liveAgent = await resolveAgentFn(sid).catch(() => undefined)
+    const liveAgent = !wakeIfMissing && typeof ctx?.get === 'function'
+      ? ctx.get('agents')?.get?.(sid)
+      : await resolveAgentFn(sid).catch(() => undefined)
     if (!liveAgent?.ctx) {
       if (desired.length === 0 && alreadyMounted) {
         await bridge.unmountAgent(agentId)
@@ -195,7 +198,7 @@ export function createHostMcpSyncController({
               continue
             }
             liveIds.add(id)
-            await syncLiveBot(id, bot, sanitizedAgents[id] ?? [], true)
+            await syncLiveBot(id, bot, sanitizedAgents[id] ?? [], !lazyWakeNonChief)
           }
 
           // 3) Unmount any agent no longer present in DS-Bot state
@@ -251,7 +254,7 @@ export function createHostMcpSyncController({
           for (const [id, bot] of liveBots) {
             const desired = latestSync.agents[id]
             if (Array.isArray(desired) && desired.length > 0 && !bridge.mountedAgentIds().includes(id)) {
-              await syncLiveBot(id, bot, desired, true)
+              await syncLiveBot(id, bot, desired, !lazyWakeNonChief)
             }
           }
         }

@@ -231,9 +231,15 @@ export function isSecureMcpEndpoint(url: URL): boolean {
   return false
 }
 
-export function assertSecureMcpEndpoint(url: URL): void {
+export function assertSecureMcpEndpoint(url: URL, opts?: { allowInsecureHttp?: boolean | undefined }): void {
   if (url.username || url.password) {
     throw new McpSsrfError('embedded_credentials', url.origin, 'embedded credentials are not allowed in URL')
+  }
+  if (opts?.allowInsecureHttp === true) {
+    if (url.protocol !== 'https:' && url.protocol !== 'http:') {
+      throw new McpSsrfError('insecure', url.origin, 'URL must use https:// or http://')
+    }
+    return
   }
   if (!isSecureMcpEndpoint(url)) {
     throw new McpSsrfError('insecure', url.origin, 'URL must use https:// (or http:// on loopback)')
@@ -311,6 +317,8 @@ export interface SsrfFetchOptions {
   fetchFn?: typeof fetch | undefined
   /** Explicit override allowing private/non-loopback IPs (only for isolated tests; metadata IPs remain blocked). */
   allowPrivateIp?: boolean | undefined
+  /** Explicit opt-in allowing non-loopback `http://` URLs (default: false; private/metadata IP and credential guards still apply). */
+  allowInsecureHttp?: boolean | undefined
 }
 
 const SENSITIVE_HEADER_RE = /(?:^|[-_])(auth|token|secret|key|credential|session|cookie)(?:$|[-_])/i
@@ -333,11 +341,12 @@ async function assertUrlAllowed(
   opts: {
     resourceIsLoopbackTarget: boolean | null
     allowPrivateIp: boolean
+    allowInsecureHttp: boolean
     lookup: AddressLookup
     signal: AbortSignal | undefined
   },
 ): Promise<readonly string[]> {
-  assertSecureMcpEndpoint(url)
+  assertSecureMcpEndpoint(url, { allowInsecureHttp: opts.allowInsecureHttp })
   const addrs = await resolveHostAddresses(url, opts.lookup, opts.signal)
   for (const addr of addrs) {
     if (isMetadataIp(addr)) {
@@ -666,6 +675,7 @@ async function executeGuardedFetch(
   const maxBytes = opts.maxBytes ?? DEFAULT_SSRF_MAX_BYTES
   const timeoutMs = opts.timeoutMs ?? DEFAULT_SSRF_TIMEOUT_MS
   const allowPrivateIp = opts.allowPrivateIp ?? false
+  const allowInsecureHttp = opts.allowInsecureHttp ?? false
 
   let baseInit: RequestInit
   let requestSignal: AbortSignal | undefined
@@ -716,7 +726,7 @@ async function executeGuardedFetch(
     let resourceIsLoopbackTarget: boolean | null = null
     if (opts.resourceUrl !== undefined) {
       const resourceUrl = new URL(opts.resourceUrl)
-      assertSecureMcpEndpoint(resourceUrl)
+      assertSecureMcpEndpoint(resourceUrl, { allowInsecureHttp })
       const resourceAddrs = await resolveHostAddresses(resourceUrl, lookup, combinedSignal)
       for (const addr of resourceAddrs) {
         if (isMetadataIp(addr)) {
@@ -747,6 +757,7 @@ async function executeGuardedFetch(
       const resolvedAddrs = await assertUrlAllowed(currentUrl, {
         resourceIsLoopbackTarget,
         allowPrivateIp,
+        allowInsecureHttp,
         lookup,
         signal: combinedSignal,
       })

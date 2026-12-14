@@ -2,7 +2,7 @@
 import { randomUUID } from 'node:crypto'
 export class HostChannel {
   constructor(child, { bootTimeoutMs = 90000, callTimeoutMs = 60000, onMessage = () => {}, onExit = () => {} } = {}) {
-    this.listeners = new Set(); this.child = child; this.pending = new Map(); this.dead = false; this.isReady = false; this.callTimeoutMs = callTimeoutMs
+    this.listeners = new Set(); this.routeOwners = new Map(); this.child = child; this.pending = new Map(); this.dead = false; this.isReady = false; this.callTimeoutMs = callTimeoutMs
     this.ready = new Promise((resolve, reject) => { this.resolveReady = resolve; this.rejectReady = reject })
     // Boot can fail before detect/open awaits it; keep failure observable without
     // a process-level unhandled rejection during initial REST pairing.
@@ -57,6 +57,32 @@ export class HostChannel {
     child.once('exit', () => { this.fail('E_CHIEF_HOST_EXIT'); onExit() })
   }
   onMessage(listener) { this.listeners.add(listener); return () => this.listeners.delete(listener) }
+  /** Record that `owner` (an adapter token) owns native session id `id`, so sibling adapters skip buffering its frames. */
+  claimRoute(id, owner) {
+    if (typeof id !== 'string' || id === '' || !owner) return
+    let owners = this.routeOwners.get(id)
+    if (!owners) { owners = new Set(); this.routeOwners.set(id, owners) }
+    owners.add(owner)
+  }
+  releaseRoute(id, owner) {
+    const owners = this.routeOwners.get(id)
+    if (!owners) return
+    owners.delete(owner)
+    if (owners.size === 0) this.routeOwners.delete(id)
+  }
+  releaseOwner(owner) {
+    if (!owner) return
+    for (const [id, owners] of this.routeOwners) {
+      owners.delete(owner)
+      if (owners.size === 0) this.routeOwners.delete(id)
+    }
+  }
+  isRouteClaimedByOther(id, owner) {
+    const owners = this.routeOwners.get(id)
+    if (!owners || owners.size === 0) return false
+    if (owners.size === 1 && owners.has(owner)) return false
+    return true
+  }
   send(message) {
     if (this.dead || !this.child?.connected) return false
     try { this.child.send(message, () => {}); return true } catch { return false }

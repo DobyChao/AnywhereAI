@@ -7,17 +7,29 @@ export interface SseMessage {
   data: string
 }
 
+const MAX_SSE_BUFFER_CHARS = 2 * 1024 * 1024
+const MAX_SSE_DATA_CHARS = 4 * 1024 * 1024
+
 /** Incremental text/event-stream parser (CRLF/LF/CR, multi-line data, comments, id/event/retry). */
 export class SseParser {
   private buffer = ''
   private id: string | undefined
   private event = ''
   private data: string[] = []
+  private dataChars = 0
   lastEventId: string | undefined
   retryMs: number | undefined
 
   push(chunk: string): SseMessage[] {
     this.buffer += chunk
+    if (this.buffer.length > MAX_SSE_BUFFER_CHARS) {
+      this.buffer = ''
+      this.event = ''
+      this.data = []
+      this.dataChars = 0
+      this.id = undefined
+      throw new Error('E_SSE_BUFFER_OVERFLOW')
+    }
     const out: SseMessage[] = []
     let index: number
     while ((index = this.nextLineEnd()) >= 0) {
@@ -45,6 +57,7 @@ export class SseParser {
       const message: SseMessage = { id: this.id, event: this.event === '' ? 'message' : this.event, data: this.data.join('\n') }
       this.event = ''
       this.data = []
+      this.dataChars = 0
       if (this.id !== undefined) this.lastEventId = this.id
       this.id = undefined
       return message
@@ -54,7 +67,17 @@ export class SseParser {
     const field = colon < 0 ? line : line.slice(0, colon)
     let value = colon < 0 ? '' : line.slice(colon + 1)
     if (value.startsWith(' ')) value = value.slice(1)
-    if (field === 'data') this.data.push(value)
+    if (field === 'data') {
+      this.dataChars += value.length + 1
+      if (this.dataChars > MAX_SSE_DATA_CHARS) {
+        this.event = ''
+        this.data = []
+        this.dataChars = 0
+        this.id = undefined
+        throw new Error('E_SSE_EVENT_OVERFLOW')
+      }
+      this.data.push(value)
+    }
     else if (field === 'event') this.event = value
     else if (field === 'id' && !value.includes('\0')) this.id = value
     else if (field === 'retry' && /^\d+$/.test(value)) this.retryMs = Number(value)

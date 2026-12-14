@@ -5,6 +5,8 @@ import { dirname, join } from 'node:path'
 import test from 'node:test'
 
 import {
+  LOW_MEM_HEADLESS_ARGS,
+  appendLowMemBrowserArgs,
   appendNoSandboxArgs,
   createWrappedChromium,
   formatMissingBrowserError,
@@ -195,9 +197,10 @@ test('createWrappedChromium resolves executable, injects --no-sandbox on Linux N
   assert.equal(calls.length, 1)
   assert.equal(calls[0]!.opts.executablePath, '/opt/pw/chrome-headless-shell')
   assert.equal(calls[0]!.opts.chromiumSandbox, false)
-  assert.deepEqual(calls[0]!.opts.args, ['--disable-dev-shm-usage', '--no-sandbox', '--disable-setuid-sandbox'])
+  assert.deepEqual(calls[0]!.opts.args, ['--disable-dev-shm-usage', ...LOW_MEM_HEADLESS_ARGS, '--no-sandbox', '--disable-setuid-sandbox'])
   assert.deepEqual(callerArgs, ['--disable-dev-shm-usage'], 'must not mutate caller args array')
   assert.deepEqual(appendNoSandboxArgs(['--no-sandbox']), ['--no-sandbox', '--disable-setuid-sandbox'])
+  assert.deepEqual(appendLowMemBrowserArgs(['--disable-dev-shm-usage'], { headless: true, env: { AA_BROWSER_LOW_MEM: '0' } }), ['--disable-dev-shm-usage'])
 
   // 2) Linux without NoNewPrivs retries once with --no-sandbox on AppArmor/userns sandbox launch error
   const retryCalls: any[] = []
@@ -222,8 +225,8 @@ test('createWrappedChromium resolves executable, injects --no-sandbox on Linux N
   const retried = await wrappedRetry.launchPersistentContext('/tmp/profile', { headless: true, args: ['--disable-dev-shm-usage'] })
   assert.equal(retried.recovered, true)
   assert.equal(retryCalls.length, 2)
-  assert.deepEqual(retryCalls[0].args, ['--disable-dev-shm-usage'])
-  assert.deepEqual(retryCalls[1].args, ['--disable-dev-shm-usage', '--no-sandbox', '--disable-setuid-sandbox'])
+  assert.deepEqual(retryCalls[0].args, ['--disable-dev-shm-usage', ...LOW_MEM_HEADLESS_ARGS])
+  assert.deepEqual(retryCalls[1].args, ['--disable-dev-shm-usage', ...LOW_MEM_HEADLESS_ARGS, '--no-sandbox', '--disable-setuid-sandbox'])
   assert.equal(retryCalls[1].chromiumSandbox, false)
 
   // 3) Missing browser anywhere throws clear actionable error

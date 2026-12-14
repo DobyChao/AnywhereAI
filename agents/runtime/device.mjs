@@ -1,8 +1,8 @@
 // Real DeviceNode + DSH/ds-bot Chief over the same authenticated WS as every other device. Own integration.
 import { fork } from 'node:child_process'
-import { mkdirSync } from 'node:fs'
+import { mkdirSync, readFileSync } from 'node:fs'
 import { delimiter, join } from 'node:path'
-import { hostname } from 'node:os'
+import { hostname, totalmem } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { DeviceNode, DraftEmitter, fileTokenStore, buildDeviceTools } from '@anywhereai/node'
 import { ProtocolError } from '@anywhereai/protocol'
@@ -147,8 +147,41 @@ process.off('SIGTERM', onEarlyStop)
 process.off('SIGINT', onEarlyStop)
 recordStatus({ state: 'starting', deviceId: pairedCreds?.deviceId, model: process.env.AA_MODEL_ID || process.env.AA_CHIEF_MODEL || 'deepseek-flash' })
 
-const hostEnv = { ...process.env, AA_VAULT: process.env.AA_VAULT || join(root,'vault'), HOME: join(root, 'home'), DSH_HOME: join(root, 'dsh') }; delete hostEnv.AA_PAIR_CODE
-const child = fork(fileURLToPath(new URL('./host.mjs', import.meta.url)), [], { cwd: join(root, 'workspace'), execArgv: ['--expose-internals'], env: hostEnv, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] })
+function resolveHostMaxOldSpaceMb() {
+  const explicit = Number.parseInt(process.env.AA_CHIEF_HOST_MAX_OLD_SPACE_MB || '', 10)
+  if (Number.isFinite(explicit) && explicit >= 192) return explicit
+  if (typeof process.env.NODE_OPTIONS === 'string' && /--max-old-space-size(?:=|\s+)\d+/.test(process.env.NODE_OPTIONS)) {
+    return undefined
+  }
+  let memMb = Math.floor(totalmem() / (1024 * 1024))
+  if (process.platform === 'linux') {
+    for (const p of ['/sys/fs/cgroup/memory.max', '/sys/fs/cgroup/memory/memory.limit_in_bytes']) {
+      try {
+        const raw = readFileSync(p, 'utf8').trim()
+        if (raw && raw !== 'max') {
+          const limMb = Math.floor(Number(raw) / (1024 * 1024))
+          if (Number.isFinite(limMb) && limMb >= 256 && limMb < memMb) memMb = limMb
+        }
+      } catch { /* cgroup file absent */ }
+    }
+  }
+  if (memMb <= 2600) return 384
+  if (memMb <= 4600) return 640
+  if (memMb <= 8600) return 1024
+  return 1536
+}
+
+const hostEnv = {
+  ...process.env,
+  AA_VAULT: process.env.AA_VAULT || join(root,'vault'),
+  HOME: join(root, 'home'),
+  DSH_HOME: join(root, 'dsh'),
+  VIPS_CONCURRENCY: process.env.VIPS_CONCURRENCY || '1',
+  MALLOC_ARENA_MAX: process.env.MALLOC_ARENA_MAX || '2',
+}; delete hostEnv.AA_PAIR_CODE
+const hostMaxOldSpaceMb = resolveHostMaxOldSpaceMb()
+const hostExecArgv = ['--expose-internals', ...(hostMaxOldSpaceMb ? [`--max-old-space-size=${hostMaxOldSpaceMb}`] : [])]
+const child = fork(fileURLToPath(new URL('./host.mjs', import.meta.url)), [], { cwd: join(root, 'workspace'), execArgv: hostExecArgv, env: hostEnv, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] })
 const issuedSecrets = currentSecrets()
 // Structured status only: never relay third-party logs containing request bodies or credentials.
 child.stdout.on('data', () => {})
@@ -279,7 +312,7 @@ const cliAgentHost = process.env.AA_DISABLE_CLI_SCAN === '1'
       extraSearchDirs: cliExtraSearchDirs,
       cliEnv: { HOME: cliHomeDir },
     }
-const node = new DeviceNode({ hubUrl: url.toString(), stateDir: join(root, 'node'), homeDir: join(root, 'home'), locations, store, tools: buildDeviceTools({ locations, homeDir: join(root, 'home'), env: process.env, exec: process.env.AA_DEVICE_EXEC === '1' }), device: { name: isChief ? 'AnywhereAI Super Agent' : 'AnywhereAI DSH', platform: process.platform === 'darwin' ? 'macos' : 'linux', os: { name: process.platform }, app: { name: isChief ? 'AnywhereAI Chief' : 'AnywhereAI DSH', version: '0.1.5' } }, agents, ...(botHost ? { botHost } : {}), ...(cliAgentHost ? { cliAgentHost } : {}), capabilities: [isChief ? 'chief' : 'dsh', 'dsh-host', ...(isChief ? [hostModeCapability] : [])], monitorAgentId: process.env.ANYWHERE_BOT_AGENT_ID, reporterAgentId: process.env.ANYWHERE_REPORTER_AGENT_ID, onMcpSync: async (payload) => { if (!stopping) await channel.request('mcp.sync', payload) }, log: (level, message, fields = {}) => { const line = JSON.stringify({ level, message, ...fields }); if (!issuedSecrets.some(secret => line.includes(secret))) console.log(line) } })
+const node = new DeviceNode({ hubUrl: url.toString(), stateDir: join(root, 'node'), homeDir: join(root, 'home'), locations, store, tools: buildDeviceTools({ locations, homeDir: join(root, 'home'), env: process.env, exec: process.env.AA_DEVICE_EXEC === '1' }), device: { name: isChief ? 'AnywhereAI Super Agent' : 'AnywhereAI DSH', platform: process.platform === 'darwin' ? 'macos' : 'linux', os: { name: process.platform }, app: { name: isChief ? 'AnywhereAI Chief' : 'AnywhereAI DSH', version: '0.1.6' } }, agents, ...(botHost ? { botHost } : {}), ...(cliAgentHost ? { cliAgentHost } : {}), capabilities: [isChief ? 'chief' : 'dsh', 'dsh-host', ...(isChief ? [hostModeCapability] : [])], monitorAgentId: process.env.ANYWHERE_BOT_AGENT_ID, reporterAgentId: process.env.ANYWHERE_REPORTER_AGENT_ID, onMcpSync: async (payload) => { if (!stopping) await channel.request('mcp.sync', payload) }, log: (level, message, fields = {}) => { const line = JSON.stringify({ level, message, ...fields }); if (!issuedSecrets.some(secret => line.includes(secret))) console.log(line) } })
 // DS-Bot keeps every created Bot in its own state, so the node mirrors that list into `node.hello`:
 // a Bot missing from the agent list is added, a renamed one is updated, and only a real change refreshes.
 const refreshAgents = async () => {

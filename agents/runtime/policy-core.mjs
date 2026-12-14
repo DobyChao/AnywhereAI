@@ -851,6 +851,20 @@ export function registerSessionLlmToolFilter(agent, predicate, label = 'anywhere
   }
 }
 
+/**
+ * Explicitly drop per-session LLM tool filter predicates when a worker session closes,
+ * ensuring no residual closure stays pinned in `rootLlmFilters` even if a mock/external scope skipped `ctx.effect`.
+ */
+export function unregisterSessionLlmToolFilter(rootCtx, ...sessionIds) {
+  if (!rootCtx) return
+  const resolvedRoot = rootCtx?.root ?? rootCtx
+  const sessionMap = rootLlmFilters.get(resolvedRoot)
+  if (!sessionMap) return
+  for (const id of sessionIds) {
+    if (typeof id === 'string' && id !== '') sessionMap.delete(id)
+  }
+}
+
 export function resolveRestrictableToolNames(agent, scopedTools, globalSource) {
   const view = typeof scopedTools?.view === 'function' ? scopedTools.view(agent) : undefined
   if (view && view.restrictableNames && typeof view.restrictableNames[Symbol.iterator] === 'function') {

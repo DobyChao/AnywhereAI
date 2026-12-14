@@ -787,22 +787,10 @@ export interface TranscriptImportOptions {
 }
 
 function readBoundedLines(file: string): { lines: string[]; fileTruncated: boolean } {
-  if (file.toLowerCase().endsWith('.zst')) {
-    const { text, truncated } = readPossiblyZstText(file, MAX_IMPORT_FILE_BYTES)
-    const lines = text.split(/\r?\n/)
-    if (truncated) lines.shift()
-    return { lines, fileTruncated: truncated }
-  }
-  const st = statSync(file)
-  if (st.size <= MAX_IMPORT_FILE_BYTES) {
-    return { lines: readFileSync(file, 'utf8').split(/\r?\n/), fileTruncated: false }
-  }
-  // Keep the most recent tail if a transcript exceeds 24 MiB
-  const buf = readFileSync(file)
-  const slice = buf.subarray(buf.length - MAX_IMPORT_FILE_BYTES).toString('utf8')
-  const lines = slice.split(/\r?\n/)
-  lines.shift() // drop partial first line
-  return { lines, fileTruncated: true }
+  const { text, truncated } = readPossiblyZstText(file, MAX_IMPORT_FILE_BYTES)
+  const lines = text.split(/\r?\n/)
+  if (truncated) lines.shift() // drop partial first line
+  return { lines, fileTruncated: truncated }
 }
 
 function paginateDrafts(

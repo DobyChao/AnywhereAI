@@ -1731,7 +1731,9 @@ function isClaudeSdkPackageAvailable(): boolean {
 }
 
 export function createClaudeAdapter(spec: LaunchSpec, options: ClaudeAdapterOptions = {}): AgentAdapter {
-  const idleMs = options.idleReclaimMs ?? 600_000
+  const envIdleMs = Number.parseInt(process.env.AA_CLI_IDLE_RECLAIM_MS || '', 10)
+  const defaultIdleMs = Number.isFinite(envIdleMs) && envIdleMs >= 10_000 ? envIdleMs : 300_000
+  const idleMs = options.idleReclaimMs ?? defaultIdleMs
   const useSdk = !options.remote && (
     options.transport === 'sdk'
     || options.queryImpl !== undefined
@@ -1947,6 +1949,10 @@ export function createClaudeAdapter(spec: LaunchSpec, options: ClaudeAdapterOpti
       })
     },
     async open(opts: OpenOptions): Promise<AdapterSession> {
+      // Prune previously closed sessions so `sessions` Map never grows unboundedly over long server uptime.
+      for (const [sid, existing] of sessions) {
+        if (sid !== opts.sessionId && existing.state() === 'closed') sessions.delete(sid)
+      }
       let s = sessions.get(opts.sessionId)
       if (s === undefined || s.state() === 'closed') {
         const useSdkForOpen = opts.botRuntime ? Boolean(options.queryImpl) : useSdk
@@ -1960,8 +1966,15 @@ export function createClaudeAdapter(spec: LaunchSpec, options: ClaudeAdapterOpti
               onToolsUpdated: onSessionToolsUpdated,
             })
           : new ClaudeSession(opts.sessionId, spec, idleMs, options.ownership, options.remote, opts.botRuntime ? opts.botRuntime.configDir : claudeRoot, onSessionToolsUpdated)
-        sessions.set(opts.sessionId, s)
-        await s.start(opts)
+        const created = s
+        const origClose = created.close.bind(created)
+        created.close = async () => {
+          try { await origClose() } finally {
+            if (sessions.get(opts.sessionId) === created) sessions.delete(opts.sessionId)
+          }
+        }
+        sessions.set(opts.sessionId, created)
+        await created.start(opts)
       }
       return s
     },

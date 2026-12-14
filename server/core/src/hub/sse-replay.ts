@@ -6,7 +6,8 @@ import { sanitizePgText, sanitizePgValue } from '@anywhereai/protocol'
 import type { Db } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
 
-const MAX_PENDING_PER_KIND = 50_000
+const MAX_PENDING_PER_KIND = 10_000
+const MAX_PENDING_BYTES_PER_KIND = 16 * 1024 * 1024
 /**
  * Entries are held this long before a batch INSERT, so a streaming turn (one frame per text delta) is written as a few
  * multi-row INSERTs instead of one round trip per frame. Readers (`since`/`latest`) and shutdown call `flush()`, which
@@ -44,7 +45,15 @@ interface QueuedEntry {
   eventType: string
   sessionId: string | null
   payload: unknown
+  approxBytes: number
   createdAt: number
+}
+
+function estimatePayloadBytes(v: unknown): number {
+  if (v === null || v === undefined) return 16
+  if (typeof v === 'string') return v.length * 2 + 16
+  if (typeof v !== 'object') return 32
+  try { return JSON.stringify(v).length } catch { return 512 }
 }
 
 export async function pruneSseReplay(
@@ -88,6 +97,7 @@ export class SseReplayStore {
   private readonly nextSeq: Record<SseStreamKind, number> = { client: 1, chief: 1 }
   private readonly prunedBefore: Record<SseStreamKind, number> = { client: 0, chief: 0 }
   private readonly pending: Record<SseStreamKind, QueuedEntry[]> = { client: [], chief: [] }
+  private readonly pendingBytes: Record<SseStreamKind, number> = { client: 0, chief: 0 }
   private readonly scheduled: Record<SseStreamKind, boolean> = { client: false, chief: false }
   private readonly lastDrainFailed: Record<SseStreamKind, boolean> = { client: false, chief: false }
   private readonly lanes: Record<SseStreamKind, Promise<void>> = {
@@ -138,17 +148,26 @@ export class SseReplayStore {
     const streamSeq = this.nextSeq[kind]++
     const payload = typeof payloadOrFactory === 'function' ? (payloadOrFactory as (seq: number) => unknown)(streamSeq) : payloadOrFactory
     const queue = this.pending[kind]
-    if (queue.length >= MAX_PENDING_PER_KIND) {
-      queue.splice(0, queue.length - MAX_PENDING_PER_KIND + 1)
-      this.log?.warn({ kind, cap: MAX_PENDING_PER_KIND }, 'sse replay pending queue exceeded cap; dropping oldest buffered entries')
+    const approxBytes = estimatePayloadBytes(payload)
+    let dropped = 0
+    while (queue.length >= MAX_PENDING_PER_KIND || (this.pendingBytes[kind] + approxBytes > MAX_PENDING_BYTES_PER_KIND && queue.length > 0)) {
+      const evicted = queue.shift()
+      if (!evicted) break
+      this.pendingBytes[kind] = Math.max(0, this.pendingBytes[kind] - evicted.approxBytes)
+      dropped += 1
+    }
+    if (dropped > 0) {
+      this.log?.warn({ kind, dropped, cap: MAX_PENDING_PER_KIND, maxBytes: MAX_PENDING_BYTES_PER_KIND }, 'sse replay pending queue exceeded cap; dropping oldest buffered entries')
     }
     queue.push({
       streamSeq,
       eventType: sanitizePgText(eventType).slice(0, 64) || 'unknown',
       sessionId: sessionId !== undefined ? sanitizePgText(sessionId) : null,
       payload,
+      approxBytes,
       createdAt,
     })
+    this.pendingBytes[kind] += approxBytes
     this.lastDrainFailed[kind] = false
     this.scheduleFlush(kind)
     return streamSeq
@@ -205,6 +224,9 @@ export class SseReplayStore {
     while (this.pending[kind].length > 0) {
       const batch = this.pending[kind].splice(0, DRAIN_BATCH_ROWS)
       if (batch.length === 0) break
+      for (const item of batch) {
+        this.pendingBytes[kind] = Math.max(0, this.pendingBytes[kind] - item.approxBytes)
+      }
       const prepared = batch.map((item) => ({
         item,
         json: JSON.stringify(sanitizePgValue(item.payload)),

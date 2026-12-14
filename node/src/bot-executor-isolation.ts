@@ -894,66 +894,95 @@ export interface LiveMcpProbeResult {
   readonly error?: string | undefined
 }
 
+export const DEFAULT_LIVE_MCP_PROBE_TIMEOUT_MS = 10_000
+export const DEFAULT_LIVE_MCP_PROBE_RETRIES = 1
+export const DEFAULT_LIVE_MCP_PROBE_RETRY_DELAY_MS = 300
+
+const RETRYABLE_MCP_PROBE_STATUSES = new Set([408, 429, 500, 502, 503, 504])
+
 /**
  * Lightweight stateless MCP `tools/list` probe using THIS Bot's isolated bearer token.
  * Catches mid-session token revocation, endpoint downtime, or tool-surface drops even when
  * a long-lived CLI child process still holds stale cached startup metadata.
+ * Retries transient transport/timeout/5xx blips once without retrying deterministic 4xx auth rejections.
  */
 export async function probeLiveMcpServerTools(
   url: string,
   botToken: string,
-  opts: { timeoutMs?: number | undefined; fetchImpl?: typeof fetch | undefined } = {},
+  opts: {
+    timeoutMs?: number | undefined
+    retries?: number | undefined
+    retryDelayMs?: number | undefined
+    fetchImpl?: typeof fetch | undefined
+  } = {},
 ): Promise<LiveMcpProbeResult> {
   const fetchFn = opts.fetchImpl ?? fetch
-  const timeoutMs = opts.timeoutMs ?? 4_000
-  try {
-    const res = await fetchFn(url, {
-      method: 'POST',
-      headers: {
-        authorization: `Bearer ${botToken}`,
-        'content-type': 'application/json',
-        accept: 'application/json',
-      },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
-      signal: AbortSignal.timeout(timeoutMs),
-    })
-    if (!res.ok) {
-      const text = await res.text().catch(() => '')
-      let detail = `HTTP ${res.status}`
-      try {
-        const parsed = JSON.parse(text) as { error?: { code?: string; message?: string }; code?: string; message?: string }
-        const code = parsed.error?.code ?? parsed.code
-        const msg = parsed.error?.message ?? parsed.message
-        if (code || msg) detail = `HTTP ${res.status} ${code ?? ''}${msg ? `: ${msg}` : ''}`.trim()
-      } catch {
-        if (text.trim()) detail = `HTTP ${res.status}: ${text.trim().slice(0, 160)}`
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_LIVE_MCP_PROBE_TIMEOUT_MS
+  const maxRetries = Math.max(0, Math.floor(opts.retries ?? DEFAULT_LIVE_MCP_PROBE_RETRIES))
+  const retryDelayMs = Math.max(0, Math.floor(opts.retryDelayMs ?? DEFAULT_LIVE_MCP_PROBE_RETRY_DELAY_MS))
+
+  let lastResult: LiveMcpProbeResult = { ok: false, tools: [], error: 'unreachable' }
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    if (attempt > 0 && retryDelayMs > 0) {
+      await new Promise<void>((resolve) => {
+        const t = setTimeout(resolve, retryDelayMs * attempt)
+        t.unref?.()
+      })
+    }
+    try {
+      const res = await fetchFn(url, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${botToken}`,
+          'content-type': 'application/json',
+          accept: 'application/json',
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+        signal: AbortSignal.timeout(timeoutMs),
+      })
+      if (!res.ok) {
+        const text = await res.text().catch(() => '')
+        let detail = `HTTP ${res.status}`
+        try {
+          const parsed = JSON.parse(text) as { error?: { code?: string; message?: string }; code?: string; message?: string }
+          const code = parsed.error?.code ?? parsed.code
+          const msg = parsed.error?.message ?? parsed.message
+          if (code || msg) detail = `HTTP ${res.status} ${code ?? ''}${msg ? `: ${msg}` : ''}`.trim()
+        } catch {
+          if (text.trim()) detail = `HTTP ${res.status}: ${text.trim().slice(0, 160)}`
+        }
+        lastResult = { ok: false, tools: [], status: res.status, error: detail }
+        if (attempt < maxRetries && RETRYABLE_MCP_PROBE_STATUSES.has(res.status)) continue
+        return lastResult
       }
-      return { ok: false, tools: [], status: res.status, error: detail }
-    }
-    const body = (await res.json()) as {
-      result?: { tools?: Array<{ name?: unknown }> }
-      error?: { code?: number; message?: string }
-    }
-    if (body?.error) {
-      return {
+      const body = (await res.json()) as {
+        result?: { tools?: Array<{ name?: unknown }> }
+        error?: { code?: number; message?: string }
+      }
+      if (body?.error) {
+        return {
+          ok: false,
+          tools: [],
+          status: res.status,
+          error: `MCP error ${body.error.code ?? ''}: ${body.error.message ?? 'unknown'}`.trim(),
+        }
+      }
+      const rawTools = Array.isArray(body?.result?.tools) ? body.result.tools : []
+      const tools = rawTools
+        .map((t) => (typeof t?.name === 'string' ? t.name : ''))
+        .filter((n) => n.length > 0)
+      return { ok: true, tools, status: res.status }
+    } catch (err) {
+      lastResult = {
         ok: false,
         tools: [],
-        status: res.status,
-        error: `MCP error ${body.error.code ?? ''}: ${body.error.message ?? 'unknown'}`.trim(),
+        error: err instanceof Error ? err.message : String(err),
       }
-    }
-    const rawTools = Array.isArray(body?.result?.tools) ? body.result.tools : []
-    const tools = rawTools
-      .map((t) => (typeof t?.name === 'string' ? t.name : ''))
-      .filter((n) => n.length > 0)
-    return { ok: true, tools, status: res.status }
-  } catch (err) {
-    return {
-      ok: false,
-      tools: [],
-      error: err instanceof Error ? err.message : String(err),
+      if (attempt < maxRetries) continue
+      return lastResult
     }
   }
+  return lastResult
 }
 
 /**

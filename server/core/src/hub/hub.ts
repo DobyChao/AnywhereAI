@@ -1622,7 +1622,18 @@ export class Hub {
   private markBotSessionHydrated(sessionId: string, botId: string, deviceId: string, agentId: string): void {
     const curLink = this.links.get(deviceId)
     if (curLink) {
+      this.hydratedBotSessionLinks.delete(sessionId)
       this.hydratedBotSessionLinks.set(sessionId, { link: curLink, botId, deviceId, agentId })
+      if (this.hydratedBotSessionLinks.size > 2_000) {
+        for (const [sid, rec] of this.hydratedBotSessionLinks) {
+          if (this.links.get(rec.deviceId) !== rec.link) this.hydratedBotSessionLinks.delete(sid)
+        }
+        while (this.hydratedBotSessionLinks.size > 2_000) {
+          const oldest = this.hydratedBotSessionLinks.keys().next().value
+          if (oldest === undefined) break
+          this.hydratedBotSessionLinks.delete(oldest)
+        }
+      }
     }
   }
 
@@ -2542,7 +2553,14 @@ export class Hub {
       // RPC itself uses the same budget so the default 4 s node timeout cannot turn a slow start into "no models".
       value = await this.callDevice(deviceId, 'node.agent.catalog', { agentId: effectiveAgentId }, 30_000)
       this.catalogs.set(key, { at: now, value })
-      if (this.catalogs.size > 500) for (const [k, v] of this.catalogs) if (now - v.at >= 60_000) this.catalogs.delete(k)
+      if (this.catalogs.size > 500) {
+        for (const [k, v] of this.catalogs) if (now - v.at >= 60_000) this.catalogs.delete(k)
+        while (this.catalogs.size > 500) {
+          const oldest = this.catalogs.keys().next().value
+          if (oldest === undefined) break
+          this.catalogs.delete(oldest)
+        }
+      }
     }
     if (regBot && regBot.status !== 'deleted' && (regBot.model || regBot.effort)) {
       return {
@@ -3087,12 +3105,24 @@ export class Hub {
             if (fresh.last_seq > 0 && !(await this.hasOnlyImportEvents(row.id, fresh.engine_ref))) return
             let task = this.externalCatchupInFlight.get(row.id)
             if (!task) {
+              this.externalCatchupAt.delete(row.id)
               this.externalCatchupAt.set(row.id, this.nowMs())
+              while (this.externalCatchupAt.size > 4_096) {
+                const oldest = this.externalCatchupAt.keys().next().value
+                if (oldest === undefined) break
+                this.externalCatchupAt.delete(oldest)
+              }
               task = this.syncExternalSession(row.id)
                 .then((res) => {
                   if (res.importedEvents > 0) {
                     sessionsSynced++
-                    this.externalCatchupAt.set(row.id, this.nowMs())
+                    this.externalCatchupAt.delete(row.id)
+              this.externalCatchupAt.set(row.id, this.nowMs())
+              while (this.externalCatchupAt.size > 4_096) {
+                const oldest = this.externalCatchupAt.keys().next().value
+                if (oldest === undefined) break
+                this.externalCatchupAt.delete(oldest)
+              }
                   }
                 })
                 .catch(async (err: unknown) => {

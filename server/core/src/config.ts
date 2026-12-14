@@ -131,8 +131,8 @@ export const ConfigSchema = z.object({
   /** Allow loopback endpoints (127.0.0.1 / localhost / ::1) for Web Push delivery (local dev/tests only). */
   AA_PUSH_ALLOW_LOOPBACK: bool.default(false),
   /** SSE durable replay retention & row cap per stream kind (`client` / `chief`). */
-  AA_SSE_REPLAY_RETENTION_HOURS: int(24, 1, 720),
-  AA_SSE_REPLAY_MAX_ROWS: int(100_000, 100, 5_000_000),
+  AA_SSE_REPLAY_RETENTION_HOURS: int(6, 1, 720),
+  AA_SSE_REPLAY_MAX_ROWS: int(10_000, 100, 5_000_000),
   /** Allow plain http:// for non-loopback CalDAV/ICS hosts (self-hosted LAN servers). */
   AA_CALENDAR_ALLOW_INSECURE_HTTP: bool.default(false),
   /** Allow loopback hosts (127.0.0.1 / localhost / ::1) for CalDAV/ICS/Feishu calendar sync (local dev/tests only). */

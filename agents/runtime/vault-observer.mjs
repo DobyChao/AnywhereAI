@@ -106,22 +106,61 @@ export function createVaultContextMessage(text,summary='Vault notice'){
   }),
  })
 }
+const MAX_LAST_SEEN_ENTRIES=64
+const MAX_LAST_SEEN_TOTAL_CHARS=4*1024*1024
+const MAX_PRE_SNAPSHOTS=64
+const MAX_PRE_SNAPSHOT_TOTAL_CHARS=4*1024*1024
+const MAX_GUIDE_READS=128
 export function installVaultObserver(ctx,{root,emit,requestObserve}){
  const reads=new Map(),lastSeen=new Map(),preSnapshots=new Map(),work=new Set(),handledCalls=new Set()
+ let lastSeenChars=0,preSnapshotChars=0
  const callKeyOf=exec=>typeof exec?.callId==='string'&&exec.callId?`${exec.agent?.id??''}\0${exec.callId}`:undefined
  const markHandled=key=>{if(!key)return;handledCalls.add(key);if(handledCalls.size>512){const first=handledCalls.values().next().value;if(first!==undefined)handledCalls.delete(first)}}
+ const snapCharSize=snap=>{let total=0;for(const v of snap.values()){if(typeof v?.body==='string')total+=v.body.length}return total}
  const setLastSeen=(agentId,path,body)=>{
   if(typeof agentId!=='string'||!agentId||typeof path!=='string'||!path||typeof body!=='string')return
   const key=agentId+'\0'+path
-  lastSeen.delete(key)
+  const prev=lastSeen.get(key)
+  if(prev){lastSeenChars-=prev.body.length;lastSeen.delete(key)}
   lastSeen.set(key,{body,hash:sha256(body)})
-  if(lastSeen.size>256){const first=lastSeen.keys().next().value;if(first!==undefined)lastSeen.delete(first)}
+  lastSeenChars+=body.length
+  while(lastSeen.size>MAX_LAST_SEEN_ENTRIES||(lastSeenChars>MAX_LAST_SEEN_TOTAL_CHARS&&lastSeen.size>1)){
+   const first=lastSeen.keys().next().value
+   if(first===undefined)break
+   const evicted=lastSeen.get(first)
+   if(evicted)lastSeenChars-=evicted.body.length
+   lastSeen.delete(first)
+  }
  }
  const setPreSnapshot=(key,snap)=>{
   if(!key||!snap||snap.size===0)return
-  preSnapshots.delete(key)
+  const prev=preSnapshots.get(key)
+  if(prev){preSnapshotChars-=snapCharSize(prev);preSnapshots.delete(key)}
+  const added=snapCharSize(snap)
   preSnapshots.set(key,snap)
-  if(preSnapshots.size>256){const first=preSnapshots.keys().next().value;if(first!==undefined)preSnapshots.delete(first)}
+  preSnapshotChars+=added
+  while(preSnapshots.size>MAX_PRE_SNAPSHOTS||(preSnapshotChars>MAX_PRE_SNAPSHOT_TOTAL_CHARS&&preSnapshots.size>1)){
+   const first=preSnapshots.keys().next().value
+   if(first===undefined)break
+   const evicted=preSnapshots.get(first)
+   if(evicted)preSnapshotChars-=snapCharSize(evicted)
+   preSnapshots.delete(first)
+  }
+ }
+ const takePreSnapshot=key=>{
+  if(!key)return undefined
+  const snap=preSnapshots.get(key)
+  if(snap){preSnapshotChars-=snapCharSize(snap);preSnapshots.delete(key)}
+  return snap
+ }
+ const setGuideRead=(key,held)=>{
+  reads.delete(key)
+  reads.set(key,held)
+  while(reads.size>MAX_GUIDE_READS){
+   const first=reads.keys().next().value
+   if(first===undefined)break
+   reads.delete(first)
+  }
  }
 
  // Capture pre-edit disk state (both existing files and non-existent creation targets inside Vault)
@@ -227,7 +266,7 @@ export function installVaultObserver(ctx,{root,emit,requestObserve}){
       if(held.body!==body){held.body=body;held.seen.clear()}
       const expected=body.split(/\r?\n/);if(expected.at(-1)==='')expected.pop()
       for(const line of value.lines)if(Number.isInteger(line.number)&&expected[line.number-1]===line.text)held.seen.add(line.number)
-      reads.set(key,held)
+      setGuideRead(key,held)
       // A guide is considered read when every NON-EMPTY line was returned. Some providers omit blank lines from `lines`
       // (while keeping the real line numbers), so requiring blank lines to match would make large guides impossible to
       // complete; a truncated window still misses later non-empty lines and stays unread.
@@ -307,8 +346,7 @@ export function installVaultObserver(ctx,{root,emit,requestObserve}){
   const name=exec?.name
   if(!OBSERVED_TOOLS.has(name))return next()
   const key=callKeyOf(exec)
-  const preSnapMap=key?preSnapshots.get(key):undefined
-  if(key)preSnapshots.delete(key)
+  const preSnapMap=takePreSnapshot(key)
   let inspected
   try{inspected=await inspectTool(exec,result,preSnapMap)}catch{
     if(preSnapMap&&preSnapMap.size>0){
@@ -391,8 +429,7 @@ export function installVaultObserver(ctx,{root,emit,requestObserve}){
  // Fallback for shell redirections and environments where only `tools/result` is emitted.
  const recordFallback=async(exec,result)=>{
   const key=callKeyOf(exec)
-  const preSnapMap=key?preSnapshots.get(key):undefined
-  if(key)preSnapshots.delete(key)
+  const preSnapMap=takePreSnapshot(key)
   if(key&&handledCalls.has(key)){handledCalls.delete(key);return}
   const shellArgs=exec.arguments??exec.args
   if(typeof shellArgs?.command==='string'){await recordShell(exec,result);return}

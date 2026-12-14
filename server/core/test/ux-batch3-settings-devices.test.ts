@@ -13,6 +13,7 @@ import assert from 'node:assert/strict'
 import { makeEnv, nodeHello, stopShared, TestDevice } from './helpers.ts'
 import { maskApiKey } from '../src/chief/model-config.ts'
 import { listHubGatewayModels, verifyHubGatewayModel } from '../src/chief/model-gateway.ts'
+import { createSsrfGuardedFetch, McpSsrfError } from '../src/mcp/ssrf.ts'
 
 test('Batch 3 backend: maskApiKey + SSRF-guarded model gateway discovery & verification (pure unit)', async () => {
   assert.equal(maskApiKey('sk-ant-api03-abcdef123456a8f2'), 'sk-...a8f2')
@@ -22,12 +23,42 @@ test('Batch 3 backend: maskApiKey + SSRF-guarded model gateway discovery & verif
   // SSRF guard must block cloud metadata & RFC 1918 private gateways
   await assert.rejects(
     () => listHubGatewayModels({ protocol: 'openai', baseUrl: 'http://169.254.169.254/latest', apiKey: 'sk-test-12345678' }),
-    (err: any) => err?.code === 'E_VALIDATION' && /security policy/i.test(String(err?.message)),
+    (err: any) => err?.code === 'E_VALIDATION' && /security policy/i.test(String(err?.message)) && err?.details?.gatewayError === 'E_HTTPS_REQUIRED',
   )
   await assert.rejects(
     () => verifyHubGatewayModel({ protocol: 'openai', baseUrl: 'http://10.0.0.1:8080/v1', apiKey: 'sk-test-12345678', model: 'gpt-4o' }),
-    (err: any) => err?.code === 'E_VALIDATION' && /security policy/i.test(String(err?.message)),
+    (err: any) => err?.code === 'E_VALIDATION' && /security policy/i.test(String(err?.message)) && err?.details?.gatewayError === 'E_HTTPS_REQUIRED',
   )
+  // Even with allowInsecureHttp: true, cloud metadata & RFC 1918 private IPs MUST still be blocked
+  await assert.rejects(
+    () => listHubGatewayModels({ protocol: 'openai', baseUrl: 'http://169.254.169.254/latest', apiKey: 'sk-test-12345678', allowInsecureHttp: true }),
+    (err: any) => err?.code === 'E_VALIDATION' && err?.details?.reason === 'private_endpoint',
+  )
+  await assert.rejects(
+    () => verifyHubGatewayModel({ protocol: 'openai', baseUrl: 'http://10.0.0.1:8080/v1', apiKey: 'sk-test-12345678', model: 'gpt-4o', allowInsecureHttp: true }),
+    (err: any) => err?.code === 'E_VALIDATION' && err?.details?.reason === 'private_endpoint',
+  )
+  // Explicit allowInsecureHttp: true permits public plain-HTTP endpoints while default rejects them
+  const strictPublicFetch = createSsrfGuardedFetch({
+    allowRedirects: false,
+    lookup: async () => ['93.184.216.34'],
+    fetchFn: async () => new Response('ok', { status: 200 }),
+  })
+  await assert.rejects(
+    () => strictPublicFetch('http://gateway.example.com/v1/models'),
+    (err: unknown) => err instanceof McpSsrfError && err.code === 'insecure',
+  )
+  const optedInPublicFetch = createSsrfGuardedFetch({
+    allowRedirects: false,
+    allowInsecureHttp: true,
+    lookup: async () => ['93.184.216.34'],
+    fetchFn: async () => new Response(JSON.stringify({ data: [{ id: 'gpt-6.1-sol' }] }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    }),
+  })
+  const optedInRes = await optedInPublicFetch('http://gateway.example.com/v1/models')
+  assert.equal(optedInRes.status, 200)
 
   // Mock gateway verification + listing (OpenAI & Anthropic)
   const mockOpenAiFetch: typeof fetch = async (input) => {
@@ -223,6 +254,19 @@ test('Batch 3 backend integration: device rename, pair/join SSE, chief-model api
       () => env.core.chief.modelConfig.resolveApiKeyForUrl('openai', 'https://other.example.com/v1'),
       (err: any) => err?.code === 'E_VALIDATION',
     )
+
+    // 4b. Chief model REST endpoints accept optional allowInsecureHttp and return E_HTTPS_REQUIRED when omitted on plain HTTP
+    const httpRejected = await env.http('POST', '/api/v1/server/chief-model/models', {
+      body: { protocol: 'openai', baseUrl: 'http://10.0.0.1:8080/v1', apiKey: 'sk-test-12345678' },
+    })
+    assert.equal(httpRejected.status, 400)
+    assert.equal((httpRejected.body as any)?.error?.details?.gatewayError, 'E_HTTPS_REQUIRED')
+
+    const httpOptedInPrivate = await env.http('POST', '/api/v1/server/chief-model/test', {
+      body: { protocol: 'openai', baseUrl: 'http://10.0.0.1:8080/v1', apiKey: 'sk-test-12345678', model: 'gpt-6.1-sol', allowInsecureHttp: true },
+    })
+    assert.equal(httpOptedInPrivate.status, 400)
+    assert.equal((httpOptedInPrivate.body as any)?.error?.details?.reason, 'private_endpoint')
 
     // 5. POST /api/v1/sources/:id/test
     const createRes = await env.http('POST', '/api/v1/sources', {

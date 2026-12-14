@@ -1188,9 +1188,19 @@ export class McpRelayService {
       }
       // Server-initiated notification or request: forward to any open GET SSE downstream streams
       const frame = `event: message\ndata: ${JSON.stringify(parsed)}\n\n`
+      const MAX_DOWNSTREAM_BACKLOG = 2 * 1024 * 1024
       for (const raw of [...bridge.downstreamStreams]) {
         try {
-          if (!raw.destroyed && !raw.writableEnded) raw.write(frame)
+          if (raw.destroyed || raw.writableEnded) {
+            bridge.downstreamStreams.delete(raw)
+            continue
+          }
+          if (raw.writableLength > MAX_DOWNSTREAM_BACKLOG) {
+            bridge.downstreamStreams.delete(raw)
+            try { raw.end() } catch { /* ignore */ }
+            continue
+          }
+          raw.write(frame)
         } catch {
           bridge.downstreamStreams.delete(raw)
         }

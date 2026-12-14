@@ -34,8 +34,8 @@ export class Outbox {
 
   constructor(opts: OutboxOptions = {}) {
     this.file = opts.file
-    this.maxBytes = opts.maxBytes ?? 50 * 1024 * 1024
-    this.maxEntries = opts.maxEntries ?? 100_000
+    this.maxBytes = opts.maxBytes ?? 16 * 1024 * 1024
+    this.maxEntries = opts.maxEntries ?? 25_000
     if (this.file !== undefined && existsSync(this.file)) this.load(this.file)
   }
 

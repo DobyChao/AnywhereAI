@@ -207,6 +207,7 @@ async function packPath(db: Db, path: string, revs: number[]): Promise<number> {
     let n = 0
     for (const rev of [...revs].sort((a, b) => b - a)) {
       const row = own.get(rev)
+      own.delete(rev)
       const base = nextOf.get(rev)
       if (!row || base === undefined) continue
       let baseFull = known.get(base)
@@ -215,9 +216,19 @@ async function packPath(db: Db, path: string, revs: number[]): Promise<number> {
         baseFull = kind === 'rdelta' || !own.has(base) ? await readRevisionBody(c, path, base) : { body: own.get(base)!.body, depth: 0 }
         if (!baseFull) continue
       }
+      // Once `rev` finishes using `base`, keep only a small sliding window in `known` so packing long histories
+      // doesn't retain every reconstructed document body in RAM simultaneously.
+      const keepKnown = (r: number, val: { body: string; depth: number }): void => {
+        known.set(r, val)
+        if (known.size > 4) {
+          for (const k of known.keys()) {
+            if (k !== r && k !== base) { known.delete(k); if (known.size <= 4) break }
+          }
+        }
+      }
       const markBase = async (): Promise<void> => {
         await c.query(`UPDATE document_revisions SET body_kind = 'base' WHERE path = $1 AND revision = $2 AND body_kind = 'full'`, [path, rev])
-        known.set(rev, { body: row.body, depth: 0 })
+        keepKnown(rev, { body: row.body, depth: 0 })
         n++
       }
       // Never touch a row whose stored text does not match its own hash: leave it exactly as it is.
@@ -230,7 +241,7 @@ async function packPath(db: Db, path: string, revs: number[]): Promise<number> {
           WHERE path = $1 AND revision = $2 AND body_kind = 'full'`,
         [path, rev, delta, base],
       )
-      known.set(rev, { body: row.body, depth: baseFull.depth + 1 })
+      keepKnown(rev, { body: row.body, depth: baseFull.depth + 1 })
       n++
     }
     return n
@@ -256,7 +267,7 @@ async function packChangesetDocs(db: Db, budget: number): Promise<number> {
       `SELECT cd.changeset_id, cd.path, cd.prev_body, cd.next_body,
               f.prev_revision::text AS prev_cand, ph.body_hash AS prev_hash,
               l.revision::text AS next_cand, l.body_hash AS next_hash
-         FROM (SELECT changeset_id, path, prev_body, next_body FROM changeset_docs WHERE NOT packed LIMIT 500) cd
+         FROM (SELECT changeset_id, path, prev_body, next_body FROM changeset_docs WHERE NOT packed LIMIT 50) cd
          LEFT JOIN LATERAL (SELECT prev_revision FROM document_revisions r
                              WHERE r.changeset_id = cd.changeset_id AND r.path = cd.path ORDER BY r.revision ASC LIMIT 1) f ON true
          LEFT JOIN document_revisions ph ON ph.path = cd.path AND ph.revision = f.prev_revision

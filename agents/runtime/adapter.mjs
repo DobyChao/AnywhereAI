@@ -18,23 +18,99 @@ const BUFFERABLE_UNROUTED_TYPES = new Set([
   'subagent-end',
 ])
 
+const unroutedMetaByStore = new WeakMap()
+
+function estimateFrameBytes(message) {
+  if (!message || typeof message !== 'object') return 64
+  if (message.type === 'assistant-stream') {
+    const t = message.frame?.chunk?.text
+    return 128 + (typeof t === 'string' ? t.length * 2 : 64)
+  }
+  if (message.type === 'session-event') {
+    try { return Math.max(128, JSON.stringify(message.event ?? '').length * 2) } catch { return 1024 }
+  }
+  return 256
+}
+
+function getUnroutedMeta(store) {
+  let meta = unroutedMetaByStore.get(store)
+  if (!meta) {
+    meta = { totalBytes: 0, sessionBytes: new Map(), sessionAt: new Map(), itemBytes: new WeakMap() }
+    unroutedMetaByStore.set(store, meta)
+  }
+  return meta
+}
+
+function deleteUnroutedSession(store, id) {
+  store.delete(id)
+  const meta = unroutedMetaByStore.get(store)
+  if (!meta) return
+  const prev = meta.sessionBytes.get(id) ?? 0
+  if (prev > 0) meta.totalBytes = Math.max(0, meta.totalBytes - prev)
+  meta.sessionBytes.delete(id)
+  meta.sessionAt.delete(id)
+}
+
 /**
  * Bounded per-session early-frame buffer that preserves durable `session-event` / request / subagent frames
  * (`turn/start`, `assistant/message`, `turn/end`) by evicting ephemeral `assistant-stream` chunks first.
+ * Enforces per-session frame cap, session count cap, optional TTL eviction, and total byte budget.
  */
-export function bufferUnroutedMessage(store, id, message, { maxPerSession = 512, maxSessions = 64 } = {}) {
+export function bufferUnroutedMessage(
+  store,
+  id,
+  message,
+  { maxPerSession = 512, maxSessions = 64, maxTotalBytes = 4 * 1024 * 1024, ttlMs = 30_000, now = Date.now() } = {},
+) {
   if (!id || !message || !BUFFERABLE_UNROUTED_TYPES.has(message.type)) return false
+  const meta = getUnroutedMeta(store)
+  // Expire stale unrouted sessions first so orphaned native IDs never pin memory across idle periods.
+  if (ttlMs > 0 && store.size > 0) {
+    const cutoff = now - ttlMs
+    for (const [sid, ts] of meta.sessionAt) {
+      if (sid !== id && ts < cutoff) deleteUnroutedSession(store, sid)
+    }
+  }
   const pending = store.get(id) ?? []
+  const msgBytes = estimateFrameBytes(message)
+  meta.itemBytes.set(message, msgBytes)
   pending.push(message)
+  let sBytes = (meta.sessionBytes.get(id) ?? 0) + msgBytes
+  meta.totalBytes += msgBytes
+
   if (pending.length > maxPerSession) {
     const streamIdx = pending.findIndex((m) => m?.type === 'assistant-stream')
-    if (streamIdx >= 0) pending.splice(streamIdx, 1)
-    else pending.shift()
+    const removed = streamIdx >= 0 ? pending.splice(streamIdx, 1)[0] : pending.shift()
+    const rb = meta.itemBytes.get(removed) ?? 0
+    sBytes = Math.max(0, sBytes - rb)
+    meta.totalBytes = Math.max(0, meta.totalBytes - rb)
   }
+  // Refresh Map insertion order (LRU) so active sessions are evicted last.
+  store.delete(id)
   store.set(id, pending)
-  if (store.size > maxSessions) {
+  meta.sessionBytes.set(id, sBytes)
+  meta.sessionAt.delete(id)
+  meta.sessionAt.set(id, now)
+
+  while (store.size > maxSessions) {
     const oldest = store.keys().next().value
-    if (oldest !== undefined && oldest !== id) store.delete(oldest)
+    if (oldest === undefined || oldest === id) break
+    deleteUnroutedSession(store, oldest)
+  }
+  if (maxTotalBytes > 0) {
+    while (meta.totalBytes > maxTotalBytes && store.size > 1) {
+      const oldest = store.keys().next().value
+      if (oldest === undefined || oldest === id) break
+      deleteUnroutedSession(store, oldest)
+    }
+    while (meta.totalBytes > maxTotalBytes && pending.length > 1) {
+      const streamIdx = pending.findIndex((m) => m?.type === 'assistant-stream')
+      const removed = streamIdx >= 0 ? pending.splice(streamIdx, 1)[0] : pending.shift()
+      const rb = meta.itemBytes.get(removed) ?? 0
+      sBytes = Math.max(0, sBytes - rb)
+      meta.totalBytes = Math.max(0, meta.totalBytes - rb)
+      meta.sessionBytes.set(id, sBytes)
+    }
   }
   return true
 }
@@ -204,6 +280,18 @@ function isTransientVaultObserveError(error) {
 
 export function createDshAdapter({channel,DraftEmitter,model='deepseek-flash',role='chief',observeVault,catalog,fixedBotId,forkSupported=false,vaultObserveRetryDelaysMs}) {
   const sessions=new Map(),opening=new Map(),routes=new Map(),runs=new Set(),unrouted=new Map(),botTasks=new Map()
+  const routeOwner = Symbol(fixedBotId ? `dsh-adapter:${fixedBotId}` : `dsh-adapter:${role}`)
+  // Track native sessionIds known from runtime-state to belong to OTHER bots so a fixedBotId adapter
+  // never copies sibling bots' frames into its `unrouted` buffer before they finish binding.
+  const foreignBotSessionIds = new Set()
+  const claimSessionRoute = (nativeId, routeEntry) => {
+    routes.set(nativeId, routeEntry)
+    channel.claimRoute?.(nativeId, routeOwner)
+  }
+  const releaseSessionRoute = (nativeId) => {
+    routes.delete(nativeId)
+    channel.releaseRoute?.(nativeId, routeOwner)
+  }
   let disposed=false
   const observeVaultWithRetry=async(payload,hasWrites,session)=>{
     const delays=Array.isArray(vaultObserveRetryDelaysMs)
@@ -245,16 +333,30 @@ export function createDshAdapter({channel,DraftEmitter,model='deepseek-flash',ro
   const routeMessage=message=>{
     if(message.type==='runtime-state'){
       const bots=Object.values(message.state?.bots??{})
+      if (fixedBotId !== undefined) {
+        foreignBotSessionIds.clear()
+        for (const bot of bots) {
+          if (!bot || bot.id === fixedBotId) continue
+          if (typeof bot.sessionId === 'string' && bot.sessionId !== '' && !routes.has(bot.sessionId)) {
+            foreignBotSessionIds.add(bot.sessionId)
+            deleteUnroutedSession(unrouted, bot.sessionId)
+          }
+          if (typeof bot.id === 'string' && bot.id !== '' && !routes.has(bot.id)) {
+            foreignBotSessionIds.add(bot.id)
+          }
+        }
+      }
       for(const bot of bots){
         if(!bot?.sessionId||routes.has(bot.sessionId)||!bot.createdBy)continue
         const parent=bots.find(b=>b.id===bot.createdBy), parentRoute=routes.get(parent?.sessionId??bot.createdBy)
         if(!parentRoute)continue
         const owner=sessions.get(parentRoute.sessionId),path=[...parentRoute.path,bot.id]
-        routes.set(bot.sessionId,{sessionId:owner.sessionId,path});owner.projectors.set(bot.sessionId,new DshProjector(e=>owner.emitter.emit(e,path)))
+        claimSessionRoute(bot.sessionId,{sessionId:owner.sessionId,path});owner.projectors.set(bot.sessionId,new DshProjector(e=>owner.emitter.emit(e,path)))
         botTasks.set(bot.sessionId,{id:bot.id,name:bot.name,parentPath:parentRoute.path})
         owner.emitter.emit({kind:'session_linked',parent:parent?.sessionId??bot.createdBy,child:bot.sessionId,via:'tool_call'})
-        for(const pending of unrouted.get(bot.sessionId)??[])routeMessage(pending)
-        unrouted.delete(bot.sessionId)
+        const pending=unrouted.get(bot.sessionId)??[]
+        deleteUnroutedSession(unrouted,bot.sessionId)
+        for(const item of pending)routeMessage(item)
       }
       return
     }
@@ -267,13 +369,19 @@ export function createDshAdapter({channel,DraftEmitter,model='deepseek-flash',ro
         const nextCw = Number.isFinite(message.contextWindow) && message.contextWindow > 0 ? Math.round(message.contextWindow) : s.lastContextWindow
         if (nextCw !== undefined) s.lastContextWindow = nextCw
         s.ref = message.engineRef
-        routes.set(message.engineRef, { sessionId: s.sessionId, path: [] })
+        claimSessionRoute(message.engineRef, { sessionId: s.sessionId, path: [] })
         if (!sameRef) {
           // A rotated part supersedes the previous root part; clear stale running/compacting state so
           // a historical part whose final closer never arrived can never pin `s.state()` to `'running'`.
           if (prevRef && prevRef !== message.engineRef) {
             const prevProj = s.projectors.get(prevRef)
             if (prevProj) prevProj.running = false
+            // Keep at most the previous root projector in case late tail events arrive; prune older rotated parts.
+            const rootKeys = [...s.projectors.keys()].filter((k) => routes.get(k)?.path?.length === 0 && k !== message.engineRef && k !== prevRef)
+            for (const oldKey of rootKeys) {
+              s.projectors.delete(oldKey)
+              releaseSessionRoute(oldKey)
+            }
           }
           s.projector = new DshProjector(s.emitFromProjector)
           if (s.lastProjectedPlanMode !== undefined) s.projector.syncPlanMode?.(s.lastProjectedPlanMode)
@@ -286,7 +394,7 @@ export function createDshAdapter({channel,DraftEmitter,model='deepseek-flash',ro
         // so opening `turn/start`, `user/message`, and head `text_delta` frames are never silently discarded.
         const buffered = unrouted.get(message.engineRef)
         if (buffered && buffered.length > 0) {
-          unrouted.delete(message.engineRef)
+          deleteUnroutedSession(unrouted, message.engineRef)
           for (const pending of buffered) routeMessage(pending)
         }
       }
@@ -307,7 +415,12 @@ export function createDshAdapter({channel,DraftEmitter,model='deepseek-flash',ro
           }:{}),
         })
       }
-      bufferUnroutedMessage(unrouted, message.id, message)
+      // Do NOT copy sibling Bots' frames into this adapter's `unrouted` buffer once another adapter on the
+      // shared HostChannel has claimed this native session id (or runtime-state identified it as a foreign Bot).
+      if (channel.isRouteClaimedByOther?.(message.id, routeOwner) || foreignBotSessionIds.has(message.id)) {
+        return
+      }
+      bufferUnroutedMessage(unrouted, message.id, message, { maxPerSession: 256, maxSessions: 32 })
       return
     }
     if(message.type==='vault-observation'){
@@ -389,7 +502,7 @@ export function createDshAdapter({channel,DraftEmitter,model='deepseek-flash',ro
       })
       return
     }
-    if(!s.observing&&bufferUnroutedMessage(unrouted,message.id,message))return
+    if(!s.observing&&bufferUnroutedMessage(unrouted,message.id,message,{maxPerSession:256,maxSessions:32}))return
     const projector=s.projectors.get(message.id)
     if(message.type==='session-event'){
       const bot=botTasks.get(message.id)
@@ -402,13 +515,27 @@ export function createDshAdapter({channel,DraftEmitter,model='deepseek-flash',ro
     if(message.type==='request-open'&&message.request&&!s.pending.has(message.request.requestId)){s.pending.set(message.request.requestId,{...message.request,nativeSessionId:message.id});s.emitter.emit(message.request,route.path)}
     if(message.type==='request-closed'&&s.pending.has(message.requestId)&&!s.answering?.has(message.requestId)){s.pending.delete(message.requestId);s.emitter.emit({kind:'app_request_cancelled',requestId:message.requestId},route.path)}
     if(message.type==='subagent-linked'||message.type==='subagent-start'){
-      const path=[...route.path,message.childId];const first=!routes.has(message.childId);routes.set(message.childId,{sessionId:s.sessionId,path})
+      const path=[...route.path,message.childId];const first=!routes.has(message.childId);claimSessionRoute(message.childId,{sessionId:s.sessionId,path})
       if(!s.projectors.has(message.childId))s.projectors.set(message.childId,new DshProjector(e=>s.emitter.emit(e,path)))
       if(first)s.emitter.emit({kind:'session_linked',parent:message.id,child:message.childId,via:'tool_call'})
       if(message.type==='subagent-start'){s.children.add(message.childId);const run=message.runId||message.childId;if(!runs.has(run)){runs.add(run);s.emitter.emit({kind:'task_started',taskId:message.runId||message.childId,taskType:'agent',childSessionId:message.childId,description:message.info?.label||'DSH subagent'},route.path)}}
-      const buffered=unrouted.get(message.childId)??[];unrouted.delete(message.childId);for(const pending of buffered)routeMessage(pending)
+      const buffered=unrouted.get(message.childId)??[];deleteUnroutedSession(unrouted,message.childId);for(const pending of buffered)routeMessage(pending)
     }
-    if(message.type==='subagent-end'){runs.delete(message.runId||message.childId);s.children.delete(message.childId);const childProj=s.projectors.get(message.childId);if(childProj)childProj.running=false;s.emitter.emit({kind:'task_ended',taskId:message.runId||message.childId,status:message.info?.stopReason==='completed'?'completed':message.info?.stopReason==='interrupted'?'stopped':'failed',summary:(message.info?.lastAssistantMessage??[]).filter(b=>b.type==='text').map(b=>b.text).join('')},route.path)}
+    if(message.type==='subagent-end'){
+      runs.delete(message.runId||message.childId);s.children.delete(message.childId)
+      const childProj=s.projectors.get(message.childId)
+      if(childProj){childProj.running=false;childProj.tools?.clear?.();childProj.toolMeta?.clear?.();childProj.pendingCommands?.clear?.()}
+      s.emitter.emit({kind:'task_ended',taskId:message.runId||message.childId,status:message.info?.stopReason==='completed'?'completed':message.info?.stopReason==='interrupted'?'stopped':'failed',summary:(message.info?.lastAssistantMessage??[]).filter(b=>b.type==='text').map(b=>b.text).join('')},route.path)
+      // Bound historical subagent projectors so long-running Chief sessions don't retain hundreds of finished child projectors.
+      if(s.projectors.size>16){
+        for(const [pid,proj] of s.projectors){
+          if(pid===s.ref||proj.running||s.children.has(pid)||routes.get(pid)?.path?.length===0)continue
+          s.projectors.delete(pid)
+          releaseSessionRoute(pid)
+          if(s.projectors.size<=16)break
+        }
+      }
+    }
   }
   const off=channel.onMessage(routeMessage)
   return {
@@ -550,7 +677,7 @@ export function createDshAdapter({channel,DraftEmitter,model='deepseek-flash',ro
         const initCw=Number.isFinite(held?.contextWindow)&&held.contextWindow>0?Math.round(held.contextWindow):catalogContextWindow(opts.model)
         if(initCw!==undefined){s.lastContextWindow=initCw;projector.syncContextWindow?.(initCw)}
         if(held?.running===true)projector.running=true
-        s.ref=held.engineRef;routes.set(s.ref,{sessionId:s.sessionId,path:[]});s.projectors.set(s.ref,projector)
+        s.ref=held.engineRef;claimSessionRoute(s.ref,{sessionId:s.sessionId,path:[]});s.projectors.set(s.ref,projector)
         Object.assign(s,{
         engineRef:()=>s.ref,whenEngineRef:async()=>s.ref,
         state:()=>s.closed?'closed':(s.promptPending||s.pending.size>0||[...s.projectors.values()].some(p=>p.running))?'running':'idle',
@@ -690,7 +817,7 @@ export function createDshAdapter({channel,DraftEmitter,model='deepseek-flash',ro
         // (the node treats a missing method as an unsupported engine, so both are optional there).
         async listSubagents(){const r=await channel.request('subagents.list',{platformSessionId:s.sessionId});return{supported:r?.supported!==false,subagents:Array.isArray(r?.subagents)?r.subagents:[]}},
         async promptSubagent(input){const r=await channel.request('subagents.prompt',{platformSessionId:s.sessionId,childSessionId:input.childId,text:input.text,delivery:input.delivery,...(typeof input.requestId==='string'?{requestId:input.requestId}:{})});return r&&typeof r==='object'?r:{}},
-        async close(){s.closed=true;clearPromptPending();try{await channel.request('stop',{platformSessionId:s.sessionId})}finally{sessions.delete(s.sessionId);for(const [id,r]of routes)if(r.sessionId===s.sessionId)routes.delete(id)}},
+        async close(){s.closed=true;clearPromptPending();try{await channel.request('stop',{platformSessionId:s.sessionId})}finally{sessions.delete(s.sessionId);s.projectors.clear();s.pending.clear();s.children.clear();for(const [id,r]of routes)if(r.sessionId===s.sessionId){releaseSessionRoute(id);botTasks.delete(id);deleteUnroutedSession(unrouted,id)}}},
       })
       // Opens that predated binding are replayed after listener registration by
       // one explicit native snapshot, without inventing a pending request.
@@ -721,7 +848,7 @@ export function createDshAdapter({channel,DraftEmitter,model='deepseek-flash',ro
         const off=onEvent(cb)
         if(!s.observing){
           s.observing=true
-          for(const [id,r]of routes)if(r.sessionId===s.sessionId){const buffered=unrouted.get(id)??[];unrouted.delete(id);for(const message of buffered)routeMessage(message)}
+          for(const [id,r]of routes)if(r.sessionId===s.sessionId){const buffered=unrouted.get(id)??[];deleteUnroutedSession(unrouted,id);for(const message of buffered)routeMessage(message)}
           const initModeId=cleanModeId(held?.modeId)
           if((typeof held?.planMode==='boolean'||initModeId!==undefined)&&(opts.planMode!==undefined||opts.modeId!==undefined||held?.planMode===true||(initModeId!==undefined&&initModeId!=='default'))){
             emitModeChange(typeof held?.planMode==='boolean'?held.planMode:undefined,initModeId)
@@ -759,7 +886,16 @@ export function createDshAdapter({channel,DraftEmitter,model='deepseek-flash',ro
       }
       return r??{}
     },
-    async dispose(){disposed=true;off();for(const s of sessions.values()){s.closed=true;s.clearPromptPending?.()}await channel.dispose()},
+    /** Detach this adapter from the shared HostChannel without terminating the host process (used on Bot delete). */
+    detach(){
+      disposed=true
+      off()
+      channel.releaseOwner?.(routeOwner)
+      for(const s of sessions.values()){s.closed=true;s.clearPromptPending?.();s.projectors.clear();s.pending.clear();s.children.clear()}
+      sessions.clear();opening.clear();routes.clear();runs.clear();unrouted.clear();botTasks.clear();foreignBotSessionIds.clear()
+      unroutedMetaByStore.delete(unrouted)
+    },
+    async dispose(){this.detach();await channel.dispose()},
     routeMessage,
     setVaultObserver(callback){observeVault=callback},
   }

@@ -24,11 +24,19 @@ export interface Sink {
 
 export interface FanoutOpts { coalesceMs: number; maxBacklog: number; maxBuffered: number }
 
+const MAX_COALESCED_DELTA_CHARS = 256 * 1024
+
 type Delta = SessionEvent & Record<string, unknown>
 function mergeKey(e: SessionEvent): string | null {
   const x = e as Delta
   switch (e.kind) {
     case 'text_delta': return `t|${JSON.stringify(e.agentPath)}|${String(x['messageId'] ?? '')}|${String(x['phase'] ?? '')}`
+    case 'reasoning': {
+      const c = x['content'] as { kind?: string; text?: unknown } | undefined
+      return c?.kind === 'text' && typeof c.text === 'string'
+        ? `r|${JSON.stringify(e.agentPath)}|${String(x['messageId'] ?? '')}`
+        : null
+    }
     case 'tool_call_input_delta': return `d|${JSON.stringify(e.agentPath)}|${String(x['callId'])}`
     case 'tool_call_progress': return x['outputDelta'] !== undefined && x['output'] === undefined ? `p|${JSON.stringify(e.agentPath)}|${String(x['callId'])}` : null
     default: return null
@@ -36,19 +44,35 @@ function mergeKey(e: SessionEvent): string | null {
 }
 const mergeField = (e: SessionEvent): 'text' | 'delta' | 'outputDelta' => (e.kind === 'text_delta' ? 'text' : e.kind === 'tool_call_input_delta' ? 'delta' : 'outputDelta')
 
-/** Merge two adjacent same-session, strictly contiguous (`next.seq === prev.seq + 1`), same-item delta StreamMsgs (`text_delta` / `tool_call_input_delta` / `tool_call_progress`). Returns null if not mergeable. */
+/** Merge two adjacent same-session, strictly contiguous (`next.seq === prev.seq + 1`), same-item delta StreamMsgs (`text_delta` / `reasoning` / `tool_call_input_delta` / `tool_call_progress`). Returns null if not mergeable. */
 export function coalesceStreamDelta(prev: StreamMsg, next: StreamMsg): StreamMsg | null {
   if (prev.type !== 'event' || next.type !== 'event') return null
   if (prev.event.sessionId !== next.event.sessionId) return null
   if (next.event.seq !== prev.event.seq + 1) return null
   const k = mergeKey(next.event)
   if (k === null || mergeKey(prev.event) !== k) return null
-  const f = mergeField(next.event)
   const a = prev.event as Delta
   const b = next.event as Delta
+  if (next.event.kind === 'reasoning') {
+    const ca = a['content'] as { kind: 'text'; text: string }
+    const cb = b['content'] as { kind: 'text'; text: string }
+    if (ca.text.length + cb.text.length > MAX_COALESCED_DELTA_CHARS) return null
+    const merged: Record<string, unknown> = {
+      ...a,
+      content: { ...ca, text: ca.text + cb.text },
+      seq: next.event.seq,
+      receivedAt: next.event.receivedAt,
+      coalescedFromSeq: (a['coalescedFromSeq'] as number | undefined) ?? prev.event.seq,
+    }
+    return { type: 'event', event: merged as unknown as SessionEvent }
+  }
+  const f = mergeField(next.event)
+  const sa = String(a[f] ?? '')
+  const sb = String(b[f] ?? '')
+  if (sa.length + sb.length > MAX_COALESCED_DELTA_CHARS) return null
   const merged: Delta = {
     ...a,
-    [f]: String(a[f] ?? '') + String(b[f] ?? ''),
+    [f]: sa + sb,
     seq: next.event.seq,
     receivedAt: next.event.receivedAt,
   }

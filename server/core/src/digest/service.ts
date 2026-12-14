@@ -167,6 +167,8 @@ interface RawEntry {
   startedAt?: number | undefined; endedAt?: number | undefined; tokens?: { in: number; out: number } | undefined; turnRef?: unknown
 }
 
+const MAX_CONCURRENT_DIGEST = 4
+
 export class DigestService {
   private readonly lane = new KeyedQueue()
   private readonly aiLane = new KeyedQueue()
@@ -176,6 +178,8 @@ export class DigestService {
   private readonly now: () => number
   readonly aiSettings: DigestAiSettingsStore
   private pending = 0
+  private activeDigest = 0
+  private readonly digestWaiters: Array<() => void> = []
   private idleWaiters: (() => void)[] = []
   private aiPending = 0
   private aiIdleWaiters: (() => void)[] = []
@@ -217,9 +221,23 @@ export class DigestService {
     }
   }
 
+  private async withDigestSlot<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.activeDigest >= MAX_CONCURRENT_DIGEST) {
+      await new Promise<void>((resolve) => this.digestWaiters.push(resolve))
+    }
+    this.activeDigest += 1
+    try {
+      return await fn()
+    } finally {
+      this.activeDigest -= 1
+      const next = this.digestWaiters.shift()
+      if (next) next()
+    }
+  }
+
   private enqueue(sessionId: string, fn: () => Promise<void>): void {
     this.pending++
-    void this.lane.run(sessionId, fn)
+    void this.lane.run(sessionId, () => this.withDigestSlot(fn))
       .catch((e: Error) => { this.stats.failures++; this.d.log.error({ err: e.message, sessionId }, 'digest task failed') })
       .finally(() => { this.pending--; if (this.pending === 0) { const w = this.idleWaiters; this.idleWaiters = []; for (const r of w) r() } })
   }

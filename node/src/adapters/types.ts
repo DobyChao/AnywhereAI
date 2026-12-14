@@ -20,6 +20,8 @@ import type { ResolvedBotRuntime } from '../bot-executor-isolation.ts'
 /** Live runtime capability & MCP tool verification snapshot returned by an isolated Bot `AdapterSession`. */
 export interface LiveCapabilitySnapshot {
   readonly liveVerified: boolean
+  /** True when `inspectCapabilities()` already performed stateless live `tools/list` HTTP probes for this turn. */
+  readonly liveMcpProbed?: boolean | undefined
   readonly isolated: boolean
   readonly mountedTools: readonly string[]
   readonly mountedMemoryTools: readonly string[]

@@ -150,6 +150,8 @@ export interface DocEmbedderOpts {
  * Post-commit asynchronous document embedding indexer. Runs outside `commit()`'s global advisory lock
  * via `onDocCommitted` + `KeyedQueue`. Skips `sealed/` and `agent_access = 'none'` documents.
  */
+const MAX_CONCURRENT_EMBEDS = 3
+
 export class DocEmbedder {
   private readonly db: Db
   private readonly embedder: EmbeddingClient
@@ -159,6 +161,8 @@ export class DocEmbedder {
   private readonly pending = new Set<Promise<void>>()
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>()
   private readonly debounceMs: number
+  private activeEmbeds = 0
+  private readonly embedWaiters: Array<() => void> = []
   private off: (() => void) | undefined
 
   constructor(opts: DocEmbedderOpts) {
@@ -192,9 +196,23 @@ export class DocEmbedder {
     }
   }
 
+  private async withEmbedSlot<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.activeEmbeds >= MAX_CONCURRENT_EMBEDS) {
+      await new Promise<void>((resolve) => this.embedWaiters.push(resolve))
+    }
+    this.activeEmbeds += 1
+    try {
+      return await fn()
+    } finally {
+      this.activeEmbeds -= 1
+      const next = this.embedWaiters.shift()
+      if (next) next()
+    }
+  }
+
   private run(p: string): void {
     const pTask = this.queue.run(p, async () => {
-      await this.embedDoc(p)
+      await this.withEmbedSlot(() => this.embedDoc(p))
     })
     this.pending.add(pTask)
     void pTask.finally(() => this.pending.delete(pTask))
