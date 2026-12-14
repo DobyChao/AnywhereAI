@@ -1214,6 +1214,66 @@ function startDesktopShell() {
     app,
     openExternal,
     webHotUpdater,
+    autoDownload: process.env.AA_DISABLE_AUTO_UPDATE_DOWNLOAD !== '1',
+    hubManifestFetcher: async ({ refresh = false } = {}) => {
+      const st = await setup.status().catch(() => null)
+      if (!st || st.mode !== 'remote' || !st.hub?.url || !st.hub?.token) return null
+      let hubUrl
+      try {
+        hubUrl = new URL(String(st.hub.url).trim())
+      } catch {
+        return null
+      }
+      const isHttpsHub = hubUrl.protocol === 'https:'
+      const isLoopbackHttpHub =
+        hubUrl.protocol === 'http:' &&
+        ['127.0.0.1', 'localhost', '::1', '[::1]'].includes(hubUrl.hostname.toLowerCase())
+      if (!isHttpsHub && !isLoopbackHttpHub) return null
+      const base = `${hubUrl.origin}${hubUrl.pathname}`.replace(/\/+$/, '')
+      const url = `${base}/api/v1/update/manifest${refresh ? '?refresh=1' : ''}`
+      const ctl = new AbortController()
+      const timer = setTimeout(() => ctl.abort(), 10_000)
+      timer.unref?.()
+      try {
+        const res = await fetch(url, {
+          method: 'GET',
+          headers: { authorization: `Bearer ${st.hub.token}`, accept: 'application/json' },
+          redirect: 'manual',
+          signal: ctl.signal,
+        })
+        if (!res.ok) return null
+        // Cap response body at 2 MB to prevent memory exhaustion from an untrusted or compromised Hub
+        const MAX_BYTES = 2 * 1024 * 1024
+        let rawText = ''
+        if (res.body && typeof res.body.getReader === 'function') {
+          const reader = res.body.getReader()
+          const chunks = []
+          let total = 0
+          for (;;) {
+            const { value, done } = await reader.read()
+            if (done) break
+            total += value.byteLength
+            if (total > MAX_BYTES) {
+              try { await reader.cancel() } catch { /* ignore */ }
+              return null
+            }
+            chunks.push(Buffer.from(value))
+          }
+          rawText = Buffer.concat(chunks).toString('utf8')
+        } else {
+          rawText = await res.text()
+          if (Buffer.byteLength(rawText, 'utf8') > MAX_BYTES) return null
+        }
+        const raw = JSON.parse(rawText)
+        // Only honor unsigned `x-aa-manifest-trust` when fetched over TLS (`https://`); HTTP Hubs require Ed25519 signature.
+        const trust = isHttpsHub ? String(res.headers.get('x-aa-manifest-trust') || '').trim() : ''
+        return { raw, trust }
+      } catch {
+        return null
+      } finally {
+        clearTimeout(timer)
+      }
+    },
     isServerUpgrading: () => Boolean(serverUpdater?.isUpgrading?.()),
     requestGracefulQuit: () => { quitting = true; app.quit() },
     onStateChange: (st) => {
@@ -1255,8 +1315,9 @@ function startDesktopShell() {
   handleUpdater('aa:updater:check', (opts) => appUpdater.check(opts))
   handleUpdater('aa:updater:download', (opts) => appUpdater.download(opts))
   handleUpdater('aa:updater:cancel-download', () => appUpdater.cancelDownload())
-  handleUpdater('aa:updater:install', () => appUpdater.installAndRestart())
+  handleUpdater('aa:updater:install', (opts) => appUpdater.installAndRestart(opts))
   handleUpdater('aa:updater:set-mirror', (input) => appUpdater.setMirrorPrefix(typeof input?.mirrorPrefix === 'string' ? input.mirrorPrefix : ''))
+  handleUpdater('aa:updater:set-auto-download', (input) => appUpdater.setAutoDownload(input?.enabled !== false))
   handleUpdater('aa:updater:web-apply', (opts) => appUpdater.applyWebHotUpdate(opts))
   handleUpdater('aa:updater:web-reload', () => appUpdater.reloadWebBundle())
   handleUpdater('aa:updater:web-cancel', () => appUpdater.cancelWebHotUpdate())
@@ -1359,7 +1420,7 @@ function startDesktopShell() {
   ipcMain.on('aa:prefs:system-locales', (e) => { try { trusted(e); e.returnValue = getDesktopSystemLocales(app) } catch { e.returnValue = [] } })
 
   // ---------- app menu (bilingual macOS/Win/Linux standard menu + Cmd+, / Cmd+N / Cmd+\ / Cmd+[/]) ----------
-  let currentMenuLang = resolveDesktopInitialLang(prefsStore.get(), getDesktopSystemLocales(app))
+  let currentMenuLang = initialDesktopLang
   function buildMenu() {
     const mac = process.platform === 'darwin'
     const tpl = buildAppMenuTemplate({
@@ -1543,4 +1604,5 @@ module.exports = {
   shouldHideMainWindowOnClose,
   buildAppMenuTemplate,
   buildEditableContextMenuTemplate,
+  startDesktopShell,
 }

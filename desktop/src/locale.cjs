@@ -86,7 +86,8 @@ function detectDesktopLangFromLocales(locales, fallbackLang = 'en') {
  * before the renderer finishes its first snapshot sync:
  * saved `preferences.json` `lang` > OS system language.
  */
-function resolveDesktopInitialLang({ app, rawPrefs, locales } = {}) {
+function resolveDesktopInitialLang(options) {
+  const { app, rawPrefs, locales } = (options && typeof options === 'object') ? options : {}
   if (typeof rawPrefs === 'string' && rawPrefs.trim()) {
     try {
       const parsed = JSON.parse(rawPrefs)

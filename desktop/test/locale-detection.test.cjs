@@ -44,6 +44,12 @@ test('desktop locale detection maps all Greater China locales to zh and respects
   assert.equal(resolveDesktopInitialLang({ app: mockApp, rawPrefs: JSON.stringify({ lang: 'en' }) }), 'en')
   // Malformed prefs JSON gracefully falls back to OS locale
   assert.equal(resolveDesktopInitialLang({ app: mockApp, rawPrefs: '{bad json' }), 'zh')
+
+  // Null / primitive / omitted options must never throw a destructuring TypeError
+  for (const badInput of [undefined, null, '', '{"lang":"zh"}', 42, false]) {
+    const res = resolveDesktopInitialLang(badInput)
+    assert.ok(res === 'zh' || res === 'en', `Expected valid lang for input ${String(badInput)}, got ${res}`)
+  }
 })
 
 test('trayPopover and desktopPet honor initialLang and update cleanly via setLang()', () => {

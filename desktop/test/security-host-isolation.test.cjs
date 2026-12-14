@@ -266,7 +266,7 @@ test("Gate 3: static & generated systemd units and ops scripts enforce strict gr
 
   assert.match(chiefUnit, /^Group=anywhereai-chief$/m);
   assert.match(chiefUnit, /^SupplementaryGroups=anywhereai-vault$/m);
-  assert.match(chiefUnit, /^InaccessiblePaths=.*-\/etc\/anywhereai.*-\/var\/lib\/anywhereai\/data/m);
+  assert.match(chiefUnit, /^InaccessiblePaths=.*-\/etc\/anywhereai.*-\/var\/lib\/anywhereai\/data.*-\/var\/lib\/anywhereai\/run\/upgrader/m);
   assert.match(chiefUnit, /^CapabilityBoundingSet=$/m);
 
   assert.match(confVault, /^SupplementaryGroups=anywhereai-vault$/m);
@@ -277,6 +277,8 @@ test("Gate 3: static & generated systemd units and ops scripts enforce strict gr
 
   assert.match(instSrv, /^Group=\$CHIEF_GROUP$/m);
   assert.match(instSrv, /^SupplementaryGroups=\$VAULT_GROUP$/m);
-  assert.match(instSrv, /^InaccessiblePaths=-\$STATE_DIR/m);
+  assert.match(instSrv, /^InaccessiblePaths=-\$STATE_DIR.*-\$UPGRADER_SOCK_DIR/m);
+  assert.match(instSrv, /core\|chief\|caddy\|ip-renew\|upgrader\) ;;/);
+  assert.match(instSrv, /staged-\*\)\s*continue\s*;;/);
   assert.doesNotMatch(instSrv, /chmod o\+rx "\$STATE_DIR"/);
 });

@@ -30,7 +30,7 @@ const { promisify } = require("node:util");
 const { pipeline } = require("node:stream/promises");
 const { Readable } = require("node:stream");
 
-const { PINNED_RELEASE_PUBLIC_KEY_PEM, buildMirrorCandidateUrls } = require("./release-config.cjs");
+const { GITHUB_REPO, PINNED_RELEASE_PUBLIC_KEY_PEM, buildMirrorCandidateUrls } = require("./release-config.cjs");
 
 const execFileAsync = promisify(execFile);
 
@@ -536,7 +536,38 @@ function verifyExtractedWebBundle({
   };
 }
 
-function evaluateWebBundleCandidate(webBundle, { nativeVersion, activeWebVersion, allowLoopbackHttp = false } = {}) {
+function isLoopbackFeedUrl(rawUrl) {
+  const trimmed = String(rawUrl || "").trim();
+  if (!trimmed) return false;
+  try {
+    const u = new URL(trimmed);
+    const host = u.hostname.toLowerCase();
+    return u.protocol === "http:" && (host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]");
+  } catch {
+    return false;
+  }
+}
+
+function isAllowedWebBundleUrl(rawUrl, { repo = GITHUB_REPO, allowLoopbackHttp = false, allowCustomFeedHost = false } = {}) {
+  if (!isSafeDownloadUrl(rawUrl, { allowLoopbackHttp })) return false;
+  if (allowCustomFeedHost) return true;
+  try {
+    const u = new URL(String(rawUrl || "").trim());
+    if (u.protocol !== "https:") return false;
+    const h = u.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    if (h === "github.com") {
+      return u.pathname.toLowerCase().startsWith(`/${String(repo || GITHUB_REPO).toLowerCase()}/releases/`);
+    }
+    return h === "objects.githubusercontent.com" || h === "release-assets.githubusercontent.com";
+  } catch {
+    return false;
+  }
+}
+
+function evaluateWebBundleCandidate(
+  webBundle,
+  { nativeVersion, activeWebVersion, allowLoopbackHttp = false, allowCustomFeedHost = false, repo = GITHUB_REPO } = {},
+) {
   if (!webBundle || typeof webBundle !== "object") {
     return { available: false, reason: "missing" };
   }
@@ -549,7 +580,7 @@ function evaluateWebBundleCandidate(webBundle, { nativeVersion, activeWebVersion
   if (!parseSemver(webVersion) || !parseSemver(minNativeVersion)) {
     return { available: false, reason: "invalid_version" };
   }
-  if (!isSafeDownloadUrl(url, { allowLoopbackHttp }) || !/^[0-9a-f]{64}$/.test(sha256)) {
+  if (!isAllowedWebBundleUrl(url, { repo, allowLoopbackHttp, allowCustomFeedHost }) || !/^[0-9a-f]{64}$/.test(sha256)) {
     return { available: false, reason: "invalid_asset" };
   }
   if (size > MAX_WEB_BUNDLE_BYTES) {
@@ -611,7 +642,10 @@ function createWebHotUpdater(deps = {}) {
   const getUserDataDir = () => explicitUserDataDir || app?.getPath?.("userData") || os.tmpdir();
   const rootDir = () => path.join(getUserDataDir(), "web-bundles");
   const stateFile = () => path.join(rootDir(), "state.json");
-  const allowLoopbackHttp = Boolean(typeof env.AA_UPDATE_FEED_URL === "string" && env.AA_UPDATE_FEED_URL.trim());
+  const customFeedUrl = typeof env.AA_UPDATE_FEED_URL === "string" ? env.AA_UPDATE_FEED_URL.trim() : "";
+  const allowLoopbackHttp = isLoopbackFeedUrl(customFeedUrl);
+  const allowCustomFeedHost = Boolean(customFeedUrl);
+  const githubRepo = String(env.AA_GITHUB_REPO || GITHUB_REPO).trim();
 
   const readJsonSafe = (file, fallback) => {
     try {
@@ -643,6 +677,7 @@ function createWebHotUpdater(deps = {}) {
     usingHotBundle: false,
     pendingConfirm: false,
     pendingReload: false,
+    backgroundDownloading: false,
     availableBundle: null,
     progress: null,
     error: null,
@@ -722,6 +757,7 @@ function createWebHotUpdater(deps = {}) {
     usingHotBundle: runtime.usingHotBundle,
     pendingConfirm: runtime.pendingConfirm,
     pendingReload: runtime.pendingReload,
+    backgroundDownloading: Boolean(runtime.backgroundDownloading),
     available: Boolean(runtime.availableBundle?.available),
     availableVersion: runtime.availableBundle?.webVersion || null,
     minNativeVersion: runtime.availableBundle?.minNativeVersion || null,
@@ -757,6 +793,8 @@ function createWebHotUpdater(deps = {}) {
       nativeVersion,
       activeWebVersion: effectiveActive,
       allowLoopbackHttp,
+      allowCustomFeedHost,
+      repo: githubRepo,
     });
     runtime.availableBundle = evalRes;
     if (
@@ -904,11 +942,24 @@ function createWebHotUpdater(deps = {}) {
   }
 
   function downloadAndApply(webBundleOverride = null, opts = {}) {
-    if (activeDownloadPromise) return activeDownloadPromise;
+    const isBackground = opts?.background === true;
+    if (activeDownloadPromise) {
+      if (!isBackground && runtime.backgroundDownloading) {
+        runtime.backgroundDownloading = false;
+        emit();
+      }
+      return activeDownloadPromise;
+    }
     if (runtime.phase === "staged") {
       const effectiveStaged = runtime.stagedWebVersion || runtime.activeWebVersion;
       const newerCand = webBundleOverride
-        ? evaluateWebBundleCandidate(webBundleOverride, { nativeVersion, activeWebVersion: effectiveStaged, allowLoopbackHttp })
+        ? evaluateWebBundleCandidate(webBundleOverride, {
+            nativeVersion,
+            activeWebVersion: effectiveStaged,
+            allowLoopbackHttp,
+            allowCustomFeedHost,
+            repo: githubRepo,
+          })
         : runtime.availableBundle;
       if (newerCand?.available && newerCand.webVersion && isNewerVersion(newerCand.webVersion, effectiveStaged)) {
         // Newer release arrived while an older bundle was staged -> proceed to download & replace it.
@@ -938,11 +989,18 @@ function createWebHotUpdater(deps = {}) {
         ? runtime.stagedWebVersion
         : runtime.activeWebVersion;
     const candidate = webBundleOverride
-      ? evaluateWebBundleCandidate(webBundleOverride, { nativeVersion, activeWebVersion: effectiveActive, allowLoopbackHttp })
+      ? evaluateWebBundleCandidate(webBundleOverride, {
+          nativeVersion,
+          activeWebVersion: effectiveActive,
+          allowLoopbackHttp,
+          allowCustomFeedHost,
+          repo: githubRepo,
+        })
       : runtime.availableBundle;
 
     if (!candidate || !candidate.available) {
       runtime.phase = "error";
+      runtime.backgroundDownloading = false;
       runtime.error = {
         code: "E_WEB_BUNDLE_UNAVAILABLE",
         message: "No compatible Web UI hot-update bundle is available.",
@@ -955,6 +1013,7 @@ function createWebHotUpdater(deps = {}) {
     const userAbort = new AbortController();
     activeDownloadAbort = userAbort;
     runtime.phase = "downloading";
+    runtime.backgroundDownloading = opts?.background === true;
     runtime.error = null;
     runtime.lastRollbackReason = null;
     runtime.progress = {
@@ -1176,6 +1235,7 @@ function createWebHotUpdater(deps = {}) {
         runtime.availableBundle = null;
         runtime.lastAppliedAt = appliedAt;
         runtime.phase = "staged";
+        runtime.backgroundDownloading = false;
         runtime.progress = null;
         runtime.error = null;
         stageDir = null; // ownership transferred to persisted activeDir / stagedWebDir
@@ -1191,6 +1251,7 @@ function createWebHotUpdater(deps = {}) {
         runtime.usingHotBundle = true;
         runtime.pendingConfirm = true;
         runtime.pendingReload = false;
+        runtime.backgroundDownloading = false;
         runtime.availableBundle = null;
         runtime.lastAppliedAt = appliedAt;
         runtime.phase = "applying";
@@ -1219,7 +1280,9 @@ function createWebHotUpdater(deps = {}) {
       if (stageDir) {
         try { fs.rmSync(stageDir, { recursive: true, force: true }); } catch { /* ignore */ }
       }
-      if (userAbort.signal.aborted) {
+      const wasBackground = Boolean(runtime.backgroundDownloading);
+      runtime.backgroundDownloading = false;
+      if (userAbort.signal.aborted || wasBackground) {
         runtime.phase = "available";
         runtime.progress = null;
         runtime.error = null;

@@ -569,3 +569,97 @@ test("GLM/BigModel gateway diagnostics: HTTP 200 auth envelope, 429 quota/plan/r
   );
   assert.deepEqual(codingPaths, ["https://open.bigmodel.cn/api/coding/paas/v4/chat/completions"]);
 });
+
+test("setup.cjs listModels + configureModel require allowInsecureHttp for non-loopback HTTP gateways and succeed when opted in", async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "aa-setup-http-gateway-"));
+  const userDataDir = path.join(tmpDir, "userdata");
+  fs.mkdirSync(userDataDir, { recursive: true });
+  const webIndex = path.join(tmpDir, "index.html");
+  fs.writeFileSync(webIndex, "<!doctype html><html></html>");
+
+  const origFetch = globalThis.fetch;
+  const seenUrls = [];
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    seenUrls.push(`${init?.method || "GET"} ${url}`);
+    if (url === "http://198.51.100.42:8080/v1/models") {
+      return new Response(JSON.stringify({ data: [{ id: "gpt-6.1-sol" }] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    if (url === "http://198.51.100.42:8080/v1/chat/completions") {
+      return new Response(JSON.stringify({ choices: [{ message: { content: "OK" } }] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    return new Response(JSON.stringify({ error: { message: "not found" } }), {
+      status: 404,
+      headers: { "content-type": "application/json" },
+    });
+  };
+
+  const rt = createSetupRuntime({
+    app: { getPath: (k) => (k === "userData" ? userDataDir : os.homedir()), getVersion: () => "0.1.5-test", isPackaged: false },
+    safeStorage: { isEncryptionAvailable: () => true, encryptString: (s) => Buffer.from(String(s), "utf8"), decryptString: (b) => Buffer.from(b).toString("utf8") },
+    webIndex,
+    getManager: () => ({ stop: async () => {}, start: async () => {}, status: () => ({ state: "stopped" }) }),
+  });
+
+  t.after(async () => {
+    globalThis.fetch = origFetch;
+    await rt.shutdown();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  // 1. Non-loopback HTTP is rejected by default with E_HTTPS_REQUIRED
+  await assert.rejects(
+    rt.listModels({ protocol: "openai", url: "http://198.51.100.42:8080", key: "sk-http-test-123456" }),
+    (err) => err?.message === "E_HTTPS_REQUIRED",
+  );
+  await assert.rejects(
+    rt.configureModel({
+      protocol: "openai",
+      url: "http://198.51.100.42:8080",
+      key: "sk-http-test-123456",
+      model: "gpt-6.1-sol",
+      skipAutoLocal: true,
+    }),
+    (err) => err?.message === "E_HTTPS_REQUIRED",
+  );
+  assert.equal(seenUrls.length, 0, "must reject before making any network request when allowInsecureHttp is false");
+
+  // 2. Embedded credentials remain rejected even with allowInsecureHttp: true
+  await assert.rejects(
+    rt.listModels({ protocol: "openai", url: "http://user:pass@198.51.100.42:8080/v1", key: "sk-http-test-123456", allowInsecureHttp: true }),
+    (err) => err?.message === "E_VALIDATION",
+  );
+
+  // 3. Explicit allowInsecureHttp: true allows listing and configuring (including /v1 effectiveUrl recovery)
+  const listed = await rt.listModels({
+    protocol: "openai",
+    url: "http://198.51.100.42:8080",
+    key: "sk-http-test-123456",
+    allowInsecureHttp: true,
+  });
+  assert.deepEqual(listed.models.map((m) => m.id), ["gpt-6.1-sol"]);
+
+  const configured = await rt.configureModel({
+    protocol: "openai",
+    url: "http://198.51.100.42:8080",
+    key: "sk-http-test-123456",
+    model: "gpt-6.1-sol",
+    models: ["gpt-6.1-sol"],
+    skipAutoLocal: true,
+    allowInsecureHttp: true,
+  });
+  assert.equal(configured.url, "http://198.51.100.42:8080/v1");
+  assert.equal(configured.wireApi, "openai-completions");
+  assert.deepEqual(configured.models, ["gpt-6.1-sol"]);
+
+  const status = await rt.status();
+  assert.equal(status.model?.configured, true);
+  assert.equal(status.model?.url, "http://198.51.100.42:8080/v1");
+  assert.equal(status.model?.model, "gpt-6.1-sol");
+});

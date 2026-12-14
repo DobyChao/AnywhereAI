@@ -135,7 +135,7 @@ const INSPECT_SERVER_SCRIPT = [
   'echo AA_HEALTH_OK=$HEALTH;',
   'ACTIVE_SESS=0;',
   'TOK=$(sed -n "s/^AA_ADMIN_TOKEN=//p" "$STATE_DIR/core.env" 2>/dev/null | head -n 1 | tr -d "\\r" || true);',
-  'if [ -n "$TOK" ]; then SJ=$(curl -fsS --max-time 3 --noproxy "*" -H "authorization: Bearer $TOK" "http://127.0.0.1:${AA_PORT}/api/v1/sessions?state=running&limit=20" 2>/dev/null || true); if [ -n "$SJ" ]; then ACTIVE_SESS=$(printf "%s" "$SJ" | grep -o "\\"id\\"[[:space:]]*:" | wc -l | tr -d "[:space:]"); fi; fi;',
+  'if [ -n "$TOK" ]; then SJ=$(printf \'header = "authorization: Bearer %s"\\n\' "$TOK" | curl -fsS --max-time 3 --noproxy "*" -K - "http://127.0.0.1:${AA_PORT}/api/v1/sessions?state=running&limit=20" 2>/dev/null || true); if [ -n "$SJ" ]; then ACTIVE_SESS=$(printf "%s" "$SJ" | grep -o "\\"id\\"[[:space:]]*:" | wc -l | tr -d "[:space:]"); fi; fi;',
   'echo AA_ACTIVE_SESSIONS=${ACTIVE_SESS:-0};',
   'BACKUP_CNT=$(ls -1d "$BACKUP_ROOT"/upgrade-* 2>/dev/null | wc -l | tr -d "[:space:]" || echo 0);',
   'echo AA_BACKUP_COUNT=${BACKUP_CNT:-0};',

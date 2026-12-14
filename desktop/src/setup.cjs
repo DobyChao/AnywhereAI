@@ -1058,7 +1058,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager,
   }
   function makeStandbyChiefAdapter(DraftEmitter) {
     const standbyReply =
-      "总管 Anywhere 已激活待命，请先配置模型 API 网关与模型。\n\n请在当前页面点击「配置网关与模型」，或前往「设置 › Agent 与模型」保存模型 API 后即可开始对话。";
+      "总管 Anywhere 已激活待命。你可以直接选用本机已登录的本地 Agent（Claude Code / Codex / Antigravity），或在当前页面点击「配置网关与模型」、前往「设置 › Agent 与模型」保存模型 API 后即可开始对话。";
     return {
       kind: "dsh",
       async detect() {
@@ -3128,8 +3128,9 @@ function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager,
   }
   async function listModels(i) {
     if (!i || !["anthropic", "openai"].includes(i.protocol)) throw new Error("E_VALIDATION");
+    const allowInsecureHttp = i.allowInsecureHttp === true;
     const cleaned = normalizeGatewayBaseUrl(i.url, i.protocol);
-    const url = validateUrl(cleaned);
+    const url = validateUrl(cleaned, { allowInsecureHttp });
     load();
     const rawKey = typeof i.key === "string" ? i.key.trim() : "";
     const key = rawKey || (data.model && sameGatewayUrl(data.model.url, url, i.protocol) && data.model.key ? data.model.key : "");
@@ -3268,8 +3269,9 @@ function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager,
   }
   async function configureModel(i) {
     load();
+    const allowInsecureHttp = i?.allowInsecureHttp === true;
     const rawKey = typeof i?.key === "string" ? i.key.trim() : "";
-    const url = i ? validateUrl(normalizeGatewayBaseUrl(i.url, i.protocol)) : "";
+    const url = i ? validateUrl(normalizeGatewayBaseUrl(i.url, i.protocol), { allowInsecureHttp }) : "";
     const effectiveKey = rawKey || (data.model && sameGatewayUrl(data.model.url, url, i.protocol) && data.model.key ? data.model.key : "");
     const rawModels = Array.isArray(i?.models)
       ? [...new Set(i.models.map((m) => (typeof m === "string" ? m.trim() : "")).filter((m) => m && m.length <= 200))]
@@ -3294,7 +3296,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager,
     });
     const verifiedWireApi = verified.wireApi;
     const savedUrl = verified.effectiveUrl
-      ? validateUrl(normalizeGatewayBaseUrl(verified.effectiveUrl, i.protocol))
+      ? validateUrl(normalizeGatewayBaseUrl(verified.effectiveUrl, i.protocol), { allowInsecureHttp })
       : url;
 
     load();

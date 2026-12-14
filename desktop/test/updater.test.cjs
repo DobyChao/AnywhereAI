@@ -972,3 +972,234 @@ test("createAppUpdater: installAndRestart refuses to quit while a real serverUpd
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("createAppUpdater: background autoDownload pre-stages quietly, suppresses transient bg errors, supports hubManifestFetcher & parallel serverUpgrade metadata", async () => {
+  const { pathToFileURL } = require("node:url");
+  const manifestMod = await import(pathToFileURL(path.join(REPO_ROOT, "ops", "build-update-manifest.mjs")).href);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "aa-upd-planb-"));
+  const fakeAppImage = path.join(tmp, "AnywhereAI.AppImage");
+  fs.writeFileSync(fakeAppImage, Buffer.concat([Buffer.from([0x7f, 0x45, 0x4c, 0x46]), Buffer.from("old-app")]), { mode: 0o755 });
+  const newBin = Buffer.concat([Buffer.from([0x7f, 0x45, 0x4c, 0x46]), Buffer.from("new-app-v0.1.6")]);
+  const newSha = crypto.createHash("sha256").update(newBin).digest("hex");
+
+  // 1. buildUpdateManifest --web-only flag sets webBundle.webOnly: true
+  const collected = path.join(tmp, "collected");
+  fs.mkdirSync(collected, { recursive: true });
+  fs.writeFileSync(path.join(collected, "anywhereai-web-bundle.tar.gz"), Buffer.from("web-tar"));
+  const webOnlyManifest = manifestMod.buildUpdateManifest({ dir: collected, tag: "v0.1.6", webOnly: true });
+  assert.equal(webOnlyManifest.webBundle?.webOnly, true);
+
+  // 2. Background autoDownload via check({ silent: true, autoStage: true }) transitions quietly to downloaded
+  const manifestPayload = {
+    schemaVersion: 1,
+    version: "0.1.6",
+    tag: "v0.1.6",
+    platforms: {
+      "linux-x64-appimage": {
+        filename: "AnywhereAI-linux-x64.AppImage",
+        url: "https://github.com/Fanzy27/AnywhereAI/releases/download/v0.1.6/AnywhereAI-linux-x64.AppImage",
+        size: newBin.length,
+        sha256: newSha,
+        strategy: "in-app",
+        installKind: "swap",
+      },
+    },
+  };
+
+  let failBgDownload = true;
+  const userDataDir = path.join(tmp, "userData");
+  const seenStates = [];
+  let spawned = false;
+
+  const upd = updater.createAppUpdater({
+    userDataDir,
+    currentVersion: "0.1.5",
+    platform: "linux",
+    arch: "x64",
+    isPackaged: true,
+    execPath: fakeAppImage,
+    env: { APPIMAGE: fakeAppImage },
+    autoDownload: true,
+    onStateChange: (s) => seenStates.push({ phase: s.phase, bg: s.backgroundDownloading }),
+    spawnImpl: () => {
+      spawned = true;
+      return { unref() {} };
+    },
+    requestGracefulQuit: () => {},
+    hubManifestFetcher: async () => ({ raw: manifestPayload, trust: "direct-github" }),
+    fetchImpl: async (url) => {
+      const s = String(url);
+      // Direct GitHub manifest fails -> mirror returns unsigned -> hubManifestFetcher supplies trusted direct-github!
+      if (s.endsWith("update-manifest.json")) {
+        if (s.startsWith("https://github.com/")) return new Response("blocked", { status: 503 });
+        return new Response(JSON.stringify(manifestPayload), { status: 200 });
+      }
+      if (failBgDownload) {
+        return new Response("transient", { status: 503 });
+      }
+      return new Response(newBin, { status: 200, headers: { "content-length": String(newBin.length) } });
+    },
+  });
+
+  try {
+    // Transient background download failure MUST NOT flash phase='error'
+    await upd.check({ silent: true, autoStage: true });
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(upd.getState().phase, "available", "background download error must silently revert to available");
+    assert.equal(upd.getState().error, null);
+    assert.equal(upd.getState().canInstallInApp, true, "hubManifestFetcher trusted fallback enables in-app update");
+
+    // Next background auto-stage succeeds cleanly
+    failBgDownload = false;
+    await upd.check({ silent: true, autoStage: true });
+    const deadline = Date.now() + 3000;
+    while (upd.getState().phase !== "downloaded" && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.equal(upd.getState().phase, "downloaded");
+    assert.equal(upd.getState().backgroundDownloading, false);
+    assert.ok(seenStates.some((s) => s.phase === "downloading" && s.bg === true));
+
+    // Parallel serverUpgrade metadata persists through pending-update.json -> justUpdated.serverUpgrade on next launch!
+    await upd.installAndRestart({
+      serverUpgrade: { triggered: true, fromVersion: "0.1.5", toVersion: "0.1.6" },
+    });
+    assert.equal(spawned, true);
+
+    const updAfterRestart = updater.createAppUpdater({
+      userDataDir,
+      currentVersion: "0.1.6",
+      platform: "linux",
+      arch: "x64",
+      isPackaged: true,
+      execPath: fakeAppImage,
+      env: { APPIMAGE: fakeAppImage },
+    });
+    const just = updAfterRestart.getState().justUpdated;
+    assert.ok(just);
+    assert.equal(just.toVersion, "0.1.6");
+    assert.deepEqual(just.serverUpgrade, { triggered: true, fromVersion: "0.1.5", toVersion: "0.1.6" });
+    updAfterRestart.shutdown();
+    upd.shutdown();
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("createAppUpdater audit hardening: startup artifact sweep, cancel->retry race safety, installAndRestart spawn rollback, setAutoDownload(false) abort, and asset origin allow-list", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "aa-upd-audit-"));
+  const userDataDir = path.join(tmp, "ud");
+  const fakeAppImage = path.join(tmp, "AnywhereAI.AppImage");
+  fs.writeFileSync(fakeAppImage, Buffer.concat([Buffer.from([0x7f, 0x45, 0x4c, 0x46]), Buffer.from("old-app")]), { mode: 0o755 });
+  const newBin = Buffer.concat([Buffer.from([0x7f, 0x45, 0x4c, 0x46]), Buffer.from("new-app-v0.1.9")]);
+  const newSha = crypto.createHash("sha256").update(newBin).digest("hex");
+
+  // 1. Pre-populate stale .part and staging-* dirs -> constructor MUST sweep them!
+  const dlDir = path.join(userDataDir, "updates", "downloads");
+  const staleStaging = path.join(userDataDir, "updates", "staging-0.1.7-old");
+  fs.mkdirSync(dlDir, { recursive: true });
+  fs.mkdirSync(staleStaging, { recursive: true });
+  const stalePart = path.join(dlDir, "0.1.7-old.part");
+  fs.writeFileSync(stalePart, "stale-bytes");
+
+  let slowDownload = true;
+  let spawnShouldThrow = true;
+  let serveEvilAssetUrl = false;
+  const manifestFor = () => ({
+    schemaVersion: 1,
+    version: "0.1.9",
+    tag: "v0.1.9",
+    platforms: {
+      "linux-x64-appimage": {
+        filename: "AnywhereAI-linux-x64.AppImage",
+        url: serveEvilAssetUrl
+          ? "https://evil.example.com/AnywhereAI-linux-x64.AppImage"
+          : "https://github.com/Fanzy27/AnywhereAI/releases/download/v0.1.9/AnywhereAI-linux-x64.AppImage",
+        size: newBin.length,
+        sha256: newSha,
+        strategy: "in-app",
+        installKind: "swap",
+      },
+    },
+  });
+
+  const upd = updater.createAppUpdater({
+    userDataDir,
+    currentVersion: "0.1.5",
+    platform: "linux",
+    arch: "x64",
+    isPackaged: true,
+    execPath: fakeAppImage,
+    env: { APPIMAGE: fakeAppImage },
+    autoDownload: true,
+    spawnImpl: () => {
+      if (spawnShouldThrow) throw new Error("EACCES spawn failed");
+      return { unref() {} };
+    },
+    requestGracefulQuit: () => {},
+    fetchImpl: async (url, init) => {
+      const s = String(url);
+      if (s.endsWith("update-manifest.json")) {
+        return new Response(JSON.stringify(manifestFor()), { status: 200 });
+      }
+      if (slowDownload) {
+        await new Promise((resolve, reject) => {
+          const t = setTimeout(resolve, 400);
+          init?.signal?.addEventListener("abort", () => {
+            clearTimeout(t);
+            reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
+          }, { once: true });
+        });
+      }
+      return new Response(newBin, { status: 200, headers: { "content-length": String(newBin.length) } });
+    },
+  });
+
+  try {
+    assert.equal(fs.existsSync(stalePart), false, "startup must sweep stale .part files");
+    assert.equal(fs.existsSync(staleStaging), false, "startup must sweep stale staging-* directories");
+
+    // 2. Non-GitHub asset URL MUST be stripped so canInstallInApp becomes false!
+    serveEvilAssetUrl = true;
+    const evilSt = await upd.check({ silent: false });
+    assert.equal(evilSt.canInstallInApp, false, "evil third-party asset URL must be rejected");
+    serveEvilAssetUrl = false;
+    const goodSt = await upd.check({ silent: false });
+    assert.equal(goodSt.canInstallInApp, true);
+
+    // 3. setAutoDownload(false) MUST abort active backgroundDownloading cleanly!
+    const bgP = upd.download({ background: true });
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(upd.getState().backgroundDownloading, true);
+    const afterDisable = upd.setAutoDownload(false);
+    assert.equal(afterDisable.backgroundDownloading, false);
+    assert.equal(afterDisable.phase, "available");
+    await bgP;
+
+    // 4. cancelDownload() immediately followed by download() MUST start fresh run (no stale coalesce!)
+    const p1 = upd.download();
+    await new Promise((r) => setTimeout(r, 25));
+    upd.cancelDownload();
+    assert.equal(upd.getState().phase, "available");
+    slowDownload = false;
+    const [r1, r2] = await Promise.all([p1, upd.download()]);
+    assert.equal(r2.phase, "downloaded");
+    assert.equal(upd.getState().phase, "downloaded", `r1.phase=${r1.phase} must not clobber r2`);
+
+    // 5. installAndRestart() throwing on spawn MUST unlink pending-update.json and restore phase='downloaded'!
+    await assert.rejects(() => upd.installAndRestart(), /EACCES spawn failed/);
+    assert.equal(upd.getState().phase, "downloaded", "failed spawn must restore phase='downloaded'");
+    assert.equal(fs.existsSync(path.join(userDataDir, "updates", "pending-update.json")), false, "failed spawn must remove pending-update.json");
+
+    // Subsequent retry succeeds once spawn works!
+    spawnShouldThrow = false;
+    const okInstall = await upd.installAndRestart();
+    assert.equal(okInstall.phase, "installing");
+    assert.equal(fs.existsSync(path.join(userDataDir, "updates", "pending-update.json")), true);
+
+    upd.shutdown();
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

@@ -301,6 +301,37 @@ function isSafeDownloadUrl(rawUrl, { allowLoopbackHttp = false } = {}) {
   return false;
 }
 
+function isLoopbackFeedUrl(rawUrl) {
+  const trimmed = String(rawUrl || "").trim();
+  if (!trimmed) return false;
+  try {
+    const u = new URL(trimmed);
+    const host = u.hostname.toLowerCase();
+    return u.protocol === "http:" && (host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]");
+  } catch {
+    return false;
+  }
+}
+
+function isAllowedReleaseAssetUrl(
+  rawUrl,
+  { repo = GITHUB_REPO, allowLoopbackHttp = false, allowCustomFeedHost = false } = {},
+) {
+  if (!isSafeDownloadUrl(rawUrl, { allowLoopbackHttp })) return false;
+  if (allowCustomFeedHost) return true;
+  try {
+    const u = new URL(String(rawUrl || "").trim());
+    if (u.protocol !== "https:") return false;
+    const h = u.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    if (h === "github.com") {
+      return u.pathname.toLowerCase().startsWith(`/${String(repo || GITHUB_REPO).toLowerCase()}/releases/`);
+    }
+    return h === "objects.githubusercontent.com" || h === "release-assets.githubusercontent.com";
+  } catch {
+    return false;
+  }
+}
+
 function parseSha256Sums(text) {
   const map = new Map();
   for (const line of String(text || "").split(/\r?\n/)) {
@@ -514,20 +545,70 @@ function normalizeReleaseManifest(raw, opts = {}) {
   if (!raw || typeof raw !== "object") return null;
 
   // Format 1: update-manifest.json
-  if (raw.schemaVersion === 1 && typeof raw.version === "string" && raw.platforms && typeof raw.platforms === "object") {
+  if (raw.schemaVersion === 1 && typeof raw.version === "string" && raw.platforms && typeof raw.platforms === "object" && !Array.isArray(raw.platforms)) {
     const parsed = parseSemver(raw.version);
     if (!parsed) return null;
     const tag = typeof raw.tag === "string" && raw.tag.trim() ? raw.tag.trim() : `v${parsed.raw}`;
+    const urlCheckOpts = {
+      repo: opts.repo || GITHUB_REPO,
+      allowLoopbackHttp: Boolean(opts.allowLoopbackHttp),
+      allowCustomFeedHost: Boolean(opts.allowCustomFeedHost),
+    };
+    const safeReleaseUrl =
+      typeof raw.releaseUrl === "string" && isSafeDownloadUrl(raw.releaseUrl, { allowLoopbackHttp: urlCheckOpts.allowLoopbackHttp })
+        ? raw.releaseUrl
+        : DEFAULT_RELEASES_PAGE_URL;
+    const cleanPlatforms = {};
+    for (const [k, v] of Object.entries(raw.platforms)) {
+      if (!v || typeof v !== "object" || Array.isArray(v)) continue;
+      const rec = { ...v };
+      const isRemind = rec.strategy === "remind";
+      if (typeof rec.url === "string") {
+        const ok = isRemind
+          ? isSafeDownloadUrl(rec.url, { allowLoopbackHttp: urlCheckOpts.allowLoopbackHttp })
+          : isAllowedReleaseAssetUrl(rec.url, urlCheckOpts);
+        if (!ok) continue;
+      }
+      if (typeof rec.fallbackUrl === "string" && !isSafeDownloadUrl(rec.fallbackUrl, { allowLoopbackHttp: urlCheckOpts.allowLoopbackHttp })) {
+        delete rec.fallbackUrl;
+      }
+      if (typeof rec.releaseUrl === "string" && !isSafeDownloadUrl(rec.releaseUrl, { allowLoopbackHttp: urlCheckOpts.allowLoopbackHttp })) {
+        delete rec.releaseUrl;
+      }
+      cleanPlatforms[k] = rec;
+    }
+    let cleanWebBundle = null;
+    if (raw.webBundle && typeof raw.webBundle === "object" && !Array.isArray(raw.webBundle)) {
+      if (typeof raw.webBundle.url === "string" && isAllowedReleaseAssetUrl(raw.webBundle.url, urlCheckOpts)) {
+        cleanWebBundle = raw.webBundle;
+      }
+    }
+    let cleanServer = null;
+    if (raw.server && typeof raw.server === "object" && !Array.isArray(raw.server)) {
+      const srvOut = {};
+      for (const key of ["linux-x64", "linux-arm64", "upgradeScript", "installScript"]) {
+        const entry = raw.server[key];
+        if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+        if (typeof entry.url === "string" && isAllowedReleaseAssetUrl(entry.url, urlCheckOpts)) {
+          srvOut[key] = entry;
+        }
+      }
+      if (typeof raw.server.migrationCount === "number") srvOut.migrationCount = raw.server.migrationCount;
+      if (typeof raw.server.latestMigration === "string" || raw.server.latestMigration === null) {
+        srvOut.latestMigration = raw.server.latestMigration;
+      }
+      if (Object.keys(srvOut).length > 0) cleanServer = srvOut;
+    }
     return {
       schemaVersion: 1,
       version: parsed.raw,
       tag,
       publishedAt: typeof raw.publishedAt === "string" ? raw.publishedAt : null,
-      releaseUrl: typeof raw.releaseUrl === "string" && raw.releaseUrl ? raw.releaseUrl : DEFAULT_RELEASES_PAGE_URL,
+      releaseUrl: safeReleaseUrl,
       releaseNotes: extractReleaseNotesBody(raw.releaseNotes || ""),
-      platforms: raw.platforms,
-      webBundle: raw.webBundle && typeof raw.webBundle === "object" ? raw.webBundle : null,
-      server: raw.server && typeof raw.server === "object" ? raw.server : null,
+      platforms: cleanPlatforms,
+      webBundle: cleanWebBundle,
+      server: cleanServer,
     };
   }
 
@@ -1183,6 +1264,8 @@ function createAppUpdater(deps = {}) {
     requestGracefulQuit,
     isServerUpgrading = null,
     webHotUpdater = null,
+    hubManifestFetcher = null,
+    autoDownload = false,
     publicKeyPem: explicitPublicKeyPem,
     onStateChange,
     connectTimeoutMs = DOWNLOAD_CONNECT_TIMEOUT_MS,
@@ -1214,7 +1297,9 @@ function createAppUpdater(deps = {}) {
 
   const capability = detectInstallCapability({ platform, arch, isPackaged, execPath, env });
   const customFeedUrl = typeof env.AA_UPDATE_FEED_URL === "string" ? env.AA_UPDATE_FEED_URL.trim() : "";
-  const allowLoopbackHttp = Boolean(customFeedUrl);
+  const allowLoopbackHttp = isLoopbackFeedUrl(customFeedUrl);
+  const allowCustomFeedHost = Boolean(customFeedUrl);
+  const githubRepo = String(env.AA_GITHUB_REPO || GITHUB_REPO).trim();
 
   const readJsonSafe = (file, fallback) => {
     try {
@@ -1226,7 +1311,7 @@ function createAppUpdater(deps = {}) {
     }
   };
   const writeJsonAtomic = (file, obj) => {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
     const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(obj, null, 2) + "\n", { mode: 0o600 });
     fs.renameSync(tmp, file);
@@ -1236,9 +1321,14 @@ function createAppUpdater(deps = {}) {
   let latestManifest = null;
   let activeDownloadAbort = null;
   let activeDownloadPromise = null;
+  let downloadRunSeq = 0;
+  let activeDownloadRunId = 0;
   let activeCheckPromise = null;
+  let canceledAutoDownloadVersion = null;
   let checkTimer = null;
   let initialTimer = null;
+
+  const isAutoDownloadEnabled = () => Boolean(autoDownload && prefs.autoDownload !== false);
 
   const state = {
     phase: "idle",
@@ -1250,6 +1340,7 @@ function createAppUpdater(deps = {}) {
     canInstallInApp: capability.canInstallInApp,
     installKind: capability.installKind || null,
     inAppUnavailableReason: capability.reason,
+    backgroundDownloading: false,
     latestVersion: null,
     tag: null,
     publishedAt: null,
@@ -1287,6 +1378,8 @@ function createAppUpdater(deps = {}) {
     canInstallInApp: state.canInstallInApp,
     installKind: state.installKind,
     inAppUnavailableReason: state.inAppUnavailableReason,
+    backgroundDownloading: Boolean(state.backgroundDownloading),
+    autoDownloadEnabled: isAutoDownloadEnabled(),
     latestVersion: state.latestVersion,
     tag: state.tag,
     publishedAt: state.publishedAt,
@@ -1303,7 +1396,12 @@ function createAppUpdater(deps = {}) {
     reminder: evaluateReminderCadence(prefs, state.latestVersion, state.currentVersion, nowFn()),
     mirrorPrefix: normalizeMirrorPrefix(prefs.mirrorPrefix || ""),
     serverManifest: state.serverManifest,
-    webHotUpdate: webHotUpdater ? webHotUpdater.getState() : null,
+    webHotUpdate: webHotUpdater
+      ? {
+          ...webHotUpdater.getState(),
+          webOnly: Boolean(state.webBundleManifest?.webOnly === true),
+        }
+      : null,
   });
 
   const emit = () => {
@@ -1315,6 +1413,7 @@ function createAppUpdater(deps = {}) {
   };
 
   // Reconcile any pending-update.json left from an in-app restart
+  const MAX_PENDING_SERVER_UPGRADE_AGE_MS = 60 * 60 * 1000; // 1 hour freshness TTL
   function reconcilePendingUpdate() {
     const pending = readJsonSafe(pendingFile(), null);
     if (!pending || typeof pending.toVersion !== "string") return;
@@ -1324,10 +1423,24 @@ function createAppUpdater(deps = {}) {
       /* ignore */
     }
     if (parseSemver(currentVersion) && parseSemver(pending.toVersion) && compareSemver(currentVersion, pending.toVersion) >= 0) {
+      const startedAt = typeof pending.startedAt === "number" && Number.isFinite(pending.startedAt) ? pending.startedAt : 0;
+      const serverUpgradeFresh = startedAt > 0 && nowFn() - startedAt <= MAX_PENDING_SERVER_UPGRADE_AGE_MS;
+      const su =
+        serverUpgradeFresh &&
+        pending.serverUpgrade &&
+        typeof pending.serverUpgrade === "object" &&
+        pending.serverUpgrade.triggered === true
+          ? {
+              triggered: true,
+              fromVersion: typeof pending.serverUpgrade.fromVersion === "string" ? pending.serverUpgrade.fromVersion : null,
+              toVersion: typeof pending.serverUpgrade.toVersion === "string" ? pending.serverUpgrade.toVersion : null,
+            }
+          : null;
       state.justUpdated = {
         fromVersion: String(pending.fromVersion || ""),
         toVersion: currentVersion,
         completedAt: nowFn(),
+        ...(su ? { serverUpgrade: su } : {}),
       };
       // Clean up downloaded archives & staging directories after successful upgrade
       try {
@@ -1359,7 +1472,30 @@ function createAppUpdater(deps = {}) {
     }
   }
 
+  function cleanupStaleArtifacts() {
+    try {
+      const base = updatesDir();
+      if (!fs.existsSync(base)) return;
+      for (const ent of fs.readdirSync(base)) {
+        if (ent.startsWith("staging-")) {
+          fs.rmSync(path.join(base, ent), { recursive: true, force: true });
+        }
+      }
+      const dlDir = path.join(base, "downloads");
+      if (fs.existsSync(dlDir)) {
+        for (const ent of fs.readdirSync(dlDir)) {
+          if (ent.endsWith(".part")) {
+            try { fs.unlinkSync(path.join(dlDir, ent)); } catch { /* ignore */ }
+          }
+        }
+      }
+    } catch {
+      /* best-effort startup cleanup */
+    }
+  }
+
   reconcilePendingUpdate();
+  cleanupStaleArtifacts();
 
   async function fetchJsonWithTimeout(url, timeoutMs = MANIFEST_TIMEOUT_MS, headers = {}) {
     const ctl = new AbortController();
@@ -1414,8 +1550,10 @@ function createAppUpdater(deps = {}) {
       mirrorPrefix,
     });
 
+    const normalizeOpts = { repo: githubRepo, allowLoopbackHttp, allowCustomFeedHost };
     let lastErr = null;
     let signatureErr = null;
+    let fallbackUnsignedMirror = null;
     for (const candidateUrl of mirrorCandidates) {
       if (!isSafeDownloadUrl(candidateUrl, { allowLoopbackHttp })) continue;
       try {
@@ -1426,13 +1564,18 @@ function createAppUpdater(deps = {}) {
             code: "E_UPDATE_SIGNATURE_INVALID",
           });
         }
-        const normalized = normalizeReleaseManifest(raw);
+        const normalized = normalizeReleaseManifest(raw, normalizeOpts);
         if (normalized) {
           const trust = sigCheck.valid
             ? "signed"
-            : isDirectGithubHostUrl(candidateUrl, allowLoopbackHttp)
+            : isDirectGithubHostUrl(candidateUrl, allowLoopbackHttp) || allowCustomFeedHost
               ? "direct-github"
               : "mirror-unsigned";
+          if (trust === "mirror-unsigned") {
+            // Keep unsigned mirror as last-resort fallback, but ALWAYS attempt direct GitHub & authenticated Hub first!
+            if (!fallbackUnsignedMirror) fallbackUnsignedMirror = { ...normalized, manifestTrust: trust };
+            continue;
+          }
           return { ...normalized, manifestTrust: trust };
         }
       } catch (err) {
@@ -1441,9 +1584,40 @@ function createAppUpdater(deps = {}) {
       }
     }
 
+    // Authenticated Remote Hub fallback: if direct GitHub failed locally (e.g. restricted network)
+    // and the connected Hub fetched a trusted manifest directly from GitHub or signed, accept it!
+    if (!customFeedUrl && !signatureErr && typeof hubManifestFetcher === "function") {
+      try {
+        const hubRes = await hubManifestFetcher({ refresh: opts.silent !== true });
+        if (hubRes && hubRes.raw) {
+          const sigCheck = verifyReleaseManifestSignature(hubRes.raw, manifestPublicKeyPem);
+          if (sigCheck.checked && !sigCheck.valid) {
+            signatureErr = Object.assign(new Error("Release manifest Ed25519 signature verification failed"), {
+              code: "E_UPDATE_SIGNATURE_INVALID",
+            });
+          } else {
+            const normalized = normalizeReleaseManifest(hubRes.raw, normalizeOpts);
+            if (normalized) {
+              const trust = sigCheck.valid
+                ? "signed"
+                : hubRes.trust === "signed" || hubRes.trust === "direct-github"
+                  ? "direct-github"
+                  : "mirror-unsigned";
+              if (trust !== "mirror-unsigned") {
+                return { ...normalized, manifestTrust: trust };
+              }
+              if (!fallbackUnsignedMirror) fallbackUnsignedMirror = { ...normalized, manifestTrust: trust };
+            }
+          }
+        }
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+
     // Backwards-compatible fallback when a release has not published `update-manifest.json` yet.
-    // Never bypass an explicit Ed25519 signature rejection by falling back to unsigned GitHub API metadata!
-    if (!customFeedUrl && !signatureErr) {
+    // Disabled whenever an Ed25519 public key is pinned so unsigned API responses can never bypass signature enforcement!
+    if (!customFeedUrl && !signatureErr && !manifestPublicKeyPem) {
       try {
         const ghRaw = await fetchJsonWithTimeout(DEFAULT_GITHUB_RELEASES_API_URL, MANIFEST_TIMEOUT_MS, {
           accept: "application/vnd.github+json",
@@ -1453,8 +1627,8 @@ function createAppUpdater(deps = {}) {
           ? ghRaw.assets.find((a) => a?.name === "SHA256SUMS.txt" && typeof a.browser_download_url === "string")
           : null;
         if (shaAsset) {
-          // Only trust checksums fetched directly from GitHub TLS (never unsigned from a 3rd-party mirror)
-          if (isSafeDownloadUrl(shaAsset.browser_download_url, { allowLoopbackHttp: false })) {
+          // Only trust checksums fetched directly from official GitHub TLS (never unsigned from a 3rd-party mirror)
+          if (isAllowedReleaseAssetUrl(shaAsset.browser_download_url, { repo: githubRepo, allowLoopbackHttp: false, allowCustomFeedHost: false })) {
             try {
               const txt = await fetchTextWithTimeout(shaAsset.browser_download_url, 10_000);
               if (txt) checksums = parseSha256Sums(txt);
@@ -1463,13 +1637,17 @@ function createAppUpdater(deps = {}) {
             }
           }
         }
-        const normalized = normalizeReleaseManifest(ghRaw, { checksums });
+        const normalized = normalizeReleaseManifest(ghRaw, { ...normalizeOpts, checksums });
         if (normalized) {
           return { ...normalized, manifestTrust: "direct-github" };
         }
       } catch (err) {
         lastErr = err;
       }
+    }
+
+    if (fallbackUnsignedMirror && !signatureErr) {
+      return fallbackUnsignedMirror;
     }
 
     throw signatureErr || lastErr || new Error("Unable to fetch update metadata");
@@ -1609,7 +1787,11 @@ function createAppUpdater(deps = {}) {
         const manifest = await fetchLatestManifest(opts);
         applyManifestToState(manifest);
         emit();
-        return getPublicState();
+        const pub = getPublicState();
+        if (opts.autoStage === true && isAutoDownloadEnabled()) {
+          maybeTriggerBackgroundStage(opts);
+        }
+        return pub;
       } catch (err) {
         if (isSilent && (prevPhase === "idle" || prevPhase === "up-to-date")) {
           // Silent background check failures must not disrupt the user with noisy errors
@@ -1633,27 +1815,79 @@ function createAppUpdater(deps = {}) {
     return activeCheckPromise;
   }
 
+  function maybeTriggerBackgroundStage(opts = {}) {
+    if (!isAutoDownloadEnabled()) return;
+    if (activeDownloadPromise) return;
+    if (state.phase === "downloading" || state.phase === "verifying" || state.phase === "downloaded" || state.phase === "installing") {
+      return;
+    }
+    const rem = evaluateReminderCadence(prefs, state.latestVersion, state.currentVersion, nowFn());
+    if (rem.isSkipped) return;
+    if (state.latestVersion && canceledAutoDownloadVersion === state.latestVersion) return;
+
+    const webOnly = Boolean(state.webBundleManifest?.webOnly === true);
+    const hotSt = webHotUpdater ? webHotUpdater.getState() : null;
+    const shouldStageWebHot = Boolean(
+      webHotUpdater &&
+      hotSt?.available &&
+      (webOnly || !state.canInstallInApp),
+    );
+    if (shouldStageWebHot) {
+      void applyWebHotUpdate({ deferReload: true, background: true, mirrorPrefix: opts.mirrorPrefix }).catch(() => undefined);
+      return;
+    }
+
+    if (state.phase === "available" && state.canInstallInApp && state.downloadUrl && state.downloadSha256) {
+      void download({ background: true, mirrorPrefix: opts.mirrorPrefix }).catch(() => undefined);
+    }
+  }
+
   function download(opts = {}) {
-    if (activeDownloadPromise) return activeDownloadPromise;
+    const isBackground = opts?.background === true;
+    if (activeDownloadPromise && activeDownloadAbort && !activeDownloadAbort.signal.aborted) {
+      // Promote a silent background download to visible foreground progress if user explicitly clicked download.
+      if (!isBackground && state.backgroundDownloading) {
+        state.backgroundDownloading = false;
+        emit();
+      }
+      return activeDownloadPromise;
+    }
     if (state.phase === "downloading" || state.phase === "verifying" || state.phase === "installing") {
       return Promise.resolve(getPublicState());
     }
-    const p = runDownloadInternal(opts).finally(() => {
+    if (!isBackground) {
+      canceledAutoDownloadVersion = null;
+    }
+    const runId = ++downloadRunSeq;
+    const userAbort = new AbortController();
+    activeDownloadRunId = runId;
+    activeDownloadAbort = userAbort;
+    const p = runDownloadInternal({ ...opts, runId, userAbort }).finally(() => {
       if (activeDownloadPromise === p) activeDownloadPromise = null;
+      if (activeDownloadAbort === userAbort) activeDownloadAbort = null;
+      if (activeDownloadRunId === runId) activeDownloadRunId = 0;
     });
     activeDownloadPromise = p;
     return p;
   }
 
   async function runDownloadInternal(opts = {}) {
+    const runId = opts.runId || 0;
+    const userAbort = opts.userAbort || new AbortController();
+    const isStaleRun = () => userAbort.signal.aborted || activeDownloadRunId !== runId;
+
     if (!state.latestVersion || !isNewerVersion(state.latestVersion, currentVersion)) {
       await check({ silent: false, mirrorPrefix: opts.mirrorPrefix });
+    }
+    if (isStaleRun()) {
+      return getPublicState();
     }
     if (!state.latestVersion || !isNewerVersion(state.latestVersion, currentVersion)) {
       return getPublicState();
     }
     if (!state.canInstallInApp || !state.downloadUrl || !state.downloadSha256) {
       state.phase = "error";
+      state.backgroundDownloading = false;
       state.error = {
         code: "E_UPDATE_INAPP_UNSUPPORTED",
         message: "In-app download is unavailable for this installation; please download from the release page.",
@@ -1663,9 +1897,9 @@ function createAppUpdater(deps = {}) {
       return getPublicState();
     }
 
-    const userAbort = new AbortController();
-    activeDownloadAbort = userAbort;
+    const isBackground = opts?.background === true;
     state.phase = "downloading";
+    state.backgroundDownloading = isBackground;
     state.error = null;
     state.progress = {
       percent: 0,
@@ -1677,10 +1911,10 @@ function createAppUpdater(deps = {}) {
     emit();
 
     const dlDir = path.join(updatesDir(), "downloads");
-    fs.mkdirSync(dlDir, { recursive: true });
+    fs.mkdirSync(dlDir, { recursive: true, mode: 0o700 });
     const safeFileName = path.basename(state.downloadFilename || `AnywhereAI-${state.latestVersion}.bin`).replace(/[^A-Za-z0-9._-]/g, "_");
     const finalPath = path.join(dlDir, `${state.latestVersion}-${safeFileName}`);
-    const partPath = `${finalPath}.${process.pid}.part`;
+    const partPath = `${finalPath}.${process.pid}.${runId}.part`;
     let renamedFinalPath = false;
 
     try {
@@ -1771,7 +2005,7 @@ function createAppUpdater(deps = {}) {
             }
             hasher.update(chunk);
             const now = nowFn();
-            if (now - lastEmitAt >= 120 || (contentLength > 0 && receivedBytes >= contentLength)) {
+            if (!isStaleRun() && (now - lastEmitAt >= 120 || (contentLength > 0 && receivedBytes >= contentLength))) {
               lastEmitAt = now;
               const elapsedSec = Math.max(0.1, (now - startedAt) / 1000);
               state.progress = {
@@ -1809,11 +2043,15 @@ function createAppUpdater(deps = {}) {
         }
       }
 
-      if (userAbort.signal.aborted) {
-        state.phase = "available";
-        state.progress = null;
-        state.error = null;
-        emit();
+      if (isStaleRun()) {
+        try { fs.unlinkSync(partPath); } catch { /* ignore */ }
+        if (activeDownloadRunId === 0 && (state.phase === "downloading" || state.phase === "verifying")) {
+          state.phase = "available";
+          state.backgroundDownloading = false;
+          state.progress = null;
+          state.error = null;
+          emit();
+        }
         return getPublicState();
       }
 
@@ -1855,12 +2093,15 @@ function createAppUpdater(deps = {}) {
           });
         } catch (err) {
           fs.rmSync(stagingRoot, { recursive: true, force: true });
-          if (userAbort.signal.aborted) {
+          if (isStaleRun()) {
             try { fs.unlinkSync(finalPath); } catch { /* ignore */ }
-            state.phase = "available";
-            state.progress = null;
-            state.error = null;
-            emit();
+            if (activeDownloadRunId === 0 && (state.phase === "downloading" || state.phase === "verifying")) {
+              state.phase = "available";
+              state.backgroundDownloading = false;
+              state.progress = null;
+              state.error = null;
+              emit();
+            }
             return getPublicState();
           }
           throw Object.assign(
@@ -1885,13 +2126,16 @@ function createAppUpdater(deps = {}) {
           execAsyncFn: runExecAsync,
           signal: userAbort.signal,
         });
-        if (userAbort.signal.aborted) {
+        if (isStaleRun()) {
           fs.rmSync(stagingRoot, { recursive: true, force: true });
           try { fs.unlinkSync(finalPath); } catch { /* ignore */ }
-          state.phase = "available";
-          state.progress = null;
-          state.error = null;
-          emit();
+          if (activeDownloadRunId === 0 && (state.phase === "downloading" || state.phase === "verifying")) {
+            state.phase = "available";
+            state.backgroundDownloading = false;
+            state.progress = null;
+            state.error = null;
+            emit();
+          }
           return getPublicState();
         }
         if (!verified.ok) {
@@ -1940,23 +2184,27 @@ function createAppUpdater(deps = {}) {
         state.stagingRoot = null;
       }
 
-      if (userAbort.signal.aborted) {
+      if (isStaleRun()) {
         if (state.stagingRoot) {
           try { fs.rmSync(state.stagingRoot, { recursive: true, force: true }); } catch { /* ignore */ }
         }
         try { fs.unlinkSync(finalPath); } catch { /* ignore */ }
-        state.stagedPath = null;
-        state.stagedVersion = null;
-        state.stagingRoot = null;
-        state.downloadedFile = null;
-        state.phase = "available";
-        state.progress = null;
-        state.error = null;
-        emit();
+        if (activeDownloadRunId === 0) {
+          state.stagedPath = null;
+          state.stagedVersion = null;
+          state.stagingRoot = null;
+          state.downloadedFile = null;
+          state.phase = "available";
+          state.backgroundDownloading = false;
+          state.progress = null;
+          state.error = null;
+          emit();
+        }
         return getPublicState();
       }
 
       state.phase = "downloaded";
+      state.backgroundDownloading = false;
       state.error = null;
       emit();
       return getPublicState();
@@ -1974,7 +2222,20 @@ function createAppUpdater(deps = {}) {
         }
         if (state.downloadedFile === finalPath) state.downloadedFile = null;
       }
-      if (userAbort.signal.aborted) {
+      if (isStaleRun()) {
+        if (activeDownloadRunId === 0 && (state.phase === "downloading" || state.phase === "verifying")) {
+          state.phase = "available";
+          state.backgroundDownloading = false;
+          state.progress = null;
+          state.error = null;
+          emit();
+        }
+        return getPublicState();
+      }
+      const wasBackground = Boolean(state.backgroundDownloading);
+      state.backgroundDownloading = false;
+      if (wasBackground) {
+        // Silent background download failure must never flash a jarring error pill; revert cleanly to available.
         state.phase = "available";
         state.progress = null;
         state.error = null;
@@ -1995,14 +2256,32 @@ function createAppUpdater(deps = {}) {
   }
 
   function cancelDownload() {
-    if (activeDownloadAbort) {
-      activeDownloadAbort.abort();
-      activeDownloadAbort = null;
+    if (state.latestVersion) {
+      canceledAutoDownloadVersion = state.latestVersion;
+    }
+    const hadActive = Boolean(activeDownloadAbort || activeDownloadPromise || state.phase === "downloading" || state.phase === "verifying");
+    downloadRunSeq += 1;
+    activeDownloadRunId = 0;
+    const prevAbort = activeDownloadAbort;
+    activeDownloadAbort = null;
+    activeDownloadPromise = null;
+    if (prevAbort) {
+      try { prevAbort.abort(); } catch { /* ignore */ }
+    }
+    if (hadActive && (state.phase === "downloading" || state.phase === "verifying")) {
+      state.phase = "available";
+      state.backgroundDownloading = false;
+      state.progress = null;
+      state.error = null;
+      emit();
+    } else if (state.backgroundDownloading) {
+      state.backgroundDownloading = false;
+      emit();
     }
     return getPublicState();
   }
 
-  async function installAndRestart() {
+  async function installAndRestart(opts = {}) {
     if (state.phase === "installing") return getPublicState();
     if (typeof isServerUpgrading === "function" && isServerUpgrading()) {
       throw Object.assign(
@@ -2025,20 +2304,26 @@ function createAppUpdater(deps = {}) {
     }
 
     state.phase = "installing";
+    state.backgroundDownloading = false;
     state.error = null;
     emit();
 
     const targetVer = state.stagedVersion || state.latestVersion;
     const installKind = state.installKind || capability.installKind || "swap";
 
-    fs.mkdirSync(updatesDir(), { recursive: true, mode: 0o700 });
-    writeJsonAtomic(pendingFile(), {
-      fromVersion: currentVersion,
-      toVersion: targetVer,
-      installKind,
-      startedAt: nowFn(),
-      targetPath: capability.targetPath,
-    });
+    const rawServerUpgrade = opts && typeof opts === "object" ? opts.serverUpgrade : null;
+    const sanitizedServerUpgrade =
+      rawServerUpgrade && typeof rawServerUpgrade === "object" && rawServerUpgrade.triggered === true
+        ? {
+            triggered: true,
+            fromVersion: typeof rawServerUpgrade.fromVersion === "string" && parseSemver(rawServerUpgrade.fromVersion)
+              ? parseSemver(rawServerUpgrade.fromVersion).raw
+              : null,
+            toVersion: typeof rawServerUpgrade.toVersion === "string" && parseSemver(rawServerUpgrade.toVersion)
+              ? parseSemver(rawServerUpgrade.toVersion).raw
+              : null,
+          }
+        : null;
 
     // Strict allow-listed helper env: NEVER leak parent process secrets/tokens into detached helper!
     const childEnv = {
@@ -2050,47 +2335,79 @@ function createAppUpdater(deps = {}) {
       AA_UPD_LOG: helperLogFile(),
     };
     const helperNonce = crypto.randomBytes(6).toString("hex");
+    let helperPath = null;
+    let wrotePending = false;
 
-    if (platform === "win32") {
-      const helperPath = path.join(updatesDir(), `anywhereai-updater-${process.pid}-${helperNonce}.ps1`);
-      fs.writeFileSync(helperPath, buildWindowsInstallerHelperScript(), { mode: 0o600, flag: "wx" });
-      const child = spawnImpl(
-        "powershell.exe",
-        ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", helperPath],
-        {
+    try {
+      fs.mkdirSync(updatesDir(), { recursive: true, mode: 0o700 });
+      if (platform === "win32") {
+        helperPath = path.join(updatesDir(), `anywhereai-updater-${process.pid}-${helperNonce}.ps1`);
+        fs.writeFileSync(helperPath, buildWindowsInstallerHelperScript(), { mode: 0o600, flag: "wx" });
+      } else {
+        helperPath = path.join(updatesDir(), `anywhereai-updater-${process.pid}-${helperNonce}.sh`);
+        const scriptBody = platform === "darwin" ? buildMacSwapScript() : buildLinuxAppImageSwapScript();
+        fs.writeFileSync(helperPath, scriptBody, { mode: 0o700, flag: "wx" });
+      }
+
+      writeJsonAtomic(pendingFile(), {
+        fromVersion: currentVersion,
+        toVersion: targetVer,
+        installKind,
+        startedAt: nowFn(),
+        targetPath: capability.targetPath,
+        ...(sanitizedServerUpgrade ? { serverUpgrade: sanitizedServerUpgrade } : {}),
+      });
+      wrotePending = true;
+
+      if (platform === "win32") {
+        const child = spawnImpl(
+          "powershell.exe",
+          ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", helperPath],
+          {
+            detached: true,
+            stdio: "ignore",
+            windowsHide: true,
+            env: childEnv,
+          },
+        );
+        child.unref?.();
+      } else {
+        const execName = path.basename(execPath);
+        const relaunchMode = env.AA_UPDATER_RELAUNCH_MODE === "direct" ? "direct" : "open";
+        const directDebugArg =
+          relaunchMode === "direct"
+            ? (process.argv.find((a) => /^--remote-debugging-port=\d{4,5}$/.test(a)) || "")
+            : "";
+        const directMockKeychain =
+          relaunchMode === "direct" && process.argv.includes("--use-mock-keychain") ? "1" : "";
+
+        const child = spawnImpl("/bin/sh", [helperPath], {
           detached: true,
           stdio: "ignore",
-          windowsHide: true,
-          env: childEnv,
-        },
-      );
-      child.unref?.();
-    } else {
-      const helperPath = path.join(updatesDir(), `anywhereai-updater-${process.pid}-${helperNonce}.sh`);
-      const scriptBody = platform === "darwin" ? buildMacSwapScript() : buildLinuxAppImageSwapScript();
-      fs.writeFileSync(helperPath, scriptBody, { mode: 0o700, flag: "wx" });
-
-      const execName = path.basename(execPath);
-      const relaunchMode = env.AA_UPDATER_RELAUNCH_MODE === "direct" ? "direct" : "open";
-      const directDebugArg =
-        relaunchMode === "direct"
-          ? (process.argv.find((a) => /^--remote-debugging-port=\d{4,5}$/.test(a)) || "")
-          : "";
-      const directMockKeychain =
-        relaunchMode === "direct" && process.argv.includes("--use-mock-keychain") ? "1" : "";
-
-      const child = spawnImpl("/bin/sh", [helperPath], {
-        detached: true,
-        stdio: "ignore",
-        env: {
-          ...childEnv,
-          AA_UPD_EXEC_NAME: execName,
-          AA_UPD_RELAUNCH_MODE: relaunchMode,
-          ...(directDebugArg ? { AA_UPD_DIRECT_DEBUG_ARG: directDebugArg } : {}),
-          ...(directMockKeychain ? { AA_UPD_DIRECT_MOCK_KEYCHAIN: directMockKeychain } : {}),
-        },
-      });
-      child.unref?.();
+          env: {
+            ...childEnv,
+            AA_UPD_EXEC_NAME: execName,
+            AA_UPD_RELAUNCH_MODE: relaunchMode,
+            ...(directDebugArg ? { AA_UPD_DIRECT_DEBUG_ARG: directDebugArg } : {}),
+            ...(directMockKeychain ? { AA_UPD_DIRECT_MOCK_KEYCHAIN: directMockKeychain } : {}),
+          },
+        });
+        child.unref?.();
+      }
+    } catch (err) {
+      if (wrotePending) {
+        try { fs.unlinkSync(pendingFile()); } catch { /* ignore */ }
+      }
+      if (helperPath) {
+        try { fs.unlinkSync(helperPath); } catch { /* ignore */ }
+      }
+      state.phase = "downloaded";
+      state.error = {
+        code: typeof err?.code === "string" && /^E_/.test(err.code) ? err.code : "E_UPDATE_INSTALL_FAILED",
+        message: String(err?.message || "Failed to launch updater helper").slice(0, 300),
+      };
+      emit();
+      throw err;
     }
 
     // Hand off to the main process graceful quit coordinator (flushes stores, DeviceNode, Core, embedded PG)
@@ -2135,6 +2452,7 @@ function createAppUpdater(deps = {}) {
     await webHotUpdater.downloadAndApply(state.webBundleManifest || null, {
       mirrorPrefix,
       deferReload: opts?.deferReload === true,
+      background: opts?.background === true,
     });
     return getPublicState();
   }
@@ -2194,17 +2512,39 @@ function createAppUpdater(deps = {}) {
     return { opened: false, url: null };
   }
 
+  function setAutoDownload(enabled) {
+    prefs = { ...prefs, autoDownload: Boolean(enabled) };
+    try {
+      writeJsonAtomic(prefsFile(), prefs);
+    } catch {
+      /* non-fatal */
+    }
+    if (prefs.autoDownload) {
+      canceledAutoDownloadVersion = null;
+      maybeTriggerBackgroundStage({});
+    } else {
+      if (state.backgroundDownloading) {
+        cancelDownload();
+      }
+      if (webHotUpdater?.getState?.().backgroundDownloading) {
+        webHotUpdater.cancelDownload?.();
+      }
+    }
+    emit();
+    return getPublicState();
+  }
+
   function startAutoCheck() {
     if (env.AA_DISABLE_AUTO_UPDATE_CHECK === "1") return;
     stopAutoCheck();
     const initialMs = Number(env.AA_UPDATE_INITIAL_DELAY_MS) > 0 ? Number(env.AA_UPDATE_INITIAL_DELAY_MS) : INITIAL_CHECK_DELAY_MS;
     initialTimer = setTimeout(() => {
       initialTimer = null;
-      void check({ silent: true }).catch(() => undefined);
+      void check({ silent: true, autoStage: true }).catch(() => undefined);
     }, initialMs);
     initialTimer.unref?.();
     checkTimer = setInterval(() => {
-      void check({ silent: true }).catch(() => undefined);
+      void check({ silent: true, autoStage: true }).catch(() => undefined);
     }, CHECK_INTERVAL_MS);
     checkTimer.unref?.();
   }
@@ -2237,6 +2577,7 @@ function createAppUpdater(deps = {}) {
     cancelDownload,
     installAndRestart,
     setMirrorPrefix,
+    setAutoDownload,
     applyWebHotUpdate,
     reloadWebBundle,
     cancelWebHotUpdate,

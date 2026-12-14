@@ -485,3 +485,205 @@ test('main-shell: buildEditableContextMenuTemplate provides Cut/Copy/Paste on ed
   assert.match(src, /win\.webContents\.on\('before-input-event'/, 'main BrowserWindow must wire macOS Cmd+V before-input-event safeguard')
   assert.match(src, /win\.webContents\.on\('context-menu'/, 'main BrowserWindow must wire native editable context-menu')
 })
+
+// =========================================================================
+// 8. Cold-Start Shell Boot (Fresh Install Without preferences.json)
+// =========================================================================
+
+test('main-shell: startDesktopShell boots cleanly on fresh install without preferences.json and respects saved menu lang', async () => {
+  async function bootWithPrefs({ prefsContent, preferredLanguages }) {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aa-cold-start-'))
+    const userDataDir = path.join(tmpDir, 'userData')
+    fs.mkdirSync(userDataDir, { recursive: true })
+    if (prefsContent !== null) {
+      fs.writeFileSync(path.join(userDataDir, 'preferences.json'), prefsContent, 'utf8')
+    }
+
+    let menuTemplate = null
+    let resolveReady
+    const readyPromise = new Promise((r) => { resolveReady = r })
+    const appEmitter = new EventEmitter()
+    const fakeApp = Object.assign(appEmitter, {
+      isPackaged: false,
+      commandLine: { appendSwitch() {} },
+      getPath: (key) => (key === 'userData' ? userDataDir : tmpDir),
+      setPath() {},
+      getAppPath: () => path.join(__dirname, '..'),
+      getVersion: () => '0.1.5-test',
+      getPreferredSystemLanguages: () => preferredLanguages,
+      getLocale: () => preferredLanguages[0] || 'en-US',
+      setAsDefaultProtocolClient() {},
+      requestSingleInstanceLock: () => true,
+      whenReady: () => readyPromise,
+      setBadgeCount() {},
+      quit() {},
+      exit() {},
+    })
+
+    class FakeBrowserWindow extends EventEmitter {
+      constructor() {
+        super()
+        this.webContents = Object.assign(new EventEmitter(), {
+          mainFrame: { url: 'http://127.0.0.1:19999/' },
+          setWindowOpenHandler() {},
+          setBackgroundThrottling() {},
+          send() {},
+          executeJavaScript: () => Promise.resolve(),
+          reloadIgnoringCache() {},
+        })
+      }
+      isDestroyed() { return false }
+      isMinimized() { return false }
+      isMaximized() { return false }
+      isFullScreen() { return false }
+      getNormalBounds() { return { x: 0, y: 0, width: 1200, height: 800 } }
+      getBounds() { return { x: 0, y: 0, width: 1200, height: 800 } }
+      setBounds() {}
+      setBackgroundColor() {}
+      setTitleBarOverlay() {}
+      setVisibleOnAllWorkspaces() {}
+      setAlwaysOnTop() {}
+      setIgnoreMouseEvents() {}
+      maximize() {}
+      unmaximize() {}
+      setFullScreen() {}
+      show() {}
+      hide() {}
+      focus() {}
+      restore() {}
+      close() {}
+      destroy() {}
+      loadURL() { return Promise.resolve() }
+      loadFile() { return Promise.resolve() }
+    }
+
+    const fakeElectron = {
+      app: fakeApp,
+      BrowserWindow: FakeBrowserWindow,
+      Menu: {
+        buildFromTemplate: (tpl) => tpl,
+        setApplicationMenu: (tpl) => { menuTemplate = tpl },
+      },
+      Notification: { isSupported: () => false },
+      Tray: class extends EventEmitter {
+        setToolTip() {}
+        popUpContextMenu() {}
+        destroy() {}
+        isDestroyed() { return false }
+      },
+      globalShortcut: { register: () => true, unregister() {}, unregisterAll() {} },
+      ipcMain: { on() {}, handle() {}, removeListener() {}, removeHandler() {} },
+      nativeImage: {
+        createFromPath: () => ({ isEmpty: () => true, setTemplateImage() {}, addRepresentation() {}, resize() { return this } }),
+        createFromBuffer: () => ({ isEmpty: () => false, setTemplateImage() {}, addRepresentation() {}, resize() { return this } }),
+        createEmpty: () => ({ isEmpty: () => true, setTemplateImage() {} }),
+      },
+      nativeTheme: Object.assign(new EventEmitter(), { shouldUseDarkColors: false }),
+      powerMonitor: new EventEmitter(),
+      screen: Object.assign(new EventEmitter(), {
+        getPrimaryDisplay: () => ({ id: 1, workArea: { x: 0, y: 0, width: 1440, height: 900 } }),
+        getAllDisplays: () => [{ id: 1, workArea: { x: 0, y: 0, width: 1440, height: 900 } }],
+      }),
+      shell: { openExternal() {}, openPath: () => Promise.resolve('') },
+      session: {
+        defaultSession: {
+          setPermissionRequestHandler() {},
+          setPermissionCheckHandler() {},
+          webRequest: { onHeadersReceived() {} },
+        },
+      },
+      dialog: { showErrorBox() {}, showOpenDialog: () => Promise.resolve({ canceled: true, filePaths: [] }) },
+      safeStorage: { isEncryptionAvailable: () => false },
+      clipboard: { writeText() {} },
+      systemPreferences: { getMediaAccessStatus: () => 'granted', askForMediaAccess: () => Promise.resolve(true) },
+      desktopCapturer: { getSources: () => Promise.resolve([]) },
+      utilityProcess: { fork() { throw new Error('unused') } },
+    }
+
+    const fakeSetup = {
+      prepareShell: () => Promise.resolve('http://127.0.0.1:19999'),
+      restoreAdapters: () => Promise.resolve(),
+      status: () => Promise.resolve({}),
+      shutdown: () => Promise.resolve(),
+      forceTerminateChildren() {},
+      localDeviceId: () => 'dev-test',
+      resolveRelayTerminal: () => null,
+      gatewayTarget: () => null,
+      secretStore: { get: () => null, set: () => true, remove: () => true },
+      remote: {},
+    }
+
+    const beforeListeners = new Set(process.listeners('unhandledRejection'))
+    const origLoad = Module._load
+    const mainPath = require.resolve('../src/main.cjs')
+    const setupPath = require.resolve('../src/setup.cjs')
+    const updaterPath = require.resolve('../src/updater.cjs')
+    const serverUpdaterPath = require.resolve('../src/server-updater.cjs')
+    const savedNoAutostart = process.env.AA_MAIN_NO_AUTOSTART
+    const hadResourcesPath = Object.prototype.hasOwnProperty.call(process, 'resourcesPath')
+    const savedResourcesPath = process.resourcesPath
+    process.env.AA_MAIN_NO_AUTOSTART = '1'
+    process.resourcesPath = tmpDir
+    delete require.cache[mainPath]
+
+    Module._load = function (req, parent, isMain) {
+      if (req === 'electron') return fakeElectron
+      const resolved = (() => {
+        try { return Module._resolveFilename(req, parent, isMain) } catch { return null }
+      })()
+      if (resolved === setupPath) return { createSetupRuntime: () => fakeSetup }
+      if (resolved === updaterPath) {
+        return {
+          createAppUpdater: () => ({
+            getState: () => ({}),
+            startAutoCheck() {},
+            stopAutoCheck() {},
+            shutdown() {},
+          }),
+        }
+      }
+      if (resolved === serverUpdaterPath) {
+        return {
+          createServerUpdater: () => ({
+            isUpgrading: () => false,
+            getServerContext: () => ({}),
+          }),
+        }
+      }
+      return origLoad.apply(this, arguments)
+    }
+
+    try {
+      const freshMain = require(mainPath)
+      freshMain.startDesktopShell()
+      resolveReady()
+      // Let app.whenReady().then(...) complete buildMenu()
+      await new Promise((r) => setTimeout(r, 30))
+      fakeApp.emit('before-quit', { preventDefault() {} })
+      fakeApp.emit('will-quit')
+      await new Promise((r) => setTimeout(r, 10))
+      return menuTemplate
+    } finally {
+      Module._load = origLoad
+      delete require.cache[mainPath]
+      if (savedNoAutostart === undefined) delete process.env.AA_MAIN_NO_AUTOSTART
+      else process.env.AA_MAIN_NO_AUTOSTART = savedNoAutostart
+      if (hadResourcesPath) process.resourcesPath = savedResourcesPath
+      else delete process.resourcesPath
+      for (const fn of process.listeners('unhandledRejection')) {
+        if (!beforeListeners.has(fn)) process.removeListener('unhandledRejection', fn)
+      }
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  }
+
+  // Case 1: Fresh install (no preferences.json at all) on zh-CN OS -> must NOT crash and must build Chinese menu
+  const zhMenu = await bootWithPrefs({ prefsContent: null, preferredLanguages: ['zh-CN', 'en-US'] })
+  assert.ok(Array.isArray(zhMenu), 'expected application menu template on fresh install')
+  assert.ok(zhMenu.some((m) => m.label === '文件'), `expected zh File menu on fresh zh-CN install, got ${JSON.stringify(zhMenu.map((m) => m.label))}`)
+
+  // Case 2: Saved preferences.json overrides OS locale -> must build English menu on zh-CN OS
+  const enMenu = await bootWithPrefs({ prefsContent: JSON.stringify({ lang: 'en' }), preferredLanguages: ['zh-CN'] })
+  assert.ok(Array.isArray(enMenu), 'expected application menu template when preferences.json exists')
+  assert.ok(enMenu.some((m) => m.label === 'File'), `expected en File menu when prefs lang=en, got ${JSON.stringify(enMenu.map((m) => m.label))}`)
+})

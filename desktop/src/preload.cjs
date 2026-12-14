@@ -281,9 +281,20 @@ contextBridge.exposeInMainWorld('aaUpdater', {
     ...(typeof opts.mirrorPrefix === 'string' ? { mirrorPrefix: opts.mirrorPrefix.slice(0, 512) } : {}),
   } : {}),
   cancelDownload: () => call('aa:updater:cancel-download'),
-  installAndRestart: () => call('aa:updater:install'),
+  installAndRestart: (opts) => call('aa:updater:install', opts && typeof opts === 'object' ? {
+    ...(opts.serverUpgrade && typeof opts.serverUpgrade === 'object' ? {
+      serverUpgrade: {
+        triggered: Boolean(opts.serverUpgrade.triggered),
+        ...(typeof opts.serverUpgrade.fromVersion === 'string' ? { fromVersion: opts.serverUpgrade.fromVersion.slice(0, 64) } : {}),
+        ...(typeof opts.serverUpgrade.toVersion === 'string' ? { toVersion: opts.serverUpgrade.toVersion.slice(0, 64) } : {}),
+      },
+    } : {}),
+  } : {}),
   setMirrorPrefix: (mirrorPrefix) => call('aa:updater:set-mirror', {
     mirrorPrefix: typeof mirrorPrefix === 'string' ? mirrorPrefix.slice(0, 512) : '',
+  }),
+  setAutoDownload: (enabled) => call('aa:updater:set-auto-download', {
+    enabled: Boolean(enabled),
   }),
   applyWebHotUpdate: (opts) => call('aa:updater:web-apply', opts && typeof opts === 'object' ? {
     ...(typeof opts.mirrorPrefix === 'string' ? { mirrorPrefix: opts.mirrorPrefix.slice(0, 512) } : {}),
