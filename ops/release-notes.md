@@ -1,14 +1,15 @@
-## AnywhereAI v0.1.5
+## AnywhereAI v0.1.6
 
 Personal, self-hosted AI chief of staff for work and life — across macOS, Windows, Linux, Android, iOS, and 24/7 Linux servers.
 
 ---
 
-### What's New in v0.1.5 / 更新内容
+### What's New in v0.1.6 / 更新内容
 
-- **In-App Updater & Managed Server Upgrade Polish**: Improved desktop auto-update, web hot-updater, managed-server SSH target resolution, and Settings / TopBar update UX across macOS, Windows, Linux, and remote hubs.
-- **ACP Middle-Node Fork Rewind (`acp-fork-rewind.ts`)**: Added clean rewind/truncation support when forking from middle turns on ACP and Codex sessions so branched conversations never carry trailing context.
-- **Hub & Live Error Handling Improvements**: Refined Hub session/fork routing and localized live error reporting in the web client.
+- **Privilege-Separated Server Self-Upgrader & Unified Update UX**: Added `anywhereai-upgrader` daemon (`ops/server-upgrader-daemon.mjs`, `server/core/src/http/serverUpgrader.ts`) so 24/7 Linux servers can safely self-upgrade via API with pre-upgrade backup and automatic rollback, paired with refreshed TopBar / About / Server upgrade flows in Desktop & Web.
+- **Memory & Runtime Optimizations**: Reduced memory footprint and tightened lifecycle cleanup across Core (`hub`, `sse-replay`, `docs`, `imap`, `db/embedded`, `notifications`), Agents runtime (`adapter`, `bot-host`, `channel`, `vault-observer`, `playwright-wrapper`), and Device Node (`acp`, `claude`, `codex-pool`, `outbox`, `transcript-import`).
+- **Onboarding, Local Chief & Model Gateway Polish**: Streamlined first-run onboarding and local Chief setup (`onboardingChief.ts`), improved Quick API / Model Gateway configuration, and enhanced Bot Executor isolation and picker UI.
+- **Notification & Reminder Center Improvements**: Improved pending notification planning, push delivery, and reminder read-state synchronization.
 
 ---
 
