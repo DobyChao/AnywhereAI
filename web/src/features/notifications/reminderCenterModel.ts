@@ -137,6 +137,12 @@ export const REMINDER_READ_KEY = 'aa.reminderCenter.read.v1'
 export const REMINDER_ANNOUNCED_KEY = 'aa.reminderCenter.announced.v1'
 export const DEFAULT_KEEP_MS = 7 * 24 * 60 * 60 * 1000
 export const DEFAULT_MAX_MAP = 500
+/** Durable retention for local reminder read receipts (prevents 7-day-old pending items from resurrecting as unread). */
+export const READ_RECEIPT_KEEP_MS = 180 * 24 * 60 * 60 * 1000
+export const READ_RECEIPT_MAX_MAP = 2_000
+/** Retention for local announced arrival-banner dedupe entries. */
+export const ANNOUNCED_KEEP_MS = 30 * 24 * 60 * 60 * 1000
+export const ANNOUNCED_MAX_MAP = 1_000
 /** Fresh window for unannounced items arriving right before a reload (2 minutes). */
 export const FRESH_WINDOW_MS = 2 * 60 * 1000
 /** Catch-up window for unannounced unread periodic reports (24 hours: e.g. last night's 23:03 report opened next morning). */
@@ -273,19 +279,24 @@ export function categoryOfNotification(kind?: string): ReminderCategory {
   }
 }
 
-/** Drop entries older than `keepMs` and cap the map (oldest out) so storage stays bounded. */
+/** Drop entries older than `keepMs` and cap the map (oldest out) while NEVER evicting `pinnedKeys`. */
 export function pruneTimestampMap(
   map: ReadTimestampMap,
   now: number,
   keepMs = DEFAULT_KEEP_MS,
   max = DEFAULT_MAX_MAP,
+  pinnedKeys?: ReadonlySet<string>,
 ): ReadTimestampMap {
-  const out: [string, number][] = []
+  const pinned: [string, number][] = []
+  const rest: [string, number][] = []
   for (const [k, at] of Object.entries(map)) {
-    if (Number.isFinite(at) && now - at < keepMs) out.push([k, at])
+    if (!Number.isFinite(at)) continue
+    if (pinnedKeys?.has(k)) pinned.push([k, at])
+    else if (now - at < keepMs) rest.push([k, at])
   }
-  out.sort((a, b) => b[1] - a[1])
-  return Object.fromEntries(out.slice(0, max))
+  rest.sort((a, b) => b[1] - a[1])
+  const remainingCap = Math.max(0, max - pinned.length)
+  return Object.fromEntries([...pinned, ...rest.slice(0, remainingCap)])
 }
 
 export interface BuildLiveFeedInput {
@@ -670,16 +681,15 @@ export function computeArrivalBatch(opts: {
   for (const item of items) {
     const alreadyKnown = knownIds.has(item.id)
     nextKnownIds.add(item.id)
-    if (alreadyKnown || item.read) continue
+    const alreadyAnnounced = announcedMap[item.id] !== undefined
+    if (alreadyKnown || item.read || alreadyAnnounced) continue
 
     const isSeeded = seededSources.has(item.source)
-    const alreadyAnnounced = announcedMap[item.id] !== undefined
-    const isFreshRecent = !alreadyAnnounced && item.createdAt > 0 && now - item.createdAt >= -30_000 && now - item.createdAt <= freshWindowMs
+    const isFreshRecent = item.createdAt > 0 && now - item.createdAt >= -30_000 && now - item.createdAt <= freshWindowMs
     // Unannounced unread periodic reports (or quiet-digest summaries pointing to a report doc) generated while the user
     // was away (e.g. 23:03 / 07:30) still surface ONCE on app open within 24 hours so users never miss their daily report.
     const isUnannouncedReport =
-      !alreadyAnnounced
-      && item.source === 'notification'
+      item.source === 'notification'
       && (isReportNotificationKind(item.notificationKind) || (item.notificationKind === 'quiet_digest' && item.target.page === 'docs'))
       && item.createdAt > 0
       && now - item.createdAt >= -30_000
@@ -690,33 +700,41 @@ export function computeArrivalBatch(opts: {
 
     if (isSeeded || isImmediateChannel || isFreshRecent || isUnannouncedReport) {
       arrivals.push(item)
-      if (!alreadyAnnounced) {
-        if (!announcedChanged) nextAnnouncedMap = { ...announcedMap }
-        nextAnnouncedMap[item.id] = now
-        announcedChanged = true
-      }
+      if (!announcedChanged) nextAnnouncedMap = { ...announcedMap }
+      nextAnnouncedMap[item.id] = now
+      announcedChanged = true
     }
   }
 
   if (announcedChanged) {
-    nextAnnouncedMap = pruneTimestampMap(nextAnnouncedMap, now)
+    const activeIds = new Set(items.map((x) => x.id))
+    nextAnnouncedMap = pruneTimestampMap(nextAnnouncedMap, now, ANNOUNCED_KEEP_MS, ANNOUNCED_MAX_MAP, activeIds)
   }
 
   return { arrivals, nextKnownIds, nextAnnouncedMap, announcedChanged }
 }
 
-/** Merge local and server-authoritative read receipt maps, keeping the newest timestamp per key. */
+/**
+ * Merge local and server-authoritative read receipt maps, keeping the newest timestamp per key.
+ * Server-authoritative keys (`remote`) and `pinnedKeys` are NEVER evicted by client-side age pruning.
+ */
 export function mergeReadMaps(
   local: Readonly<ReadTimestampMap>,
   remote: Readonly<ReadTimestampMap>,
   now = Date.now(),
+  pinnedKeys?: ReadonlySet<string>,
 ): ReadTimestampMap {
-  const merged: ReadTimestampMap = { ...local }
+  const merged: ReadTimestampMap = {}
+  const protectedKeys = new Set<string>(pinnedKeys ?? [])
+  for (const [k, ts] of Object.entries(local)) {
+    if (typeof ts === 'number' && Number.isFinite(ts)) merged[k] = ts
+  }
   for (const [k, ts] of Object.entries(remote)) {
     if (typeof ts !== 'number' || !Number.isFinite(ts)) continue
+    protectedKeys.add(k)
     if (merged[k] === undefined || ts > merged[k]!) merged[k] = ts
   }
-  return pruneTimestampMap(merged, now)
+  return pruneTimestampMap(merged, now, READ_RECEIPT_KEEP_MS, READ_RECEIPT_MAX_MAP, protectedKeys)
 }
 
 /**

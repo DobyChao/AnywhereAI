@@ -6,6 +6,7 @@ import {
   compareSemver,
   deriveCombinedUpdateStatus,
   evaluateReminderCadence,
+  extractCompactReleaseHighlights,
   formatBytes,
   formatSpeed,
   hasVisibleUpdateBadge,
@@ -373,4 +374,273 @@ test('updateModel: linked remote server upgrade visibility, restart blocking, an
   })
   assert.equal(ipv6Match.ready, true)
   assert.equal(ipv6Match.label, 'v6')
+})
+
+test('updateModel: Plan B silent background staging, zero-SSH self-upgrade parallel restart, and compact highlights', () => {
+  // 1. Silent background downloading stays invisible in topbar until ready ('downloaded')
+  assert.equal(
+    hasVisibleUpdateBadge({
+      phase: 'downloading',
+      backgroundDownloading: true,
+      currentVersion: '0.1.5',
+      latestVersion: '0.1.6',
+      webHotUpdate: {
+        phase: 'available',
+        nativeVersion: '0.1.5',
+        activeWebVersion: '0.1.5',
+        usingHotBundle: false,
+        pendingConfirm: false,
+        available: true,
+        availableVersion: '0.1.6',
+        minNativeVersion: '0.1.2',
+        downloadSize: 6_000_000,
+        unavailableReason: null,
+        progress: null,
+        error: null,
+        lastAppliedAt: null,
+        lastRollbackReason: null,
+      },
+    }),
+    false,
+  )
+  assert.equal(
+    hasVisibleUpdateBadge({
+      phase: 'downloaded',
+      backgroundDownloading: false,
+      currentVersion: '0.1.5',
+      latestVersion: '0.1.6',
+    }),
+    true,
+  )
+
+  // 2. Standard release with canInstallInApp=true does NOT prefer competing hot-reload path
+  const stdCombined = deriveCombinedUpdateStatus(
+    {
+      phase: 'downloaded',
+      canInstallInApp: true,
+      currentVersion: '0.1.5',
+      latestVersion: '0.1.6',
+      webHotUpdate: {
+        phase: 'available',
+        nativeVersion: '0.1.5',
+        activeWebVersion: '0.1.5',
+        usingHotBundle: false,
+        pendingConfirm: false,
+        webOnly: false,
+        available: true,
+        availableVersion: '0.1.6',
+        minNativeVersion: '0.1.2',
+        downloadSize: 6_000_000,
+        unavailableReason: null,
+        progress: null,
+        error: null,
+        lastAppliedAt: null,
+        lastRollbackReason: null,
+      },
+    },
+    {
+      mode: 'remote',
+      connected: true,
+      serverUrl: 'https://hub.example.com',
+      currentVersion: '0.1.5',
+      latestVersion: '0.1.6',
+      canAutoSsh: false,
+      autoSshLabel: null,
+      autoSshReason: 'no_ssh_config',
+      selfUpgrade: {
+        supported: true,
+        phase: 'staged',
+        currentVersion: '0.1.5',
+        targetVersion: '0.1.6',
+        stagedVersion: '0.1.6',
+        staged: { version: '0.1.6', sha256: 'a'.repeat(64), hasMigrations: false, newMigrationsCount: 0, stagedAt: '2026-12-14T00:00:00Z' },
+        progress: null,
+        lastResult: null,
+        error: null,
+        activeSessionsCount: 0,
+        updatedAt: Date.now(),
+      },
+      autoState: makeIdleServerAutoState(),
+    },
+  )
+  assert.equal(stdCombined.preferHotPath, false)
+  assert.equal(stdCombined.clientReady, true)
+  assert.equal(stdCombined.serverSelfUpgradeSupported, true)
+  assert.equal(stdCombined.serverStaged, true)
+  assert.equal(stdCombined.canAutoUpgradeServer, true, 'zero-SSH self-upgrader enables auto server upgrade even without SSH config')
+  assert.equal(stdCombined.restartBlockedByServer, false)
+
+  // 3. Server applying via self-upgrader does NOT block parallel Desktop restart (unlike local SSH)
+  const parallelCombined = deriveCombinedUpdateStatus(
+    { phase: 'downloaded', canInstallInApp: true, currentVersion: '0.1.5', latestVersion: '0.1.6', webHotUpdate: null },
+    {
+      mode: 'remote',
+      connected: true,
+      serverUrl: 'https://hub.example.com',
+      currentVersion: '0.1.5',
+      latestVersion: '0.1.6',
+      canAutoSsh: false,
+      autoSshLabel: null,
+      autoSshReason: null,
+      selfUpgrade: {
+        supported: true,
+        phase: 'applying',
+        currentVersion: '0.1.5',
+        targetVersion: '0.1.6',
+        stagedVersion: null,
+        staged: null,
+        progress: { phase: 'switch', percent: 70, message: 'Switching' },
+        lastResult: null,
+        error: null,
+        activeSessionsCount: 0,
+        updatedAt: Date.now(),
+      },
+      autoState: makeIdleServerAutoState(),
+    },
+  )
+  assert.equal(parallelCombined.serverApplying, true)
+  assert.equal(parallelCombined.restartBlockedByServer, false)
+
+  // 4. webOnly hot update hides badge cleanly once activeWebVersion reaches latestVersion
+  assert.equal(
+    hasVisibleUpdateBadge({
+      phase: 'available',
+      currentVersion: '0.1.5',
+      latestVersion: '0.1.6',
+      webHotUpdate: {
+        phase: 'applied',
+        nativeVersion: '0.1.5',
+        activeWebVersion: '0.1.6',
+        usingHotBundle: true,
+        pendingConfirm: false,
+        webOnly: true,
+        available: false,
+        availableVersion: null,
+        minNativeVersion: '0.1.2',
+        downloadSize: 0,
+        unavailableReason: null,
+        progress: null,
+        error: null,
+        lastAppliedAt: Date.now(),
+        lastRollbackReason: null,
+      },
+    }),
+    false,
+  )
+
+  // 5. Compact highlights caps visible list and sets hasMore accurately
+  const parsed = parseReleaseNotesBlocks('## Highlights\n- **A**: one\n- **B**: two\n- **C**: three\n- **D**: four')
+  const compact = extractCompactReleaseHighlights(parsed, 3)
+  assert.equal(compact.highlights.length, 3)
+  assert.equal(compact.totalCount, 4)
+  assert.equal(compact.hasMore, true)
+
+  // 6. Silent background web-hot staging does NOT flash badge; hotBusy excludes serverOnlyUpdate
+  assert.equal(
+    hasVisibleUpdateBadge({
+      phase: 'available',
+      backgroundDownloading: false,
+      currentVersion: '0.1.5',
+      latestVersion: '0.1.5',
+      webHotUpdate: {
+        phase: 'downloading',
+        backgroundDownloading: true,
+        nativeVersion: '0.1.5',
+        activeWebVersion: '0.1.5',
+        usingHotBundle: false,
+        pendingConfirm: false,
+        webOnly: true,
+        available: true,
+        availableVersion: '0.1.6',
+        minNativeVersion: '0.1.2',
+        downloadSize: 6_000_000,
+        unavailableReason: null,
+        progress: { percent: 25, receivedBytes: 1_500_000, totalBytes: 6_000_000, bytesPerSecond: 500_000 },
+        error: null,
+        lastAppliedAt: null,
+        lastRollbackReason: null,
+      },
+    }),
+    false,
+  )
+
+  const hotBusyCombined = deriveCombinedUpdateStatus(
+    {
+      phase: 'up-to-date',
+      currentVersion: '0.1.5',
+      latestVersion: '0.1.5',
+      webHotUpdate: {
+        phase: 'downloading',
+        nativeVersion: '0.1.5',
+        activeWebVersion: '0.1.5',
+        usingHotBundle: false,
+        pendingConfirm: false,
+        webOnly: true,
+        available: false,
+        availableVersion: '0.1.6',
+        minNativeVersion: '0.1.2',
+        downloadSize: 6_000_000,
+        unavailableReason: null,
+        progress: { percent: 40, receivedBytes: 2_400_000, totalBytes: 6_000_000, bytesPerSecond: 500_000 },
+        error: null,
+        lastAppliedAt: null,
+        lastRollbackReason: null,
+      },
+    },
+    {
+      mode: 'remote',
+      connected: true,
+      serverUrl: 'https://hub.example.com',
+      currentVersion: '0.1.5',
+      latestVersion: '0.1.6',
+      canAutoSsh: false,
+      autoSshLabel: null,
+      autoSshReason: null,
+      selfUpgrade: null,
+      autoState: makeIdleServerAutoState(),
+    },
+  )
+  assert.equal(hotBusyCombined.hotBusy, true)
+  assert.equal(hotBusyCombined.serverOnlyUpdate, false, 'active web hot-update must not misclassify as serverOnlyUpdate')
+
+  // 7. Server self-upgrade daemon error/rollback surfaces in serverSelfError, serverError, serverNeedsAction, and badge
+  const selfErrServer = {
+    mode: 'remote' as const,
+    connected: true,
+    serverUrl: 'https://hub.example.com',
+    currentVersion: '0.1.5',
+    latestVersion: '0.1.6',
+    canAutoSsh: false,
+    autoSshLabel: null,
+    autoSshReason: null,
+    selfUpgrade: {
+      supported: true,
+      phase: 'error' as const,
+      currentVersion: '0.1.5',
+      targetVersion: '0.1.6',
+      stagedVersion: null,
+      staged: null,
+      progress: null,
+      lastResult: { ok: false, rolledBack: true, rollbackHealthy: true, restoredVersion: '0.1.5', code: 'E_SERVER_MIGRATION_FAILED' },
+      error: { code: 'E_SERVER_MIGRATION_FAILED', message: 'Migration failed' },
+      activeSessionsCount: 0,
+      updatedAt: Date.now(),
+    },
+    autoState: makeIdleServerAutoState(),
+  }
+  const errCombined = deriveCombinedUpdateStatus(
+    { phase: 'up-to-date', currentVersion: '0.1.6', latestVersion: '0.1.6', webHotUpdate: null },
+    selfErrServer,
+  )
+  assert.equal(errCombined.serverSelfError, true)
+  assert.equal(errCombined.serverError, true)
+  assert.equal(errCombined.serverNeedsAction, true)
+  assert.equal(errCombined.serverOnlyUpdate, true)
+  assert.equal(
+    hasVisibleUpdateBadge(
+      { phase: 'up-to-date', currentVersion: '0.1.6', latestVersion: '0.1.6', webHotUpdate: null },
+      selfErrServer,
+    ),
+    true,
+  )
 })

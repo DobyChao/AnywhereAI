@@ -436,3 +436,15 @@ export function resolveBotCatalogTarget(input: {
     deviceId: savedDeviceId ?? null,
   }
 }
+
+/**
+ * Fallback reasoning-effort IDs shown only when the live model catalogue is temporarily unavailable.
+ * Matches each engine's real effort vocabulary (`xhigh` for Antigravity & Codex; `max` for Claude/DSH/default).
+ */
+export function fallbackEffortIdsForEngine(engine?: string | null): readonly string[] {
+  const norm = (engine ?? '').trim().toLowerCase()
+  if (norm === 'antigravity' || norm === 'codex') {
+    return ['low', 'medium', 'high', 'xhigh']
+  }
+  return ['low', 'medium', 'high', 'max']
+}

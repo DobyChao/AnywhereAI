@@ -92,6 +92,7 @@ async function loadBundle() {
           MAX_ENABLED_MODELS,
           detectPresetForUrl,
           extractModelGatewayError,
+          isInsecureHttpGatewayUrl,
           isLikelyChatModel,
           isValidGatewayUrl,
           normGatewayUrl,
@@ -111,6 +112,7 @@ async function loadBundle() {
           MAX_ENABLED_MODELS,
           detectPresetForUrl,
           extractModelGatewayError,
+          isInsecureHttpGatewayUrl,
           isLikelyChatModel,
           isValidGatewayUrl,
           normGatewayUrl,
@@ -140,9 +142,19 @@ test('modelGateways helpers validate URLs, detect presets, filter non-chat model
   // URL validation & normalization
   assert.equal(mod.isValidGatewayUrl('https://api.deepseek.com/v1'), true)
   assert.equal(mod.isValidGatewayUrl('http://127.0.0.1:11434'), true)
+  assert.equal(mod.isValidGatewayUrl('http://47.100.1.2:8080/v1'), true)
   assert.equal(mod.isValidGatewayUrl('https://api'), false)
   assert.equal(mod.isValidGatewayUrl('not-a-url'), false)
   assert.equal(mod.normGatewayUrl('https://api.deepseek.com/v1/chat/completions/'), 'https://api.deepseek.com/v1')
+
+  // Plain non-loopback HTTP detection (matches desktop validateUrl & core SSRF guard)
+  assert.equal(mod.isInsecureHttpGatewayUrl('http://47.100.1.2:8080/v1'), true)
+  assert.equal(mod.isInsecureHttpGatewayUrl('HTTP://proxy.corp.example:3000/v1/chat/completions'), true)
+  assert.equal(mod.isInsecureHttpGatewayUrl('http://127.0.0.1:11434/v1'), false)
+  assert.equal(mod.isInsecureHttpGatewayUrl('http://localhost:8000/v1'), false)
+  assert.equal(mod.isInsecureHttpGatewayUrl('http://[::1]:8000/v1'), false)
+  assert.equal(mod.isInsecureHttpGatewayUrl('https://api.openai.com/v1'), false)
+  assert.equal(mod.isInsecureHttpGatewayUrl('not-a-url'), false)
 
   // Preset defaults & detection (DeepSeek defaults to official Anthropic Messages endpoint; legacy OpenAI /v1 still maps to deepseek)
   const dsPreset = mod.GATEWAY_PRESETS.find((p: { id: string }) => p.id === 'deepseek')
@@ -175,6 +187,27 @@ test('modelGateways helpers validate URLs, detect presets, filter non-chat model
       }),
     ),
     { code: 'E_MODEL_REJECTED', detail: 'HTTP 429 (1311): 当前订阅套餐暂未开放 glm-5.3-flash 权限' },
+  )
+  assert.deepEqual(
+    mod.extractModelGatewayError(new mod.SetupActionError({ code: 'E_HTTPS_REQUIRED', message: 'E_HTTPS_REQUIRED' })),
+    { code: 'E_HTTPS_REQUIRED', detail: '' },
+  )
+  assert.deepEqual(
+    mod.extractModelGatewayError(
+      new mod.ApiError('E_VALIDATION', 'Model gateway URL blocked by security policy (insecure)', 400, {
+        reason: 'insecure',
+        gatewayError: 'E_HTTPS_REQUIRED',
+      }),
+    ),
+    { code: 'E_HTTPS_REQUIRED', detail: '' },
+  )
+  assert.deepEqual(
+    mod.extractModelGatewayError(
+      new mod.ApiError('E_VALIDATION', 'Model gateway URL blocked by security policy (insecure)', 400, {
+        reason: 'insecure',
+      }),
+    ),
+    { code: 'E_HTTPS_REQUIRED', detail: '' },
   )
 
   // DeepSeek small gateway -> auto-selects ALL real models (prefers deepseek-flash on V4 catalogs, deepseek-chat on legacy catalogs)

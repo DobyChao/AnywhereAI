@@ -23,6 +23,7 @@ import {
   MAX_ENABLED_MODELS,
   detectPresetForUrl,
   extractModelGatewayError,
+  isInsecureHttpGatewayUrl,
   isLikelyChatModel,
   isValidGatewayUrl,
   normGatewayUrl,
@@ -52,6 +53,7 @@ export function QuickApiModal({ open, onClose, onReadyApi, onUseLocalCli, title,
   const [url, setUrl] = useState(GATEWAY_PRESETS[0].url)
   const [savedUrl, setSavedUrl] = useState('')
   const [configured, setConfigured] = useState(false)
+  const [allowInsecureHttp, setAllowInsecureHttp] = useState(false)
   const [key, setKey] = useState('')
 
   const [gatewayModels, setGatewayModels] = useState<GatewayModelEntry[]>([])
@@ -63,7 +65,7 @@ export function QuickApiModal({ open, onClose, onReadyApi, onUseLocalCli, title,
 
   const [fetching, setFetching] = useState(false)
   const [fetchInfo, setFetchInfo] = useState<
-    { kind: 'idle' } | { kind: 'ok'; count: number } | { kind: 'fail'; reason: string }
+    { kind: 'idle' } | { kind: 'ok'; count: number } | { kind: 'fail'; reason: string; code?: string }
   >({ kind: 'idle' })
   const [busy, setBusy] = useState(false)
   const [errorState, setErrorState] = useState<{ code: string; detail: string }>({ code: '', detail: '' })
@@ -91,6 +93,7 @@ export function QuickApiModal({ open, onClose, onReadyApi, onUseLocalCli, title,
       keyImeRef.current.reset()
       customImeRef.current.reset()
       setKey('')
+      setAllowInsecureHttp(false)
       setError('')
       setFetching(false)
       setFetchInfo({ kind: 'idle' })
@@ -136,6 +139,7 @@ export function QuickApiModal({ open, onClose, onReadyApi, onUseLocalCli, title,
           setProtocol(nextProto)
           setUrl(s.model.url)
           setSavedUrl(s.model.url)
+          setAllowInsecureHttp(isInsecureHttpGatewayUrl(s.model.url))
           setPresetId(detectPresetForUrl(s.model.url, nextProto))
           setPrimaryModel(s.model.model)
           setSelected(savedModels.slice(0, MAX_ENABLED_MODELS))
@@ -168,6 +172,7 @@ export function QuickApiModal({ open, onClose, onReadyApi, onUseLocalCli, title,
   const canReuseSavedKey = configured && savedUrl !== '' && normGatewayUrl(url, protocol) === normGatewayUrl(savedUrl, protocol)
   const hasKey = key.trim().length >= 8 || canReuseSavedKey
   const urlValid = isValidGatewayUrl(url)
+  const needsHttpConfirm = isInsecureHttpGatewayUrl(url)
 
   const runFetchModels = useCallback(async (force = false) => {
     if (!bridge?.listModels) {
@@ -178,7 +183,7 @@ export function QuickApiModal({ open, onClose, onReadyApi, onUseLocalCli, title,
     const cleanKey = key.trim()
     const reuse = configured && savedUrl !== '' && cleanUrl === normGatewayUrl(savedUrl, protocol)
     if (!isValidGatewayUrl(cleanUrl) || (cleanKey.length < 8 && !reuse)) return
-    const sig = `${protocol}|${cleanUrl}|${cleanKey ? `k:${cleanKey.length}:${cleanKey.slice(0, 6)}:${cleanKey.slice(-4)}` : 'saved'}`
+    const sig = `${protocol}|${cleanUrl}|${allowInsecureHttp ? 'http1' : 'http0'}|${cleanKey ? `k:${cleanKey.length}:${cleanKey.slice(0, 6)}:${cleanKey.slice(-4)}` : 'saved'}`
     if (!force && sig === lastFetchSigRef.current) return
     lastFetchSigRef.current = sig
 
@@ -191,6 +196,7 @@ export function QuickApiModal({ open, onClose, onReadyApi, onUseLocalCli, title,
         protocol,
         url: cleanUrl,
         ...(cleanKey ? { key: cleanKey } : {}),
+        ...(allowInsecureHttp ? { allowInsecureHttp: true } : {}),
       }))
       if (seq !== fetchSeqRef.current) return
       setGatewayModels(r.models)
@@ -213,20 +219,20 @@ export function QuickApiModal({ open, onClose, onReadyApi, onUseLocalCli, title,
       if (seq !== fetchSeqRef.current) return
       const parsed = extractModelGatewayError(e, 'E_MODELS_UNSUPPORTED')
       const base = errText(t, parsed.code)
-      setFetchInfo({ kind: 'fail', reason: parsed.detail ? `${base} (${parsed.detail})` : base })
+      setFetchInfo({ kind: 'fail', reason: parsed.detail ? `${base} (${parsed.detail})` : base, code: parsed.code })
     } finally {
       if (seq === fetchSeqRef.current) setFetching(false)
     }
-  }, [bridge, configured, key, protocol, savedUrl, t, url])
+  }, [allowInsecureHttp, bridge, configured, key, protocol, savedUrl, t, url])
 
   // Auto-fetch supported models whenever the user has a valid gateway URL + API key.
   useEffect(() => {
-    if (!open || !bridge?.listModels || !urlValid || !hasKey || busy) return
+    if (!open || !bridge?.listModels || !urlValid || !hasKey || busy || (needsHttpConfirm && !allowInsecureHttp)) return
     const timer = window.setTimeout(() => {
       void runFetchModels(false)
     }, 450)
     return () => window.clearTimeout(timer)
-  }, [open, bridge, urlValid, hasKey, busy, protocol, url, key, runFetchModels])
+  }, [allowInsecureHttp, open, bridge, needsHttpConfirm, urlValid, hasKey, busy, protocol, url, key, runFetchModels])
 
   const catalog = useMemo<ModelRow[]>(() => {
     const seen = new Set<string>()
@@ -276,6 +282,7 @@ export function QuickApiModal({ open, onClose, onReadyApi, onUseLocalCli, title,
     setPresetId(p.id)
     setProtocol(p.protocol)
     setUrl(p.url)
+    setAllowInsecureHttp(isInsecureHttpGatewayUrl(p.url))
     if (changingGateway) resetCatalogForGatewaySwitch()
   }
 
@@ -373,6 +380,7 @@ export function QuickApiModal({ open, onClose, onReadyApi, onUseLocalCli, title,
         model: activeDefault,
         models: orderedModels,
         skipAutoLocal: true,
+        ...(allowInsecureHttp ? { allowInsecureHttp: true } : {}),
       }))
       const effectiveUrl = r.url || cleanUrl
       const finalModels = Array.isArray(r.models) && r.models.length ? r.models : orderedModels
@@ -384,6 +392,7 @@ export function QuickApiModal({ open, onClose, onReadyApi, onUseLocalCli, title,
       setKey('')
       setConfigured(true)
       setSavedUrl(effectiveUrl)
+      setAllowInsecureHttp(isInsecureHttpGatewayUrl(effectiveUrl))
       notifyDesktopModelConfigured({ configured: true, model: activeDefault, models: finalModels })
       onReadyApi({ model: activeDefault, models: finalModels, latencyMs: r.latencyMs })
     } catch (e) {
@@ -395,6 +404,11 @@ export function QuickApiModal({ open, onClose, onReadyApi, onUseLocalCli, title,
   }
 
   const activePreset = GATEWAY_PRESETS.find((p) => p.id === presetId) ?? GATEWAY_PRESETS[GATEWAY_PRESETS.length - 1]
+  const showHttpConfirm =
+    needsHttpConfirm
+    || allowInsecureHttp
+    || error === 'E_HTTPS_REQUIRED'
+    || (fetchInfo.kind === 'fail' && fetchInfo.code === 'E_HTTPS_REQUIRED')
   const canFetch = Boolean(bridge?.listModels && urlValid && hasKey && !fetching && !busy)
   const canSubmit = Boolean(
     bridge && urlValid && hasKey && (selected.length > 0 || parseCustomModelIds(customInput).length > 0) && !busy,
@@ -473,7 +487,9 @@ export function QuickApiModal({ open, onClose, onReadyApi, onUseLocalCli, title,
                   value={url}
                   placeholder={protocol === 'anthropic' ? 'https://api.anthropic.com' : 'https://api.openai.com/v1'}
                   onChange={(e) => {
-                    setUrl(e.target.value)
+                    const nextUrl = e.target.value
+                    setUrl(nextUrl)
+                    if (!isInsecureHttpGatewayUrl(nextUrl)) setAllowInsecureHttp(false)
                     lastFetchSigRef.current = ''
                     setFetchInfo({ kind: 'idle' })
                     setError('')
@@ -485,6 +501,27 @@ export function QuickApiModal({ open, onClose, onReadyApi, onUseLocalCli, title,
             <p className="settings-hint" style={{ margin: 0 }}>
               {t('quickApi.endpointHint', { url })}
             </p>
+          )}
+
+          {showHttpConfirm && (
+            <label className="server-confirm-check" data-testid="quick-api-allow-http">
+              <input
+                id="quick-api-allow-http"
+                type="checkbox"
+                disabled={busy}
+                checked={allowInsecureHttp}
+                onChange={(e) => {
+                  const checked = e.target.checked
+                  setAllowInsecureHttp(checked)
+                  lastFetchSigRef.current = ''
+                  if (checked) {
+                    setError('')
+                    setFetchInfo((prev) => (prev.kind === 'fail' ? { kind: 'idle' } : prev))
+                  }
+                }}
+              />
+              <span>{t('first.model.allowHttpConfirm')}</span>
+            </label>
           )}
 
           <div className="stack gap-2">

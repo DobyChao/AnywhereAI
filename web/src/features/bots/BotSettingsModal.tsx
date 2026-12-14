@@ -6,8 +6,8 @@
  *   2. 运行与模型 (runtime): 1-line Device + Agent executor picker + linked Model & Thinking Effort + quiet Advanced fold.
  *   3. MCP (mcp): per-Bot MCP tool toggles.
  */
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react'
-import { ChevronDown, ChevronRight, ExternalLink } from 'lucide-react'
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
+import { ChevronDown, ChevronRight, ExternalLink, RefreshCw } from 'lucide-react'
 import {
   nativeModeForTier,
   permissionCatalogFor,
@@ -35,7 +35,7 @@ import {
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { isApiError } from '../../lib/api/client'
-import { effortsOf, invalidateAgentCatalog, useAgentCatalog } from '../../lib/api/catalog'
+import { EMPTY_CATALOG_TTL_MS, effortsOf, invalidateAgentCatalog, useAgentCatalog } from '../../lib/api/catalog'
 import { useAgentCommands } from '../../lib/api/commands'
 import { errText } from '../live/errors'
 import { cleanBotDutyText, formatEffortLabel, isBot, isBuiltinWorkerBot, isProjectBotAgent } from '../chat/botUi'
@@ -49,7 +49,7 @@ import {
   type BotRegistryRecordView,
 } from '../../lib/api/botExecutors'
 import { BotExecutorPanel } from './BotExecutorModal'
-import { resolveBotCatalogTarget, type ExecutorAgentOption } from './botExecutorPickerModel'
+import { fallbackEffortIdsForEngine, resolveBotCatalogTarget, type ExecutorAgentOption } from './botExecutorPickerModel'
 import { CompactBotAvatarField } from './CompactBotAvatarField'
 import './bot-executors.css'
 
@@ -133,6 +133,7 @@ export function BotSettingsModal({
   const [savedPermission, setSavedPermission] = useState<BotPermissionMode>('full')
   const [savedPermissionModeId, setSavedPermissionModeId] = useState('')
   const [savingModel, setSavingModel] = useState(false)
+  const autoRetriedCatalogKeyRef = useRef('')
 
   const syncFromAgent = useCallback((a: Agent, rec?: BotRegistryRecordView | null) => {
     setName(rec?.name ?? a.name ?? '')
@@ -184,6 +185,7 @@ export function BotSettingsModal({
     setDraftExecutor(null)
     setRecord(null)
     setLoadError('')
+    autoRetriedCatalogKeyRef.current = ''
     void loadDetail()
   }, [open, agent?.id, initialTab, live, mcpEligible]) // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -231,6 +233,22 @@ export function BotSettingsModal({
     open && live && tab === 'runtime' ? catalogAgentId : undefined,
     open && live && tab === 'runtime' ? catalogDeviceId : null,
   )
+
+  const activeCatalogKey = open && live && tab === 'runtime' && catalogAgentId
+    ? `${catalogDeviceId ?? ''}:${catalogAgentId}`
+    : ''
+  const catalogRefresh = catalog.refresh
+  useEffect(() => {
+    if (!activeCatalogKey) return
+    if (catalog.loading || catalog.error) return
+    if (!catalog.data || catalog.data.models.length > 0) return
+    if (autoRetriedCatalogKeyRef.current === activeCatalogKey) return
+    const timer = setTimeout(() => {
+      autoRetriedCatalogKeyRef.current = activeCatalogKey
+      void catalogRefresh()
+    }, EMPTY_CATALOG_TTL_MS + 200)
+    return () => clearTimeout(timer)
+  }, [activeCatalogKey, catalog.loading, catalog.error, catalog.data, catalogRefresh])
 
   const models = useMemo(() => {
     if (!live) return DEMO_MODELS
@@ -610,16 +628,37 @@ export function BotSettingsModal({
               onChange={setEffortDraft}
               options={[
                 { value: '', label: t('botSettings.effort.followDefault') },
-                { value: 'low', label: formatEffortLabel({ id: 'low' }, t) },
-                { value: 'medium', label: formatEffortLabel({ id: 'medium' }, t) },
-                { value: 'high', label: formatEffortLabel({ id: 'high' }, t) },
-                { value: 'max', label: formatEffortLabel({ id: 'max' }, t) },
+                ...fallbackEffortIdsForEngine(activePermissionEngine).map((id) => ({
+                  value: id,
+                  label: formatEffortLabel({ id }, t),
+                })),
+                ...(effortDraft && !fallbackEffortIdsForEngine(activePermissionEngine).includes(effortDraft)
+                  ? [{ value: effortDraft, label: formatEffortLabel({ id: effortDraft }, t) }]
+                  : []),
               ]}
               ariaLabel={t('botSettings.effort.label')}
             />
           )}
         </label>
       </div>
+      {live && !catalog.loading && models.length === 0 && activeCatalogKey && (
+        <div className="bot-model-offline-row" data-testid="bot-settings-model-offline">
+          <span className="settings-hint">{t('botSettings.model.offlineHint')}</span>
+          <button
+            type="button"
+            className="bot-model-rescan-btn"
+            data-testid="bot-settings-model-rescan"
+            disabled={catalog.loading}
+            onClick={() => {
+              autoRetriedCatalogKeyRef.current = activeCatalogKey
+              void catalog.refresh()
+            }}
+          >
+            <RefreshCw size={12} aria-hidden />
+            <span>{t('botSettings.model.rescan')}</span>
+          </button>
+        </div>
+      )}
       {canConfigurePermission && (
         <div className="bot-settings-field" data-testid="bot-settings-permission">
           <span className="bot-settings-label">{t('botSettings.permission.label')}</span>

@@ -2167,6 +2167,7 @@ export default {
   "botSettings.model.manualPh": "留空跟随默认（当前：{model}），或手动输入模型 ID",
   "botSettings.model.catalogHint": "列表来自当前绑定执行器的真实可用模型目录。",
   "botSettings.model.offlineHint": "当前未能读取宿主设备模型目录，仍可手动填写模型 ID 或清空恢复默认。",
+  "botSettings.model.rescan": "重新扫描",
   "botSettings.model.persistHint": "保存后立即同步到当前会话与后续新回合。",
   "botSettings.effort.label": "思考强度",
   "botSettings.effort.followDefault": "跟随默认",

@@ -178,6 +178,21 @@ export function isValidGatewayUrl(raw: string): boolean {
   }
 }
 
+/** True when `raw` uses plain `http://` targeting a non-loopback host (requires explicit user confirmation). */
+export function isInsecureHttpGatewayUrl(raw: string): boolean {
+  const cleaned = normGatewayUrl(raw)
+  if (!cleaned) return false
+  try {
+    const u = new URL(cleaned)
+    if (u.protocol !== 'http:') return false
+    const host = u.hostname.toLowerCase()
+    if (!host || host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || host === '::1') return false
+    return true
+  } catch {
+    return false
+  }
+}
+
 export function detectPresetForUrl(url: string, protocol: ModelInput['protocol']): string {
   const norm = canonicalGatewayKey(url, protocol).toLowerCase()
   if (!norm) return 'custom'
@@ -289,11 +304,11 @@ export function extractModelGatewayError(
     const details = err.details && typeof err.details === 'object' ? (err.details as Record<string, unknown>) : undefined
     const gatewayCode = typeof details?.['gatewayError'] === 'string' && /^E_[A-Z_]+$/.test(details['gatewayError'])
       ? details['gatewayError']
-      : undefined
+      : (details?.['reason'] === 'insecure' ? 'E_HTTPS_REQUIRED' : undefined)
     const code = gatewayCode ?? err.code
     const upstreamDetail = typeof details?.['upstreamDetail'] === 'string' ? details['upstreamDetail'].trim() : ''
     let detail = upstreamDetail
-    if (!detail && err.message && !/^E_[A-Z_]+$/.test(err.message.trim())) {
+    if (!detail && code !== 'E_HTTPS_REQUIRED' && err.message && !/^E_[A-Z_]+$/.test(err.message.trim())) {
       const stripped = err.message.replace(/^E_[A-Z_]+:\s*/, '').trim()
       if (stripped && !/^(Model rejected by gateway|API key rejected by gateway|Failed to verify model|Could not reach model gateway|Gateway does not expose a model list endpoint|Unexpected non-JSON response|Unexpected Anthropic payload)$/i.test(stripped)) {
         detail = stripped

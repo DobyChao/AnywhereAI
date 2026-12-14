@@ -5,7 +5,10 @@ import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { extractHostnameSafe, isServerUpgradeBusy, managedServerMatchesUrl } from './updateModel'
 import {
+  cancelPendingUnifiedRestart,
   completePendingHotReloadIfArmed,
+  installAndRestartUpdate,
+  markServerDoneToastShown,
   onManualServerUpgradeCompleted,
   reloadStagedWebBundle,
   useAppUpdate,
@@ -29,7 +32,7 @@ export interface ServerUpgradeModalProps {
 export function ServerUpgradeModal({ open, onClose, onUpgraded }: ServerUpgradeModalProps) {
   const t = useT()
   const { toast } = useStore()
-  const { state: appUpdateState, serverSummary, pendingHotReloadAfterServer } = useAppUpdate()
+  const { state: appUpdateState, serverSummary, pendingHotReloadAfterServer, pendingRestartAfterSshServer } = useAppUpdate()
   const bridge = window.aaUpdater
 
   const lastHydratedServerUrlRef = useRef<string | null>(null)
@@ -199,6 +202,10 @@ export function ServerUpgradeModal({ open, onClose, onUpgraded }: ServerUpgradeM
       if (res.ok) {
         setResult(res.value)
         if (res.value.ok) {
+          const targetVer = res.value.toVersion || inspected.latestVersion || ''
+          if (targetVer) {
+            markServerDoneToastShown(`${targetVer}:${serverSummary.autoState.updatedAt || Date.now()}`)
+          }
           toast(
             t('serverUpgrade.result.okBody', {
               from: res.value.fromVersion || inspected.currentVersion || '?',
@@ -244,10 +251,16 @@ export function ServerUpgradeModal({ open, onClose, onUpgraded }: ServerUpgradeM
   const hasStagedHotReload = Boolean(
     appUpdateState.webHotUpdate?.phase === 'staged' || appUpdateState.webHotUpdate?.pendingReload || pendingHotReloadAfterServer,
   )
+  const hasReadyDesktopRestart = Boolean(
+    appUpdateState.phase === 'downloaded' && (pendingRestartAfterSshServer || !hasStagedHotReload),
+  )
 
   const handleClose = () => {
     if (upgrading) return
     const shouldFinishHotReload = Boolean(result?.ok && pendingHotReloadAfterServer)
+    if (!result?.ok && pendingRestartAfterSshServer) {
+      cancelPendingUnifiedRestart()
+    }
     onClose()
     if (shouldFinishHotReload) {
       void completePendingHotReloadIfArmed()
@@ -520,7 +533,13 @@ export function ServerUpgradeModal({ open, onClose, onUpgraded }: ServerUpgradeM
               <span>{progress?.message || t('serverUpgrade.action.upgrading')}</span>
               <span>{progress && progress.percent >= 0 ? `${progress.percent}%` : ''}</span>
             </div>
-            <div className="aa-upd-bar-track">
+            <div
+              className="aa-upd-bar-track"
+              role="progressbar"
+              aria-valuenow={progress && progress.percent >= 0 ? progress.percent : undefined}
+              aria-valuemin={0}
+              aria-valuemax={100}
+            >
               <div
                 className={cx('aa-upd-bar-fill', upgrading && (!progress || progress.percent <= 0) && 'is-indeterminate')}
                 style={progress && progress.percent >= 0 ? { width: `${Math.max(4, progress.percent)}%` } : undefined}
@@ -618,6 +637,20 @@ export function ServerUpgradeModal({ open, onClose, onUpgraded }: ServerUpgradeM
                 }}
               >
                 {t('serverUpgrade.action.reloadUi')}
+              </Button>
+            )}
+            {result?.ok && !hasStagedHotReload && hasReadyDesktopRestart && (
+              <Button
+                size="sm"
+                variant="primary"
+                icon={RotateCcw}
+                data-testid="server-upgrade-restart-app-btn"
+                onClick={() => {
+                  onClose()
+                  void installAndRestartUpdate()
+                }}
+              >
+                {t(appUpdateState.installKind === 'installer' ? 'update.action.launchInstaller' : 'update.action.restartNow')}
               </Button>
             )}
             {inspected && inspected.installed && inspected.latestVersion && inspected.updateAvailable && !inspected.alreadyUpToDate && !result?.ok && (

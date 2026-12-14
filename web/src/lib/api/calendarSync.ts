@@ -342,6 +342,8 @@ export interface LiveCalendarSyncState {
   accounts: CalendarConnection[]
   conflicts: CalendarSyncConflict[]
   loading: boolean
+  /** True once at least one fetch for the active hub has succeeded. */
+  hydrated: boolean
   error: ApiError | null
   refresh: () => Promise<void>
   count: number
@@ -350,6 +352,8 @@ export interface LiveCalendarSyncState {
 interface CalSyncSnapshot {
   data: CalendarSyncData
   loading: boolean
+  hydrated: boolean
+  hubKey: string
   error: ApiError | null
 }
 
@@ -368,7 +372,7 @@ function reuseRows<T extends { id: string }>(prev: readonly T[], next: readonly 
 }
 
 class CalendarSyncStore {
-  private snap: CalSyncSnapshot = { data: EMPTY_DATA(), loading: false, error: null }
+  private snap: CalSyncSnapshot = { data: EMPTY_DATA(), loading: false, hydrated: false, hubKey: '', error: null }
   private readonly subs = new Set<() => void>()
   private refs = 0
   private key = ''
@@ -394,7 +398,7 @@ class CalendarSyncStore {
   private start(): void {
     this.everLoaded = false
     this.lastDocHydrated = docSync.state.hydrated
-    this.set({ data: EMPTY_DATA(), loading: true, error: null })
+    this.set({ data: EMPTY_DATA(), loading: true, hydrated: false, hubKey: this.key, error: null })
     void this.load()
     const poll = setInterval(() => { void this.load() }, CALENDAR_SYNC_POLL_MS)
     const onVisible = (): void => {
@@ -432,8 +436,9 @@ class CalendarSyncStore {
   private stop(): void {
     this.teardown?.(); this.teardown = null
     this.inflight = null; this.again = false
-    if (this.snap.data.accounts.length || this.snap.data.conflicts.length || this.snap.loading || this.snap.error) {
-      this.set({ data: EMPTY_DATA(), loading: false, error: null })
+    this.everLoaded = false
+    if (this.snap.data.accounts.length || this.snap.data.conflicts.length || this.snap.loading || this.snap.hydrated || this.snap.hubKey !== '' || this.snap.error) {
+      this.set({ data: EMPTY_DATA(), loading: false, hydrated: false, hubKey: '', error: null })
     }
   }
 
@@ -459,14 +464,14 @@ class CalendarSyncStore {
         const unchanged = accounts === prev.data.accounts && conflicts === prev.data.conflicts
         this.everLoaded = true
         this.lastAt = Date.now()
-        if (!unchanged || prev.loading || prev.error) {
-          this.set({ data: unchanged ? prev.data : { accounts, conflicts }, loading: false, error: null })
+        if (!unchanged || prev.loading || !prev.hydrated || prev.hubKey !== key || prev.error) {
+          this.set({ data: unchanged ? prev.data : { accounts, conflicts }, loading: false, hydrated: true, hubKey: key, error: null })
         }
       } catch (e) {
         if (this.key !== key) return
         const err = isApiError(e) ? e : new ApiError('E_NETWORK', 'hub unreachable')
         if (!this.everLoaded || this.snap.error?.code !== err.code) {
-          this.set({ ...this.snap, loading: false, error: err })
+          this.set({ ...this.snap, loading: false, hydrated: this.everLoaded, hubKey: key, error: err })
         }
       }
     })()
@@ -486,12 +491,14 @@ export function useCalendarSync(): LiveCalendarSyncState {
   const snap = useSyncExternalStore(calendarSyncStore.subscribe, calendarSyncStore.getSnapshot)
   const refresh = useCallback(() => calendarSyncStore.load(), [])
   const live = key !== ''
+  const sameHub = live && snap.hubKey === key
   return {
-    accounts: live ? snap.data.accounts : [],
-    conflicts: live ? snap.data.conflicts : [],
-    loading: live ? snap.loading : false,
-    error: live ? snap.error : null,
+    accounts: sameHub ? snap.data.accounts : [],
+    conflicts: sameHub ? snap.data.conflicts : [],
+    loading: live ? (sameHub ? snap.loading : true) : false,
+    hydrated: sameHub ? snap.hydrated : false,
+    error: sameHub ? snap.error : null,
     refresh,
-    count: live ? snap.data.conflicts.length : 0,
+    count: sameHub ? snap.data.conflicts.length : 0,
   }
 }

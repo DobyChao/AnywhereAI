@@ -55,8 +55,8 @@ import { ServerSetupGuide } from './ServerSetupGuide'
 import { QuickApiModal } from './QuickApiModal'
 import { SetupAgentModal } from './SetupAgentModal'
 import { ServerUpgradeModal } from '../../features/update/ServerUpgradeModal'
-import { useAppUpdate } from '../../features/update/useAppUpdate'
-import { isNewerVersion, parseSemver, resolveEffectiveServerVersion } from '../../features/update/updateModel'
+import { triggerServerSelfUpgradeApply, useAppUpdate } from '../../features/update/useAppUpdate'
+import { deriveCombinedUpdateStatus, isNewerVersion, parseSemver, resolveEffectiveServerVersion } from '../../features/update/updateModel'
 import { getAppVersion } from '../../lib/appVersion'
 import { getPrefs, setPrefs } from './prefs'
 import { resolveMobileFallbackUrl, validateMobileTargetUrl } from './MobileOnboarding'
@@ -113,6 +113,8 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
   const [quickApiOpen, setQuickApiOpen] = useState(false)
   const [agentModalOpen, setAgentModalOpen] = useState(false)
   const [serverUpgradeOpen, setServerUpgradeOpen] = useState(false)
+  const [serverUpgradeSubmitting, setServerUpgradeSubmitting] = useState(false)
+  const [serverNeedsForceCount, setServerNeedsForceCount] = useState<number | null>(null)
   const [desktopMode, setDesktopMode] = useState<'local' | 'remote' | null>(null)
   const [agentModalMode, setAgentModalMode] = useState<BootstrapAgentMode>('manage-server')
   const [agentEngine, setAgentEngine] = useState<'api' | 'cli'>('api')
@@ -678,41 +680,101 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
         <section className="settings-server-section stack gap-3" aria-label={t('live.server.manageSection')}>
           <div className="eyebrow">{t('live.server.manageSection')}</div>
 
-          {desktop && window.aaUpdater && desktopMode !== 'local' && (() => {
-            const latestServerVer = updateState.serverManifest?.version || updateState.latestVersion || null
-            const validRemoteVer = effectiveRemoteServerVersion && parseSemver(effectiveRemoteServerVersion) ? effectiveRemoteServerVersion : null
+          {desktopMode !== 'local' && (serverSummary.mode === 'remote' || (desktop && window.aaUpdater)) && (() => {
+            const combined = deriveCombinedUpdateStatus(updateState, serverSummary)
+            const latestServerVer = combined.latestServerVersion
+            const currentSrvVer = combined.effectiveServerVersion ?? effectiveRemoteServerVersion
+            const validRemoteVer = currentSrvVer && parseSemver(currentSrvVer) ? currentSrvVer : null
             const validLatestVer = latestServerVer && parseSemver(latestServerVer) ? latestServerVer : null
-            const serverOutdated = Boolean(validRemoteVer && validLatestVer && isNewerVersion(validLatestVer, validRemoteVer))
-            const serverUpToDate = Boolean(validRemoteVer && validLatestVer && !serverOutdated)
+            const serverOutdated = combined.serverOutdated || Boolean(validRemoteVer && validLatestVer && isNewerVersion(validLatestVer, validRemoteVer))
+            const serverUpToDate = combined.serverUpToDate || Boolean(validRemoteVer && validLatestVer && !serverOutdated)
+            const selfSupported = combined.serverSelfUpgradeSupported
+            const selfStaged = combined.serverStaged
+            const selfApplying = combined.serverApplying
+            const needsForceCount = serverNeedsForceCount ?? (serverSummary.autoState.phase === 'needs_force' ? Math.max(1, serverSummary.autoState.activeSessionsCount || 1) : null)
+            const runSelfUpgrade = (force = false) => {
+              if (serverUpgradeSubmitting || selfApplying) return
+              setServerUpgradeSubmitting(true)
+              void triggerServerSelfUpgradeApply({ force, pollUntilSettled: true })
+                .then((res) => {
+                  if (res.needsForce) {
+                    const n = Math.max(1, res.activeSessionsCount || 1)
+                    setServerNeedsForceCount(n)
+                    toast(t('update.server.needsForceBanner', { n }), { tone: 'danger' })
+                  } else if (res.ok && res.accepted) {
+                    setServerNeedsForceCount(null)
+                    toast(t('update.pill.serverRestarting'))
+                  } else if (!res.ok) {
+                    const key = res.code ? `serverUpgrade.err.${res.code}` : 'serverUpgrade.err.generic'
+                    const tr = t(key)
+                    toast(tr === key ? t('serverUpgrade.err.generic') : tr, { tone: 'danger' })
+                  }
+                })
+                .finally(() => {
+                  setServerUpgradeSubmitting(false)
+                })
+            }
+            const handleCardClick = () => {
+              if (selfSupported && serverOutdated) {
+                runSelfUpgrade(false)
+                return
+              }
+              if (desktop && window.aaUpdater) {
+                setServerUpgradeOpen(true)
+              }
+            }
             return (
-              <button
-                type="button"
-                className="onb-option-card is-featured"
-                data-server-action="upgrade-server"
-                data-testid="server-upgrade-entry"
-                onClick={() => setServerUpgradeOpen(true)}
-              >
+              <div className="onb-option-card is-featured" data-server-action="upgrade-server" data-testid="server-upgrade-entry" style={{ cursor: 'default' }}>
                 <span className="onb-option-icon is-accent" aria-hidden><ArrowUpCircle size={17} /></span>
                 <div className="stack gap-1 grow">
                   <div className="row gap-2 wrap" style={{ alignItems: 'center' }}>
                     <strong>{t('serverUpgrade.card.title')}</strong>
-                    {serverOutdated && latestServerVer && (
-                      <Pill tone="accent">v{effectiveRemoteServerVersion} → v{latestServerVer}</Pill>
+                    {serverOutdated && latestServerVer && currentSrvVer && (
+                      <Pill tone="accent">v{currentSrvVer} → v{latestServerVer}</Pill>
                     )}
-                    {serverUpToDate && effectiveRemoteServerVersion && (
-                      <Pill tone="ok">v{effectiveRemoteServerVersion}</Pill>
+                    {serverUpToDate && currentSrvVer && (
+                      <Pill tone="ok">v{currentSrvVer}</Pill>
+                    )}
+                    {selfStaged && serverSummary.selfUpgrade?.stagedVersion && (
+                      <Pill tone="ok">{t('update.server.stagedBadge', { version: serverSummary.selfUpgrade.stagedVersion })}</Pill>
+                    )}
+                    {selfSupported && !selfStaged && (
+                      <Pill>{t('update.server.selfUpgradeBadge')}</Pill>
                     )}
                   </div>
                   <span className="settings-hint">
-                    {serverOutdated && latestServerVer && effectiveRemoteServerVersion
-                      ? t('serverUpgrade.card.versionOutdated', { current: effectiveRemoteServerVersion, latest: latestServerVer })
-                      : serverUpToDate && effectiveRemoteServerVersion
-                        ? t('serverUpgrade.card.versionUpToDate', { current: effectiveRemoteServerVersion })
-                        : t('serverUpgrade.card.sub')}
+                    {selfApplying
+                      ? t('update.pill.serverRestarting')
+                      : needsForceCount && serverOutdated
+                        ? t('update.server.needsForceBanner', { n: needsForceCount })
+                        : serverOutdated && latestServerVer && currentSrvVer
+                          ? t('serverUpgrade.card.versionOutdated', { current: currentSrvVer, latest: latestServerVer })
+                          : serverUpToDate && currentSrvVer
+                            ? t('serverUpgrade.card.versionUpToDate', { current: currentSrvVer })
+                            : t('serverUpgrade.card.sub')}
                   </span>
                 </div>
-                <ArrowRight size={16} className="faint" aria-hidden />
-              </button>
+                <div className="row gap-2 wrap" style={{ alignItems: 'center', flexShrink: 0 }}>
+                  {selfSupported && serverOutdated && needsForceCount ? (
+                    <Button size="sm" variant="primary" disabled={selfApplying || serverUpgradeSubmitting} onClick={() => runSelfUpgrade(true)}>
+                      {t('update.action.forceServerUpgrade')}
+                    </Button>
+                  ) : selfSupported && serverOutdated ? (
+                    <Button size="sm" variant="primary" disabled={selfApplying || serverUpgradeSubmitting} onClick={handleCardClick}>
+                      {selfApplying ? t('update.pill.serverRestarting') : t('update.action.upgradeServerNow')}
+                    </Button>
+                  ) : desktop && window.aaUpdater ? (
+                    <Button size="sm" variant={serverOutdated ? 'primary' : 'secondary'} onClick={() => setServerUpgradeOpen(true)}>
+                      {t(serverOutdated ? 'update.action.upgradeServerNow' : 'serverUpgrade.action.open')}
+                    </Button>
+                  ) : null}
+                  {selfSupported && desktop && window.aaUpdater && (
+                    <Button size="sm" variant="ghost" onClick={() => setServerUpgradeOpen(true)}>
+                      {t('update.server.advancedSsh')}
+                    </Button>
+                  )}
+                </div>
+              </div>
             )
           })()}
 

@@ -29,6 +29,8 @@ export interface AgentLoginModalProps {
   deviceOnline?: boolean
   onClose: () => void
   onAuthenticated?: () => void | Promise<void>
+  /** Optional custom auth recheck (e.g. during Onboarding before the agent is registered on DeviceNode). */
+  onRecheck?: () => Promise<boolean>
 }
 
 export function AgentLoginModal({
@@ -37,6 +39,7 @@ export function AgentLoginModal({
   deviceOnline = true,
   onClose,
   onAuthenticated,
+  onRecheck,
 }: AgentLoginModalProps) {
   const t = useT()
   const { toast } = useStore()
@@ -102,11 +105,12 @@ export function AgentLoginModal({
   }, [open, agent?.id, deviceId, deviceOnline, attempt])
 
   const triggerRecheck = useCallback(async (opts: { silent?: boolean } = {}) => {
-    if (!agent || !deviceId || rechecking) return
+    if (!agent || (!deviceId && !onRecheck) || rechecking) return
     setRechecking(true)
     try {
-      const res = await recheckAgentAuth(agent.id, deviceId)
-      const nowReady = res.agent?.state === 'ready'
+      const nowReady = onRecheck
+        ? await onRecheck()
+        : (await recheckAgentAuth(agent.id, deviceId!)).agent?.state === 'ready'
       if (nowReady) {
         setVerifiedReady(true)
         await Promise.resolve(onAuthenticated?.()).catch(() => undefined)
@@ -121,7 +125,7 @@ export function AgentLoginModal({
     } finally {
       setRechecking(false)
     }
-  }, [agent, deviceId, onAuthenticated, rechecking, t, toast])
+  }, [agent, deviceId, onAuthenticated, onRecheck, rechecking, t, toast])
 
   const triggerRecheckRef = useRef(triggerRecheck)
   triggerRecheckRef.current = triggerRecheck

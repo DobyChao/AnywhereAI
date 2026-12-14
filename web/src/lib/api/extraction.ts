@@ -1735,12 +1735,14 @@ const EMPTY_INBOX = (): ExtractionInboxData => ({
 export interface LiveExtractionInbox {
   data: ExtractionInboxData
   loading: boolean
+  /** True once at least one fetch for the active hub has succeeded. */
+  hydrated: boolean
   error: ApiError | null
   refresh(): Promise<void>
   count: number
 }
 
-interface ExtSnapshot { data: ExtractionInboxData; loading: boolean; error: ApiError | null }
+interface ExtSnapshot { data: ExtractionInboxData; loading: boolean; hydrated: boolean; hubKey: string; error: ApiError | null }
 
 /** Reuse the previous object for every row that did not change, so unchanged cards are not re-rendered by a refetch. */
 function reuseRows<T extends { id: string }>(prev: readonly T[], next: readonly T[]): readonly T[] {
@@ -1761,7 +1763,7 @@ function reuseRows<T extends { id: string }>(prev: readonly T[], next: readonly 
  * previous snapshot object, so a push or a poll never makes the list flash or re-render.
  */
 class ExtractionStore {
-  private snap: ExtSnapshot = { data: EMPTY_INBOX(), loading: false, error: null }
+  private snap: ExtSnapshot = { data: EMPTY_INBOX(), loading: false, hydrated: false, hubKey: '', error: null }
   private readonly subs = new Set<() => void>()
   private refs = 0
   private key = ''
@@ -1822,7 +1824,7 @@ class ExtractionStore {
 
   private start(): void {
     this.everLoaded = false
-    this.set({ data: EMPTY_INBOX(), loading: true, error: null })
+    this.set({ data: EMPTY_INBOX(), loading: true, hydrated: false, hubKey: this.key, error: null })
     void this.load()
     const poll = window.setInterval(() => { void this.load() }, EXTRACTION_POLL_MS)
     const onVisible = (): void => { if (document.visibilityState !== 'hidden' && Date.now() - this.lastAt > EXTRACTION_POLL_MS / 2) this.schedule() }
@@ -1846,7 +1848,8 @@ class ExtractionStore {
   private stop(): void {
     this.teardown?.(); this.teardown = null
     this.inflight = null; this.again = false
-    if (this.snap.data.candidates.length || this.snap.data.proposals.length || this.snap.data.acceptances.length || (this.snap.data.confirmations?.length ?? 0) || this.snap.loading || this.snap.error) this.set({ data: EMPTY_INBOX(), loading: false, error: null })
+    this.everLoaded = false
+    if (this.snap.data.candidates.length || this.snap.data.proposals.length || this.snap.data.acceptances.length || (this.snap.data.confirmations?.length ?? 0) || this.snap.loading || this.snap.hydrated || this.snap.hubKey !== '' || this.snap.error) this.set({ data: EMPTY_INBOX(), loading: false, hydrated: false, hubKey: '', error: null })
   }
 
   private schedule(delayMs = PUSH_DEBOUNCE_MS): void {
@@ -1882,12 +1885,12 @@ class ExtractionStore {
           && data.inProgressTasks === (prev.data.inProgressTasks ?? [])
           && data.waitingHumanLease === (prev.data.waitingHumanLease ?? [])
         this.everLoaded = true; this.lastAt = Date.now()
-        if (!unchanged || prev.loading || prev.error) this.set({ data: unchanged ? prev.data : data, loading: false, error: null })
+        if (!unchanged || prev.loading || !prev.hydrated || prev.hubKey !== key || prev.error) this.set({ data: unchanged ? prev.data : data, loading: false, hydrated: true, hubKey: key, error: null })
       } catch (e) {
         if (this.key !== key) return
         const err = isApiError(e) ? e : new ApiError('E_NETWORK', 'hub unreachable')
         // a failed background refresh keeps what is on screen; the error is only surfaced when there is nothing to show yet
-        if (!this.everLoaded || this.snap.error?.code !== err.code) this.set({ ...this.snap, loading: false, error: err })
+        if (!this.everLoaded || this.snap.error?.code !== err.code) this.set({ ...this.snap, loading: false, hydrated: this.everLoaded, hubKey: key, error: err })
       }
     })()
     this.inflight = run
@@ -1907,12 +1910,15 @@ export function useExtractionInbox(): LiveExtractionInbox {
   const snap = useSyncExternalStore(extractionStore.subscribe, extractionStore.getSnapshot)
   const refresh = useCallback(() => extractionStore.load(), [])
   const live = key !== ''
+  const sameHub = live && snap.hubKey === key
+  const data = sameHub ? snap.data : EMPTY_INBOX()
   return {
-    data: live ? snap.data : EMPTY_INBOX(),
-    loading: live ? snap.loading : false,
-    error: live ? snap.error : null,
+    data,
+    loading: live ? (sameHub ? snap.loading : true) : false,
+    hydrated: sameHub ? snap.hydrated : false,
+    error: sameHub ? snap.error : null,
     refresh,
-    count: live ? extractionPendingCount(snap.data) : 0,
+    count: sameHub ? extractionPendingCount(snap.data) : 0,
   }
 }
 

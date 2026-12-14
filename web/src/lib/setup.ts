@@ -102,7 +102,7 @@ export interface ModelCapabilityDeclaration {
   input?: ModelInputModality[]
 }
 export type ModelCapabilitiesMap = Record<string, ModelCapabilityDeclaration>
-export interface ModelInput { protocol: 'anthropic' | 'openai'; url: string; key?: string; model: string; models?: string[]; modelCapabilities?: ModelCapabilitiesMap; skipAutoLocal?: boolean }
+export interface ModelInput { protocol: 'anthropic' | 'openai'; url: string; key?: string; model: string; models?: string[]; modelCapabilities?: ModelCapabilitiesMap; skipAutoLocal?: boolean; allowInsecureHttp?: boolean }
 export interface ManagedServerInfo {
   authMode?: 'alias' | 'keyFile' | 'keyPaste' | 'password'
   sshAlias?: string
@@ -551,7 +551,7 @@ export interface SetupBridge {
   scanSshHosts?(): Promise<SetupResult<SshHostEntry[]>>
   configureModel(input: ModelInput): Promise<SetupResult<{ latencyMs: number; models?: string[]; modelCapabilities?: ModelCapabilitiesMap; wireApi?: string; url?: string; chiefSync?: { synced?: boolean; reason?: string; error?: string } }>>
   syncModelToServer?(): Promise<SetupResult<{ synced: boolean; reason?: string; status?: number; error?: string; detail?: string; chief?: Record<string, unknown> }>>
-  listModels?(input: { protocol: 'anthropic' | 'openai'; url: string; key?: string }): Promise<SetupResult<{ models: GatewayModelEntry[]; source: string }>>
+  listModels?(input: { protocol: 'anthropic' | 'openai'; url: string; key?: string; allowInsecureHttp?: boolean }): Promise<SetupResult<{ models: GatewayModelEntry[]; source: string }>>
   openAssistant(input?: { purpose?: 'server-setup' }): Promise<SetupResult<{ hub: HubConfig; sessionId: string; skill?: string }>>
   bootstrapStart?(input: { mode: BootstrapAgentMode; lang?: 'zh' | 'en'; engine?: 'api' | 'cli'; cliId?: 'claude' | 'codex'; errorContext?: string }): Promise<SetupResult<{ sessionId: string; mode: BootstrapAgentMode; engine: 'api' | 'cli' }>>
   bootstrapSend?(input: { sessionId: string; text: string }): Promise<SetupResult<{ ok: boolean }>>

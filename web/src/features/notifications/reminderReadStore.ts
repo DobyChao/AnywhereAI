@@ -10,10 +10,13 @@
  */
 import { useEffect, useState, useSyncExternalStore } from 'react'
 import { hubClient, useHub } from '../../lib/api'
+import { isApiError } from '../../lib/api/client'
 import { clientStream } from '../../lib/api/clientStream'
 import {
   mergeReadMaps,
   pruneTimestampMap,
+  READ_RECEIPT_KEEP_MS,
+  READ_RECEIPT_MAX_MAP,
   REMINDER_READ_KEY,
   type ReadTimestampMap,
   type ViewedTarget,
@@ -42,7 +45,7 @@ function loadLocalMap(): ReadTimestampMap {
     for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
       if (typeof v === 'number' && Number.isFinite(v)) out[k] = v
     }
-    return pruneTimestampMap(out, Date.now())
+    return pruneTimestampMap(out, Date.now(), READ_RECEIPT_KEEP_MS, READ_RECEIPT_MAX_MAP)
   } catch {
     return {}
   }
@@ -62,10 +65,26 @@ function sameReadMap(a: Readonly<ReadTimestampMap>, b: Readonly<ReadTimestampMap
   return true
 }
 
+export interface ReminderReadState {
+  reads: ReadTimestampMap
+  /** True when no live hub is active OR initial `/api/v1/reminders/reads` has settled (200 or legacy 404/405/501). */
+  hydrated: boolean
+}
+
+function isLegacyMissingReadsEndpoint(err: unknown): boolean {
+  if (!isApiError(err)) return false
+  return err.status === 404 || err.status === 405 || err.status === 501 || err.code === 'E_NOT_FOUND' || err.code === 'E_UNSUPPORTED_METHOD'
+}
+
+interface ReminderReadInternalSnapshot extends ReminderReadState {
+  hubKey: string
+}
+
 class ReminderReadStore {
   private localMap: ReadTimestampMap = loadLocalMap()
   private serverMap: ReadTimestampMap = {}
-  private merged: ReadTimestampMap = this.localMap
+  private hydrated = false
+  private snap: ReminderReadInternalSnapshot = { reads: this.localMap, hydrated: false, hubKey: '' }
   private readonly subs = new Set<() => void>()
   private refs = 0
   private hubKey = ''
@@ -75,16 +94,19 @@ class ReminderReadStore {
   private pushTimer: number | null = null
   private lastAt = 0
 
-  getSnapshot = (): ReadTimestampMap => this.merged
+  getSnapshot = (): ReadTimestampMap => this.snap.reads
+  getStateSnapshot = (): ReminderReadInternalSnapshot => this.snap
   subscribe = (fn: () => void): (() => void) => {
     this.subs.add(fn)
     return () => { this.subs.delete(fn) }
   }
 
   private recompute(): void {
-    const next = mergeReadMaps(this.localMap, this.serverMap, Date.now())
-    if (sameReadMap(this.merged, next)) return
-    this.merged = next
+    const nextReads = mergeReadMaps(this.localMap, this.serverMap, Date.now())
+    const readsSame = sameReadMap(this.snap.reads, nextReads)
+    const hydratedSame = this.snap.hydrated === this.hydrated && this.snap.hubKey === this.hubKey
+    if (readsSame && hydratedSame) return
+    this.snap = { reads: readsSame ? this.snap.reads : nextReads, hydrated: this.hydrated, hubKey: this.hubKey }
     for (const fn of [...this.subs]) fn()
   }
 
@@ -109,6 +131,7 @@ class ReminderReadStore {
 
   private start(): void {
     this.serverMap = {}
+    this.hydrated = false
     this.recompute()
     void this.load()
     const poll = window.setInterval(() => { void this.load() }, READ_POLL_MS)
@@ -142,10 +165,10 @@ class ReminderReadStore {
     this.teardown = null
     this.inflight = null
     this.again = false
-    if (Object.keys(this.serverMap).length > 0) {
-      this.serverMap = {}
-      this.recompute()
-    }
+    this.serverMap = {}
+    this.hydrated = false
+    this.hubKey = ''
+    this.recompute()
   }
 
   private schedule(delayMs = PUSH_DEBOUNCE_MS): void {
@@ -173,11 +196,19 @@ class ReminderReadStore {
             if (typeof v === 'number' && Number.isFinite(v)) next[k] = v
           }
         }
-        this.serverMap = pruneTimestampMap(next, Date.now())
+        // Trust server-authoritative read receipts verbatim (never client-prune old pending receipts at 7 days).
+        this.serverMap = next
+        this.hydrated = true
         this.lastAt = Date.now()
         this.recompute()
-      } catch {
-        // Older hubs without `/api/v1/reminders/reads` degrade cleanly to local receipts.
+      } catch (err) {
+        if (this.hubKey !== key) return
+        // Older hubs without `/api/v1/reminders/reads` (404/405/501) degrade cleanly to local receipts.
+        // Transient network / 502 errors keep `hydrated = false` so notification hooks wait for recovery.
+        if (isLegacyMissingReadsEndpoint(err)) {
+          this.hydrated = true
+          this.recompute()
+        }
       }
     })()
     this.inflight = run
@@ -193,15 +224,16 @@ class ReminderReadStore {
     const clean = [...new Set(keys.map((k) => k.trim()).filter((k) => k.length > 0))]
     if (clean.length === 0) return
     const now = Date.now()
+    const cleanSet = new Set(clean)
     const nextLocal: ReadTimestampMap = { ...this.localMap }
     for (const k of clean) nextLocal[k] = Math.max(nextLocal[k] ?? 0, now)
-    this.localMap = pruneTimestampMap(nextLocal, now)
+    this.localMap = pruneTimestampMap(nextLocal, now, READ_RECEIPT_KEEP_MS, READ_RECEIPT_MAX_MAP, cleanSet)
     saveLocalMap(this.localMap)
 
     if (opts.syncServer !== false && this.hubKey !== '') {
       const nextServer: ReadTimestampMap = { ...this.serverMap }
       for (const k of clean) nextServer[k] = Math.max(nextServer[k] ?? 0, now)
-      this.serverMap = pruneTimestampMap(nextServer, now)
+      this.serverMap = nextServer
       for (const batch of chunkReadKeys(clean, MAX_READ_SYNC_CHUNK)) {
         void hubClient.post('/api/v1/reminders/reads', { keys: batch }).catch(() => undefined)
       }
@@ -210,17 +242,25 @@ class ReminderReadStore {
   }
 
   isRead(key: string): boolean {
-    return this.merged[key] !== undefined
+    return this.snap.reads[key] !== undefined
   }
 }
 
 const reminderReadStore = new ReminderReadStore()
 
-export function useReminderReadMap(): ReadTimestampMap {
+export function useReminderReadState(): ReminderReadState {
   const hub = useHub()
   const key = hub ? `${hub.url}\u0000${hub.token}` : ''
   useEffect(() => (key ? reminderReadStore.acquire(key) : undefined), [key])
-  return useSyncExternalStore(reminderReadStore.subscribe, reminderReadStore.getSnapshot)
+  const snap = useSyncExternalStore(reminderReadStore.subscribe, reminderReadStore.getStateSnapshot)
+  return {
+    reads: snap.reads,
+    hydrated: key === '' ? true : (snap.hydrated && snap.hubKey === key),
+  }
+}
+
+export function useReminderReadMap(): ReadTimestampMap {
+  return useReminderReadState().reads
 }
 
 export function markReminderKeysRead(keys: readonly string[], opts?: { syncServer?: boolean }): void {

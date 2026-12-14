@@ -17,20 +17,31 @@
 import { useEffect, useRef } from 'react'
 import { useT } from './i18n'
 import { notifyNow, setBadge } from './native'
-import { useLiveMode } from './api'
+import { useHub, useLiveMode } from './api'
 
 declare global { interface Window { aaPendingSeen?: { get(): string | null; set(value: string): boolean } } }
 import { inboxItemKey, useLiveInbox } from './api/inbox'
 import { installLiveIngest } from '../features/live/liveIngest'
 import { useExtractionInbox } from './api/extraction'
 import { syncProviderName, useCalendarSync } from './api/calendarSync'
-import { claimOsNotificationSlot, getViewedTargets, isReminderKeyRead } from '../features/notifications/reminderReadStore'
+import { useNotificationState } from './notificationsPush'
+import { claimOsNotificationSlot, getViewedTargets, isReminderKeyRead, useReminderReadState } from '../features/notifications/reminderReadStore'
 import {
   isExtractionItemViewedByTargets,
   isPendingItemViewedByTargets,
   normalizeDocPathKey,
 } from '../features/notifications/reminderCenterModel'
-import { extNotification, newExtractionItems, newPendingItems, notificationFor, pruneSeen, SEEN_KEY, type SeenMap } from './pendingNotifyPlan'
+import {
+  collectActivePendingSeenKeys,
+  extNotification,
+  isStaleForInitialNotify,
+  newExtractionItems,
+  newPendingItems,
+  notificationFor,
+  pruneSeenSafely,
+  SEEN_KEY,
+  type SeenMap,
+} from './pendingNotifyPlan'
 
 export { SEEN_KEY, newPendingItems, notificationFor, pruneSeen } from './pendingNotifyPlan'
 export type { SeenMap } from './pendingNotifyPlan'
@@ -59,13 +70,52 @@ function saveSeen(seen: SeenMap): void {
  */
 export function usePendingNotifications(opts: { manageBadge?: boolean } = {}): number {
   const { manageBadge = true } = opts
+  const hub = useHub()
   const live = useLiveMode()
   const inbox = useLiveInbox()
   // Proposals / acceptances / candidates share one store with the inbox page: one push-driven fetch feeds the badge, the toast and the list.
   const ext = useExtractionInbox()
   const calSync = useCalendarSync()
+  const { hydrated: readsHydrated } = useReminderReadState()
+  const notifState = useNotificationState()
   const t = useT()
   const seen = useRef<SeenMap | null>(null)
+  const seenWasEmptyRef = useRef<boolean | null>(null)
+  const initialHydratedRef = useRef({ inbox: false, ext: false, calsync: false })
+  const latestStoresRef = useRef({ inbox, ext, calSync, notifState })
+  latestStoresRef.current = { inbox, ext, calSync, notifState }
+
+  const hubScope = live && hub ? `${hub.url}\u0000${hub.token}` : ''
+  const prevHubScopeRef = useRef(hubScope)
+  if (prevHubScopeRef.current !== hubScope) {
+    prevHubScopeRef.current = hubScope
+    initialHydratedRef.current = { inbox: false, ext: false, calsync: false }
+  }
+
+  const ensureSeen = (): SeenMap => {
+    if (seen.current === null) {
+      const loaded = loadSeen()
+      seen.current = loaded
+      seenWasEmptyRef.current = Object.keys(loaded).length === 0
+    }
+    return seen.current
+  }
+
+  const pruneAndSaveSeen = (next: SeenMap, now: number): void => {
+    const cur = latestStoresRef.current
+    const activeKeys = collectActivePendingSeenKeys({
+      inbox: cur.inbox.data,
+      extraction: cur.ext.data,
+      calendarConflicts: cur.calSync.conflicts,
+    })
+    seen.current = pruneSeenSafely(next, now, {
+      inboxLoaded: cur.inbox.hydrated && !cur.inbox.error,
+      extLoaded: cur.ext.hydrated && !cur.ext.error,
+      calSyncLoaded: cur.calSync.hydrated && !cur.calSync.error,
+      activeKeys,
+    })
+    saveSeen(seen.current)
+  }
 
   // The badge and the "an agent is waiting" notification must work on every page, not only where a chat view mounted the
   // mux: install the global frame ingest here (idempotent, no-op without a hub).
@@ -74,13 +124,19 @@ export function usePendingNotifications(opts: { manageBadge?: boolean } = {}): n
   }, [live])
 
   useEffect(() => {
-    if (!live || inbox.loading) return
+    if (!live || !readsHydrated || !inbox.hydrated || inbox.loading || inbox.error) return
     const now = Date.now()
-    seen.current ??= loadSeen()
-    const fresh = newPendingItems(seen.current, inbox.data)
+    const currentSeen = ensureSeen()
+    const isInitial = !initialHydratedRef.current.inbox
+    initialHydratedRef.current.inbox = true
+    const seenWasEmpty = seenWasEmptyRef.current === true
+    const fresh = newPendingItems(currentSeen, inbox.data)
     const viewed = getViewedTargets()
     const unreadFresh = fresh.filter(
-      (i) => !isReminderKeyRead(`inbox:${inboxItemKey(i)}`) && !isPendingItemViewedByTargets(i, viewed),
+      (i) =>
+        !isReminderKeyRead(`inbox:${inboxItemKey(i)}`)
+        && !isPendingItemViewedByTargets(i, viewed)
+        && !isStaleForInitialNotify(i.askedAt, now, { initialHydration: isInitial, seenWasEmpty }),
     )
     if (unreadFresh.length > 0) {
       const { title, body } = notificationFor(t, unreadFresh)
@@ -95,33 +151,48 @@ export function usePendingNotifications(opts: { manageBadge?: boolean } = {}): n
         category: 'approval',
       })
     }
-    // Record all newly observed requests so already-read items are also marked seen locally.
+    // Record all newly observed requests so already-read / stale items are also marked seen locally.
     if (fresh.length > 0) {
-      const next = { ...seen.current, ...Object.fromEntries(fresh.map((i) => [inboxItemKey(i), now])) }
-      seen.current = pruneSeen(next, now)
-      saveSeen(seen.current)
+      const next = { ...currentSeen, ...Object.fromEntries(fresh.map((i) => [inboxItemKey(i), now])) }
+      pruneAndSaveSeen(next, now)
     }
-  }, [live, inbox.loading, inbox.data, t])
+  }, [live, readsHydrated, inbox.hydrated, inbox.loading, inbox.error, inbox.data, t])
 
   useEffect(() => {
-    if (!live || ext.loading || ext.error) return
+    if (!live || !readsHydrated || !ext.hydrated || ext.loading || ext.error) return
     const now = Date.now()
-    seen.current ??= loadSeen()
-    const fresh = newExtractionItems(seen.current, ext.data)
+    const currentSeen = ensureSeen()
+    const isInitial = !initialHydratedRef.current.ext
+    initialHydratedRef.current.ext = true
+    const seenWasEmpty = seenWasEmptyRef.current === true
+    const fresh = newExtractionItems(currentSeen, ext.data, now)
     const freshConfs = (ext.data.confirmations ?? [])
-      .filter((c) => seen.current![`ext:conf:${c.id}`] === undefined)
+      .filter((c) => currentSeen[`ext:conf:${c.id}`] === undefined)
       .map((c) => ({
         id: c.id,
         key: `ext:conf:${c.id}`,
+        createdAt: c.createdAt,
         title: c.privacy === 'normal' ? (c.sessionTitle.trim() || t('inbox.live.untitled')) : t('inbox.extract.confirm.privateTitle'),
         label: t(c.action === 'agent_stop' ? 'inbox.extract.confirm.agentStop' : 'inbox.extract.confirm.sessionArchive'),
       }))
     if (fresh.length === 0 && freshConfs.length === 0) return
     const viewed = getViewedTargets()
-    const unreadFresh = fresh.filter((n) => !isReminderKeyRead(n.key) && !isExtractionItemViewedByTargets(n, viewed))
+    const readConfIds = new Set<string>()
+    for (const n of latestStoresRef.current.notifState.items) {
+      if (n.readAt != null && (n.kind ?? '').trim() === 'approval_waiting' && typeof n.ref === 'string' && n.ref.trim() !== '') {
+        readConfIds.add(n.ref.trim())
+      }
+    }
+    const unreadFresh = fresh.filter(
+      (n) =>
+        !isReminderKeyRead(n.key)
+        && !isExtractionItemViewedByTargets(n, viewed)
+        && !isStaleForInitialNotify(n.createdAt, now, { initialHydration: isInitial, seenWasEmpty }),
+    )
     const unreadConfs = freshConfs.filter((c) => {
-      if (isReminderKeyRead(c.key)) return false
+      if (isReminderKeyRead(c.key) || readConfIds.has(c.id)) return false
       if (viewed.some((vt) => vt.kind === 'inbox' && vt.entries.some((e) => e.type === 'confirmation' && e.id === c.id))) return false
+      if (isStaleForInitialNotify(c.createdAt, now, { initialHydration: isInitial, seenWasEmpty })) return false
       return claimOsNotificationSlot(`conf:${c.id}`)
     })
     if (unreadFresh.length > 0) {
@@ -158,21 +229,32 @@ export function usePendingNotifications(opts: { manageBadge?: boolean } = {}): n
       })
     }
     const keys = [...fresh.map((n) => n.key), ...freshConfs.map((n) => n.key)]
-    seen.current = pruneSeen({ ...seen.current, ...Object.fromEntries(keys.map((k) => [k, now])) }, now)
-    saveSeen(seen.current)
-  }, [live, ext.loading, ext.error, ext.data, t])
+    pruneAndSaveSeen({ ...currentSeen, ...Object.fromEntries(keys.map((k) => [k, now])) }, now)
+  }, [live, readsHydrated, ext.hydrated, ext.loading, ext.error, ext.data, t])
 
   useEffect(() => {
-    if (!live || calSync.loading || calSync.error) return
+    if (!live || !readsHydrated || !calSync.hydrated || calSync.loading || calSync.error) return
     const now = Date.now()
-    seen.current ??= loadSeen()
-    const unseen = calSync.conflicts.filter((c) => seen.current![`calsync:${c.id}`] === undefined)
+    const currentSeen = ensureSeen()
+    const isInitial = !initialHydratedRef.current.calsync
+    initialHydratedRef.current.calsync = true
+    const seenWasEmpty = seenWasEmptyRef.current === true
+    const unseen = calSync.conflicts.filter((c) => currentSeen[`calsync:${c.id}`] === undefined)
     if (unseen.length === 0) return
     const viewed = getViewedTargets()
+    const readCalDocs = new Set<string>()
+    for (const n of latestStoresRef.current.notifState.items) {
+      if (n.readAt != null && (n.kind ?? '').trim() === 'calendar_conflict' && typeof n.ref === 'string' && n.ref.trim().startsWith('doc:')) {
+        const norm = normalizeDocPathKey(n.ref.trim().slice(4))
+        if (norm) readCalDocs.add(norm)
+      }
+    }
     const unreadUnseen = unseen.filter((c) => {
       if (isReminderKeyRead(`calsync:${c.id}`)) return false
       if (viewed.some((vt) => vt.kind === 'inbox' && vt.entries.some((e) => e.type === 'calsync' && e.id === c.id))) return false
       const normDoc = normalizeDocPathKey(c.docPath)
+      if (normDoc && readCalDocs.has(normDoc)) return false
+      if (isStaleForInitialNotify(c.createdAt, now, { initialHydration: isInitial, seenWasEmpty })) return false
       return !normDoc || claimOsNotificationSlot(`calconf:${normDoc}`)
     })
     if (unreadUnseen.length > 0) {
@@ -190,9 +272,8 @@ export function usePendingNotifications(opts: { manageBadge?: boolean } = {}): n
         category: 'approval',
       })
     }
-    seen.current = pruneSeen({ ...seen.current, ...Object.fromEntries(unseen.map((c) => [`calsync:${c.id}`, now])) }, now)
-    saveSeen(seen.current)
-  }, [live, calSync.loading, calSync.error, calSync.conflicts, t])
+    pruneAndSaveSeen({ ...currentSeen, ...Object.fromEntries(unseen.map((c) => [`calsync:${c.id}`, now])) }, now)
+  }, [live, readsHydrated, calSync.hydrated, calSync.loading, calSync.error, calSync.conflicts, t])
 
   const count = live ? inbox.count + ext.count + calSync.count : 0
   useEffect(() => { if (live && manageBadge) setBadge(count) }, [live, manageBadge, count])

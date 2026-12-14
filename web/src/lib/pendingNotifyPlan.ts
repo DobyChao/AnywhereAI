@@ -8,13 +8,100 @@ import { candidateCardsOf, isAcceptanceActiveForUser, isAcceptanceStaleNoReply, 
 
 export const SEEN_KEY = 'aa.pending.seen'
 export type SeenMap = Record<string, number>
+export const STALE_INITIAL_NOTIFY_MS = 24 * 60 * 60 * 1000
+export const EMPTY_SEEN_INITIAL_NOTIFY_MS = 2 * 60 * 1000
 
-/** Drop entries older than `keepMs`, cap the map (oldest out) so localStorage cannot grow without bound. */
-export function pruneSeen(seen: SeenMap, now: number, keepMs = 7 * 24 * 60 * 60 * 1000, max = 500): SeenMap {
-  const out: [string, number][] = []
-  for (const [k, at] of Object.entries(seen)) if (Number.isFinite(at) && now - at < keepMs) out.push([k, at])
-  out.sort((a, b) => b[1] - a[1])
-  return Object.fromEntries(out.slice(0, max))
+/**
+ * Drop entries older than `keepMs`, cap the map (oldest out) so storage cannot grow without bound,
+ * while NEVER evicting keys in `activeKeys` (still-pending items must never re-notify after 7 days).
+ */
+export function pruneSeen(
+  seen: SeenMap,
+  now: number,
+  keepMs = 7 * 24 * 60 * 60 * 1000,
+  max = 500,
+  activeKeys?: ReadonlySet<string>,
+): SeenMap {
+  const pinned: [string, number][] = []
+  const rest: [string, number][] = []
+  for (const [k, at] of Object.entries(seen)) {
+    if (!Number.isFinite(at)) continue
+    if (activeKeys?.has(k)) pinned.push([k, at])
+    else if (now - at < keepMs) rest.push([k, at])
+  }
+  rest.sort((a, b) => b[1] - a[1])
+  const remainingCap = Math.max(0, max - pinned.length)
+  return Object.fromEntries([...pinned, ...rest.slice(0, remainingCap)])
+}
+
+/** Collect all currently active seen-map keys across live Inbox, Extraction, and Calendar Sync stores. */
+export function collectActivePendingSeenKeys(input: {
+  inbox?: readonly InboxPending[]
+  extraction?: ExtractionInboxData
+  calendarConflicts?: readonly { id: string }[]
+}): Set<string> {
+  const keys = new Set<string>()
+  for (const i of input.inbox ?? []) keys.add(inboxItemKey(i))
+  if (input.extraction) {
+    for (const p of input.extraction.proposals) keys.add(`ext:prop:${p.id}`)
+    for (const a of input.extraction.acceptances) {
+      keys.add(`ext:acc:${a.id}`)
+      const lastAgentReply = a.replies && a.replies.length > 0
+        ? [...a.replies].reverse().find((r) => r.by === 'agent')
+        : undefined
+      if (lastAgentReply) keys.add(`ext:acc:${a.id}:rep:${lastAgentReply.id}`)
+    }
+    for (const c of candidateCardsOf(input.extraction)) {
+      if (c.kind === 'todo') keys.add(`ext:cand:${c.id}`)
+    }
+    for (const c of input.extraction.confirmations ?? []) keys.add(`ext:conf:${c.id}`)
+  }
+  for (const c of input.calendarConflicts ?? []) keys.add(`calsync:${c.id}`)
+  return keys
+}
+
+/**
+ * Prune `seen` without ever evicting:
+ *  1) any key currently active in `activeKeys`, OR
+ *  2) any key belonging to a store that has not finished loading cleanly yet.
+ */
+export function pruneSeenSafely(
+  seen: SeenMap,
+  now: number,
+  opts: {
+    inboxLoaded: boolean
+    extLoaded: boolean
+    calSyncLoaded: boolean
+    activeKeys: ReadonlySet<string>
+    keepMs?: number
+    max?: number
+  },
+): SeenMap {
+  const protectedKeys = new Set<string>(opts.activeKeys)
+  for (const k of Object.keys(seen)) {
+    if (k.startsWith('ext:')) {
+      if (!opts.extLoaded) protectedKeys.add(k)
+    } else if (k.startsWith('calsync:')) {
+      if (!opts.calSyncLoaded) protectedKeys.add(k)
+    } else if (!opts.inboxLoaded) {
+      protectedKeys.add(k)
+    }
+  }
+  return pruneSeen(seen, now, opts.keepMs ?? 7 * 24 * 60 * 60 * 1000, opts.max ?? 500, protectedKeys)
+}
+
+/** True when an item discovered during initial store hydration is too old to blast an OS popup. */
+export function isStaleForInitialNotify(
+  createdAt: number | undefined,
+  now: number,
+  opts: { initialHydration: boolean; seenWasEmpty: boolean; staleMs?: number; emptySeenMs?: number },
+): boolean {
+  if (!opts.initialHydration) return false
+  if (typeof createdAt !== 'number' || !Number.isFinite(createdAt) || createdAt <= 0) return false
+  const threshold = opts.seenWasEmpty
+    ? (opts.emptySeenMs ?? EMPTY_SEEN_INITIAL_NOTIFY_MS)
+    : (opts.staleMs ?? STALE_INITIAL_NOTIFY_MS)
+  return now - createdAt > threshold
 }
 
 /** Requests the user has never been told about (identity = session + request id). */
@@ -36,7 +123,7 @@ export function notificationFor(t: TFn, items: readonly InboxPending[]): { title
 }
 
 /** One thing in the extraction queue that is waiting on the user (proposal / blocker / delivery acceptance / reply / todo candidate). */
-export interface ExtNotice { key: string; kind: 'proposal' | 'acceptance' | 'blocker' | 'reply' | 'candidate'; title: string; entityId?: string; urgent?: boolean }
+export interface ExtNotice { key: string; kind: 'proposal' | 'acceptance' | 'blocker' | 'reply' | 'candidate'; title: string; entityId?: string; urgent?: boolean; createdAt?: number }
 
 function localYmd(ms: number): string {
   const d = new Date(ms)
@@ -67,7 +154,7 @@ export function isUrgentTodoPayload(payload: unknown, now = Date.now()): boolean
  */
 export function newExtractionItems(seen: SeenMap, data: ExtractionInboxData, now = Date.now()): ExtNotice[] {
   const out: ExtNotice[] = []
-  for (const p of data.proposals) out.push({ key: `ext:prop:${p.id}`, kind: 'proposal', title: p.title, entityId: p.id, urgent: p.risk === 'high' })
+  for (const p of data.proposals) out.push({ key: `ext:prop:${p.id}`, kind: 'proposal', title: p.title, entityId: p.id, urgent: p.risk === 'high', createdAt: p.updatedAt || p.createdAt || 0 })
   for (const a of data.acceptances) {
     // Waiting-on-assistant cards are inactive; stale cards notify via the dedicated server `acceptance_stale` row.
     if (!isAcceptanceActiveForUser(a) || isAcceptanceStaleNoReply(a)) continue
@@ -87,15 +174,15 @@ export function newExtractionItems(seen: SeenMap, data: ExtractionInboxData, now
       if (seen[repKey] === undefined) {
         const owner = a.ownerName?.trim() || 'Anywhere'
         const preview = lastAgentReply.text.replace(/\s+/g, ' ').trim().slice(0, 60)
-        out.push({ key: repKey, kind: 'reply', title: preview ? `${owner}：${preview}` : baseTitle, entityId: a.id, urgent: true })
+        out.push({ key: repKey, kind: 'reply', title: preview ? `${owner}：${preview}` : baseTitle, entityId: a.id, urgent: true, createdAt: activeAt })
       }
     } else if (seen[baseKey] === undefined) {
-      out.push({ key: baseKey, kind: isBlocker ? 'blocker' : 'acceptance', title: baseTitle, entityId: a.id, urgent: isBlocker })
+      out.push({ key: baseKey, kind: isBlocker ? 'blocker' : 'acceptance', title: baseTitle, entityId: a.id, urgent: isBlocker, createdAt: activeAt })
     }
   }
   for (const c of candidateCardsOf(data)) {
     if (c.kind !== 'todo') continue
-    out.push({ key: `ext:cand:${c.id}`, kind: 'candidate', title: c.title, entityId: c.id, urgent: isUrgentTodoPayload(c.payload, now) })
+    out.push({ key: `ext:cand:${c.id}`, kind: 'candidate', title: c.title, entityId: c.id, urgent: isUrgentTodoPayload(c.payload, now), createdAt: c.createdAt || 0 })
   }
   return out.filter((n) => seen[n.key] === undefined)
 }

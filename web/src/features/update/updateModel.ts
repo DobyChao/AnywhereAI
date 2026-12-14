@@ -37,6 +37,8 @@ export interface WebHotUpdateState {
   usingHotBundle: boolean
   pendingConfirm: boolean
   pendingReload?: boolean
+  backgroundDownloading?: boolean
+  webOnly?: boolean
   available: boolean
   availableVersion: string | null
   minNativeVersion: string | null
@@ -66,6 +68,11 @@ export interface JustUpdatedNotice {
   fromVersion: string
   toVersion: string
   completedAt: number
+  serverUpgrade?: {
+    triggered: boolean
+    fromVersion: string | null
+    toVersion: string | null
+  } | null
 }
 
 export interface ReminderState {
@@ -104,6 +111,8 @@ export interface UpdaterState {
   canInstallInApp: boolean
   installKind?: UpdateInstallKind
   inAppUnavailableReason: string | null
+  backgroundDownloading?: boolean
+  autoDownloadEnabled?: boolean
   needsInstallPermission?: boolean
   mirrorPrefix?: string
   latestVersion: string | null
@@ -163,6 +172,32 @@ export interface ServerAutoUpgradeOutcome {
   state?: ServerAutoUpgradeState
 }
 
+export type ServerSelfUpgradePhase = 'idle' | 'staging' | 'staged' | 'applying' | 'done' | 'error'
+
+export interface ServerSelfUpgradeInfo {
+  supported: boolean
+  phase: ServerSelfUpgradePhase
+  currentVersion: string
+  targetVersion: string | null
+  stagedVersion: string | null
+  staged: {
+    version: string
+    sha256: string | null
+    hasMigrations: boolean
+    newMigrationsCount: number
+    stagedAt: string | null
+  } | null
+  progress: {
+    phase: string
+    percent: number
+    message: string
+  } | null
+  lastResult: ServerUpgradeResult | null
+  error: UpdateError | null
+  activeSessionsCount: number
+  updatedAt: number | null
+}
+
 export interface RemoteServerUpdateSummary {
   mode: 'local' | 'remote' | null
   connected: boolean
@@ -172,6 +207,7 @@ export interface RemoteServerUpdateSummary {
   canAutoSsh: boolean
   autoSshLabel: string | null
   autoSshReason: string | null
+  selfUpgrade?: ServerSelfUpgradeInfo | null
   autoState: ServerAutoUpgradeState
 }
 
@@ -264,8 +300,15 @@ export interface ElectronUpdaterBridge {
   check(opts?: { silent?: boolean; mirrorPrefix?: string }): Promise<UpdaterIpcResult<UpdaterState>>
   download(opts?: { mirrorPrefix?: string }): Promise<UpdaterIpcResult<UpdaterState>>
   cancelDownload(): Promise<UpdaterIpcResult<UpdaterState>>
-  installAndRestart(): Promise<UpdaterIpcResult<UpdaterState>>
+  installAndRestart(opts?: {
+    serverUpgrade?: {
+      triggered: boolean
+      fromVersion?: string | null
+      toVersion?: string | null
+    }
+  }): Promise<UpdaterIpcResult<UpdaterState>>
   setMirrorPrefix?(mirrorPrefix: string): Promise<UpdaterIpcResult<UpdaterState>>
+  setAutoDownload?(enabled: boolean): Promise<UpdaterIpcResult<UpdaterState>>
   applyWebHotUpdate?(opts?: { mirrorPrefix?: string; deferReload?: boolean }): Promise<UpdaterIpcResult<UpdaterState>>
   reloadWebBundle?(): Promise<UpdaterIpcResult<UpdaterState>>
   cancelWebHotUpdate?(): Promise<UpdaterIpcResult<UpdaterState>>
@@ -297,6 +340,7 @@ export const DEFAULT_RELEASES_PAGE_URL = `https://github.com/${GITHUB_REPO}/rele
 export const DEFAULT_MANIFEST_URL = `https://github.com/${GITHUB_REPO}/releases/latest/download/update-manifest.json`
 export const DEFAULT_GH_API_URL = `https://api.github.com/repos/${GITHUB_REPO}/releases/latest`
 export const DEFAULT_MIRROR_FALLBACKS = ['https://ghfast.top/', 'https://gh-proxy.com/'] as const
+export const DEFAULT_SERVER_UPGRADE_CMD = `curl -fsSL https://github.com/${GITHUB_REPO}/releases/latest/download/upgrade-server.sh | sudo bash`
 
 /** Rhythmic, non-nagging backoff cadence for remind-only platforms: 24h → 72h → 7d. */
 export const REMINDER_BACKOFF_MS = [
@@ -576,6 +620,25 @@ export function parseReleaseNotesBlocks(markdown: string): ReleaseNoteBlock[] {
   return blocks
 }
 
+export function extractCompactReleaseHighlights(
+  blocks: ReleaseNoteBlock[],
+  maxItems = 3,
+): { highlights: Array<{ lead?: string; text: string }>; totalCount: number; hasMore: boolean } {
+  const items: Array<{ lead?: string; text: string }> = []
+  for (const b of blocks) {
+    if (b.kind === 'bullet') {
+      items.push({ lead: b.lead, text: b.text })
+    } else if (b.kind === 'paragraph' && b.text) {
+      items.push({ text: b.text })
+    }
+  }
+  return {
+    highlights: items.slice(0, maxItems),
+    totalCount: items.length,
+    hasMore: items.length > maxItems || blocks.some((b) => b.kind === 'heading'),
+  }
+}
+
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
   if (bytes < 1024) return `${Math.round(bytes)} B`
@@ -782,15 +845,25 @@ export function shouldOfferLinkedServerUpgrade(
 }
 
 export interface CombinedUpdateStatus {
+  webOnlySatisfied: boolean
   nativeHasNewer: boolean
   hotAvailable: boolean
   hotStaged: boolean
   hotBusy: boolean
+  preferHotPath: boolean
+  clientReady: boolean
   latestServerVersion: string | null
   effectiveServerVersion: string | null
   serverOutdated: boolean
   serverUpToDate: boolean
   serverOfferLinked: boolean
+  serverSelfUpgradeSupported: boolean
+  serverStaged: boolean
+  serverStaging: boolean
+  serverApplying: boolean
+  serverSelfError: boolean
+  serverError: boolean
+  canAutoUpgradeServer: boolean
   serverBusy: boolean
   serverNeedsAction: boolean
   serverDone: boolean
@@ -800,15 +873,27 @@ export interface CombinedUpdateStatus {
 
 export function deriveCombinedUpdateStatus(
   st: Pick<UpdaterState, 'phase' | 'latestVersion' | 'currentVersion' | 'webHotUpdate'> & {
+    canInstallInApp?: boolean
     serverManifest?: UpdaterState['serverManifest']
   },
   server?: RemoteServerUpdateSummary | null,
 ): CombinedUpdateStatus {
   const webHot = st.webHotUpdate || null
-  const nativeHasNewer = Boolean(st.latestVersion && isNewerVersion(st.latestVersion, st.currentVersion))
+  const webOnlySatisfied = Boolean(
+    webHot?.webOnly &&
+      st.latestVersion &&
+      webHot.activeWebVersion &&
+      parseSemver(webHot.activeWebVersion) &&
+      compareSemver(webHot.activeWebVersion, st.latestVersion) >= 0,
+  )
+  const nativeHasNewer = !webOnlySatisfied && Boolean(st.latestVersion && isNewerVersion(st.latestVersion, st.currentVersion))
   const hotAvailable = Boolean(webHot?.available)
   const hotStaged = webHot?.phase === 'staged' || Boolean(webHot?.pendingReload)
   const hotBusy = webHot?.phase === 'downloading' || webHot?.phase === 'verifying' || webHot?.phase === 'applying'
+  // Avoid competing dual-CTA UX: prefer Web Hot-Update ONLY for web-only releases or when full in-app swap is unavailable.
+  const preferHotPath = Boolean((hotAvailable || hotStaged || hotBusy) && (webHot?.webOnly === true || st.canInstallInApp === false))
+  const clientReady = st.phase === 'downloaded' || (preferHotPath && hotStaged)
+
   const isRemoteConnected = Boolean(server?.mode === 'remote' && server?.connected)
   const latestServerVersion = server?.latestVersion || st.serverManifest?.version || st.latestVersion || null
   const effectiveServerVersion = resolveEffectiveServerVersion(server)
@@ -821,49 +906,86 @@ export function deriveCombinedUpdateStatus(
   )
   const serverOfferLinked = shouldOfferLinkedServerUpgrade(server, latestServerVersion)
   const autoPhase = isRemoteConnected ? (server?.autoState?.phase ?? 'idle') : 'idle'
-  const serverBusy = isRemoteConnected && (autoPhase === 'inspecting' || autoPhase === 'upgrading')
-  const serverNeedsAction = isRemoteConnected && (autoPhase === 'needs_auth' || autoPhase === 'needs_force' || autoPhase === 'error')
-  const serverDone = isRemoteConnected && autoPhase === 'done' && !serverOutdated
-  const serverOnlyUpdate = !nativeHasNewer && !hotAvailable && !hotStaged && (serverOutdated || serverBusy || serverNeedsAction)
+  const selfUpg = isRemoteConnected ? (server?.selfUpgrade ?? null) : null
+  const serverSelfUpgradeSupported = Boolean(selfUpg?.supported)
+  const serverStaged = Boolean(
+    serverSelfUpgradeSupported &&
+      selfUpg?.phase === 'staged' &&
+      selfUpg?.stagedVersion &&
+      parseSemver(selfUpg.stagedVersion) &&
+      (!latestServerVersion || compareSemver(selfUpg.stagedVersion, latestServerVersion) >= 0),
+  )
+  const serverStaging = Boolean(serverSelfUpgradeSupported && selfUpg?.phase === 'staging')
+  const serverApplying = Boolean(serverSelfUpgradeSupported && selfUpg?.phase === 'applying')
+  const serverSelfError = Boolean(serverSelfUpgradeSupported && selfUpg?.phase === 'error' && serverOutdated)
+  const canAutoUpgradeServer = Boolean(isRemoteConnected && (serverSelfUpgradeSupported || server?.canAutoSsh))
+  const sshServerBusy = isRemoteConnected && (autoPhase === 'inspecting' || autoPhase === 'upgrading')
+  const serverBusy = sshServerBusy || serverApplying
+  const serverError = isRemoteConnected && (autoPhase === 'error' || serverSelfError)
+  const serverNeedsAction = isRemoteConnected && (autoPhase === 'needs_auth' || autoPhase === 'needs_force' || serverError)
+  const serverDone = isRemoteConnected && autoPhase === 'done' && !serverOutdated && !serverApplying
+  const serverOnlyUpdate = !nativeHasNewer && !hotAvailable && !hotStaged && !hotBusy && (serverOutdated || serverBusy || serverNeedsAction)
 
   return {
+    webOnlySatisfied,
     nativeHasNewer,
     hotAvailable,
     hotStaged,
     hotBusy,
+    preferHotPath,
+    clientReady,
     latestServerVersion,
     effectiveServerVersion,
     serverOutdated,
     serverUpToDate,
     serverOfferLinked,
+    serverSelfUpgradeSupported,
+    serverStaged,
+    serverStaging,
+    serverApplying,
+    serverSelfError,
+    serverError,
+    canAutoUpgradeServer,
     serverBusy,
     serverNeedsAction,
     serverDone,
     serverOnlyUpdate,
-    restartBlockedByServer: serverBusy,
+    // Only local Desktop SSH upgrades block Desktop restart (quitting would kill SSH).
+    // Remote self-upgrader daemon runs independently on the server and supports parallel restart!
+    restartBlockedByServer: sshServerBusy,
   }
 }
 
 export function hasVisibleUpdateBadge(
   st: Pick<UpdaterState, 'phase' | 'latestVersion' | 'currentVersion' | 'webHotUpdate'> & {
+    backgroundDownloading?: boolean
     serverManifest?: UpdaterState['serverManifest']
   },
   server?: RemoteServerUpdateSummary | null,
 ): boolean {
-  if (st.phase === 'downloading' || st.phase === 'verifying' || st.phase === 'downloaded' || st.phase === 'installing') {
+  const isSilentBg = Boolean(st.backgroundDownloading) && (st.phase === 'downloading' || st.phase === 'verifying')
+  if (!isSilentBg && (st.phase === 'downloading' || st.phase === 'verifying' || st.phase === 'downloaded' || st.phase === 'installing')) {
     return true
   }
+  const webHot = st.webHotUpdate || null
+  const isSilentHotBg = Boolean(webHot?.backgroundDownloading) && (webHot?.phase === 'downloading' || webHot?.phase === 'verifying')
   if (
-    st.webHotUpdate?.available ||
-    st.webHotUpdate?.phase === 'downloading' ||
-    st.webHotUpdate?.phase === 'verifying' ||
-    st.webHotUpdate?.phase === 'staged' ||
-    st.webHotUpdate?.phase === 'applying' ||
-    st.webHotUpdate?.pendingReload
+    (!isSilentBg && !isSilentHotBg && webHot?.available) ||
+    (!isSilentHotBg && (webHot?.phase === 'downloading' || webHot?.phase === 'verifying')) ||
+    webHot?.phase === 'staged' ||
+    webHot?.phase === 'applying' ||
+    webHot?.pendingReload
   ) {
     return true
   }
-  if (st.phase === 'available' || st.phase === 'error') {
+  const webOnlySatisfied = Boolean(
+    webHot?.webOnly &&
+      st.latestVersion &&
+      webHot.activeWebVersion &&
+      parseSemver(webHot.activeWebVersion) &&
+      compareSemver(webHot.activeWebVersion, st.latestVersion) >= 0,
+  )
+  if (!webOnlySatisfied && (st.phase === 'available' || st.phase === 'error')) {
     if (Boolean(st.latestVersion && isNewerVersion(st.latestVersion, st.currentVersion))) {
       return true
     }
@@ -880,7 +1002,14 @@ export function hasVisibleUpdateBadge(
       return true
     }
     const latestServerVer = server.latestVersion || st.serverManifest?.version || st.latestVersion || null
-    if (isRemoteServerOutdated(server, latestServerVer)) {
+    const srvOutdated = isRemoteServerOutdated(server, latestServerVer)
+    if (
+      server.selfUpgrade?.supported &&
+      (server.selfUpgrade.phase === 'applying' || (server.selfUpgrade.phase === 'error' && srvOutdated))
+    ) {
+      return true
+    }
+    if (!isSilentBg && !isSilentHotBg && srvOutdated) {
       return true
     }
   }

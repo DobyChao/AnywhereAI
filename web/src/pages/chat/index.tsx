@@ -52,9 +52,10 @@ import { computeLegacyInitialSeenAt, computeLiveUnreadMap, pendingServerReadWate
 import { permissionEngineOf, permissionLabel, permissionView } from '../../features/chat/permissionLabel'
 import { BotCreate } from '../../features/chat/BotCreate'
 import { BotSettingsModal, type BotSettingsTab } from '../../features/bots/BotSettingsModal'
-import { botRegistryIdOf, updateBotRegistry } from '../../lib/api/botExecutors'
+import { botRegistryIdOf, switchBotExecutor, updateBotRegistry } from '../../lib/api/botExecutors'
 import { AgentLoginModal } from '../../features/chat/AgentLoginModal'
 import { ChiefModelSetupCard } from '../../features/chat/ChiefModelSetupCard'
+import { bindChiefToLocalAgent, findReadyChiefLocalOptions, type ReadyChiefLocalOption } from '../settings/onboardingChief'
 import { ChiefStarterPrompts, findReadyLocalWorkAgent } from '../../features/chat/ChiefStarterPrompts'
 import { ImportSessionModal, type ImportSessionLaunchOpts } from '../../features/chat/ImportSession'
 import { ProjectModal } from '../../features/chat/ProjectModal'
@@ -124,7 +125,7 @@ import { isApiError } from '../../lib/api/client'
 import { clientStream } from '../../lib/api/clientStream'
 import { useLiveAgents, useLiveDevices, useLiveProjects, useLiveSessions, useLiveSession, openLiveSession, fetchLiveSessionMeta, patchAgentPreferences, patchCachedSessionMeta, markLiveSessionRead, recheckAgentAuth, removeCachedBotAgent, type LiveSendOptions } from '../../features/live/useLive'
 import { apiErrorText, deferredConfigToastText, useDeferredSessionPatch } from '../../features/chat/sessionConfigure'
-import { setupValue, type SshRelayStatus } from '../../lib/setup'
+import { setupValue, type ScanAgent, type SshRelayStatus } from '../../lib/setup'
 import { useMonitor } from '../../lib/api/monitor'
 import { ConnBadge } from '../../features/live/ConnBadge'
 import { installLiveIngest } from '../../features/live/liveIngest'
@@ -446,6 +447,9 @@ function ChatPageInner({ param, go }: PageProps) {
   }, [])
   const [loginTargetAgent, setLoginTargetAgent] = useState<Agent | null>(null)
   const [chiefApiOpen, setChiefApiOpen] = useState(false)
+  const [scannedLocalAgents, setScannedLocalAgents] = useState<ScanAgent[]>([])
+  const [localDesktopDeviceId, setLocalDesktopDeviceId] = useState<string | null>(null)
+  const [activatingChiefKey, setActivatingChiefKey] = useState<string | null>(null)
   const canOpenChiefQuickApi = typeof window !== 'undefined' && Boolean(window.aaSetup)
   const handleConfigureChiefModel = useCallback(() => {
     if (canOpenChiefQuickApi) {
@@ -454,6 +458,77 @@ function ChatPageInner({ param, go }: PageProps) {
       go('settings', 'agents')
     }
   }, [canOpenChiefQuickApi, go])
+
+  const hasStandbyChief = useMemo(
+    () => (liveOn ? liveAgents.data : demoAgents).some((a) => a.kind === 'super' && a.awaitingModel === true),
+    [liveOn, liveAgents.data, demoAgents],
+  )
+  useEffect(() => {
+    const bridge = typeof window !== 'undefined' ? window.aaSetup : undefined
+    if (!hasStandbyChief || !bridge) return
+    let live = true
+    void setupValue(bridge.status())
+      .then((st) => {
+        if (!live) return
+        if (st.deviceId) setLocalDesktopDeviceId(st.deviceId)
+        if (Array.isArray(st.agents) && st.agents.length > 0) setScannedLocalAgents(st.agents)
+      })
+      .catch(() => undefined)
+    void setupValue(bridge.scanAgents())
+      .then((list) => { if (live) setScannedLocalAgents(list) })
+      .catch(() => undefined)
+    return () => { live = false }
+  }, [hasStandbyChief])
+
+  const readyChiefLocalAgents = useMemo(() => {
+    if (!hasStandbyChief || !liveOn) return []
+    const localDev = localDesktopDeviceId ? activeDevices.find((d) => d.id === localDesktopDeviceId) : undefined
+    return findReadyChiefLocalOptions({
+      agents: liveAgents.data,
+      devices: activeDevices,
+      rawDevices: liveDevices.raw,
+      scannedLocalAgents: canOpenChiefQuickApi ? scannedLocalAgents : undefined,
+      localDeviceId: localDesktopDeviceId,
+      localDeviceName: localDev?.name,
+    })
+  }, [hasStandbyChief, liveOn, liveAgents.data, activeDevices, liveDevices.raw, canOpenChiefQuickApi, scannedLocalAgents, localDesktopDeviceId])
+
+  const handleUseLocalChief = useCallback(async (opt: ReadyChiefLocalOption) => {
+    if (activatingChiefKey || !liveOn) return
+    setActivatingChiefKey(opt.key)
+    try {
+      const bridge = typeof window !== 'undefined' ? window.aaSetup : undefined
+      if (opt.needsEnable) {
+        if (!bridge || !hub) throw new Error('E_DESKTOP_REQUIRED')
+        const existingSelected = scannedLocalAgents.filter((a) => a.selected).map((a) => a.id)
+        await bindChiefToLocalAgent({
+          hub,
+          bridge,
+          targetAgentId: opt.agentId,
+          executorKind: opt.executorKind,
+          selectedAgentIds: existingSelected,
+          deviceId: opt.deviceId ?? localDesktopDeviceId,
+          reason: 'chat_standby_local_chief',
+        })
+      } else {
+        await switchBotExecutor('chief', {
+          executionMode: opt.executionMode,
+          executorKind: opt.executorKind,
+          targetDeviceId: opt.deviceId,
+          targetAgentId: opt.agentId,
+          gracefulHandoff: false,
+          notifyNewExecutor: false,
+          reason: 'chat_standby_local_chief',
+        })
+      }
+      toast(t('chat.chief.localActivatedToast', { name: opt.name }), { tone: 'ok' })
+      await Promise.all([liveAgents.refresh(), liveSessions.refresh(), liveDevices.refresh()])
+    } catch (e) {
+      toast(apiErrorText(t, e), { tone: 'danger' })
+    } finally {
+      setActivatingChiefKey(null)
+    }
+  }, [activatingChiefKey, liveOn, hub, scannedLocalAgents, localDesktopDeviceId, toast, t, liveAgents, liveSessions, liveDevices])
   const [convStatus, setConvStatus] = useState<{ sid: string; state: 'running' | 'waiting_user' | 'idle'; workingMode?: WorkingMode } | null>(null)
   const [phoneFiles, setPhoneFiles] = useState<{ sid: string; count: number } | null>(null)
   const [phoneFilesOpenReq, setPhoneFilesOpenReq] = useState<{ sid: string; seq: number }>({ sid: '', seq: 0 })
@@ -2094,6 +2169,9 @@ function ChatPageInner({ param, go }: PageProps) {
           onCreateProject={() => openCreateProjectModal(true)}
           onConfigureChiefModel={handleConfigureChiefModel}
           canOpenChiefQuickApi={canOpenChiefQuickApi}
+          readyChiefLocalAgents={readyChiefLocalAgents}
+          activatingChiefKey={activatingChiefKey}
+          onUseLocalChief={handleUseLocalChief}
           onCwd={(cwd) => {
             void patchSession(selected.id, { cwd, noProject: false, whenIdle: true })
               .then((res) => {
@@ -5998,7 +6076,7 @@ function usePaneWidths({ desktop, collapsed, onSetCollapsed }: { desktop: boolea
 }
 
 /* ---------------- conversation ---------------- */
-function Conversation({ session, agent, allAgents, allDevices, sessions, projects, projectBotIds, base, runs, loading, phone, initialPendingSend, pendingOpen = false, abortSendAt, openInfoSeq = 0, canUnarchive = false, onUnarchive, onTitle, onNew, onNewProjectSession, onOpenProjectSettings, onEditBot, onOpenWorkSession, onOpenProjectSessions, onBackToProjectBot, onOpenDevicesModal, onCreateProject, onConfigureChiefModel, canOpenChiefQuickApi = false, onCwd, onRename, onSessionsChanged, onStopExternal, onResult, onForkMessage, onArchive, onResizeInspector, onStatusChange, onPhoneFilesChange, phoneOpenFilesSeq = 0, onPhoneOwnershipChange, phoneOpenOwnershipSeq = 0, phoneOpenOptionsSeq = 0, go }: {
+function Conversation({ session, agent, allAgents, allDevices, sessions, projects, projectBotIds, base, runs, loading, phone, initialPendingSend, pendingOpen = false, abortSendAt, openInfoSeq = 0, canUnarchive = false, onUnarchive, onTitle, onNew, onNewProjectSession, onOpenProjectSettings, onEditBot, onOpenWorkSession, onOpenProjectSessions, onBackToProjectBot, onOpenDevicesModal, onCreateProject, onConfigureChiefModel, canOpenChiefQuickApi = false, readyChiefLocalAgents = [], activatingChiefKey = null, onUseLocalChief, onCwd, onRename, onSessionsChanged, onStopExternal, onResult, onForkMessage, onArchive, onResizeInspector, onStatusChange, onPhoneFilesChange, phoneOpenFilesSeq = 0, onPhoneOwnershipChange, phoneOpenOwnershipSeq = 0, phoneOpenOptionsSeq = 0, go }: {
   session: Session; agent: Agent; allAgents: Agent[]; allDevices?: readonly Device[]; sessions: Session[]; projects: ProjectView[]; projectBotIds: ReadonlySet<string>; base: ChatMsg[]; runs: ReturnType<typeof useChatRuns>; loading: boolean; phone: boolean
   onNew: () => void; onNewProjectSession: (project: ProjectView) => void; onOpenProjectSettings: (project: ProjectView) => void; onEditBot?: (tab?: BotSettingsTab) => void
   onOpenWorkSession?: (sessionId: string) => void
@@ -6008,6 +6086,9 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
   onCreateProject?: () => void
   onConfigureChiefModel?: () => void
   canOpenChiefQuickApi?: boolean
+  readyChiefLocalAgents?: readonly ReadyChiefLocalOption[]
+  activatingChiefKey?: string | null
+  onUseLocalChief?: (opt: ReadyChiefLocalOption) => void
   openInfoSeq?: number
   canUnarchive?: boolean
   onUnarchive?: () => void
@@ -7652,6 +7733,9 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
             canOpenQuickModal={canOpenChiefQuickApi}
             onConfigure={handleChiefModelSetup}
             onOpenSettings={() => go('settings', 'agents')}
+            readyLocalAgents={readyChiefLocalAgents}
+            activatingAgentKey={activatingChiefKey}
+            onUseLocalAgent={onUseLocalChief}
           />
         ) : (
           <EmptyState icon={CornerDownRight} title={t('chat.empty.title2')} body={t('chat.empty.body2', { name: agent.name })} />

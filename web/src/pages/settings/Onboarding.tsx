@@ -1,12 +1,17 @@
 /**
  * First-run onboarding wizard:
- * - Desktop (`Boolean(window.aaSetup)`): Auto-Local 2-Page Minimalist Flow (Scheme A · 静猫素纸):
- *   - Automatically boots Local Edition (`bridge.startLocal()` -> `checkServer` -> `setHub` -> scan & auto-select local Work Agents)
+ * - Desktop (`Boolean(window.aaSetup)`): Auto-Local Scheme A · 静猫素纸 (Adaptive Chief-First Flow):
+ *   - Automatically boots Local Edition (`bridge.startLocal()` -> `checkServer` -> `setHub` -> scan local agents)
  *     when no remote hub is connected yet.
- *   - Page 1 (`model`): Frameless Quiet-Cat screen with minimal `ModelApiForm` (featured providers, hidden endpoint/protocol, progressive model disclosure, single CTA + skip).
- *   - Page 2 (`agents`): Frameless hairline list of detected local Work Agents with toggles, collapsible uninstalled list, rescan, Back + Open Chat.
+ *   - Page 1 (`model` / Chief engine): Automatically highlights detected Chief-eligible local agents
+ *     (`Claude Code` / `Codex` / `Antigravity`, zero API key via isolated `host_oauth`) alongside the
+ *     built-in DSH Model API option (`ModelApiForm minimal`). Smoothly defaults to Model API when no
+ *     eligible local agent is ready or when connected to a remote server.
+ *   - Page 2 (`agents` / Work Agents): Shown when additional installed local tools exist besides the
+ *     selected local Chief; otherwise Page 1 finishes directly into Chat in one click.
  *   - Quiet bottom footer ("连接服务端 · 部署 7×24 服务器") opens the existing connect/deploy sheets.
- *   - Finishing initializes starter docs (if empty), sets `onboardingDone: true, guideDone: false`, and enters `'chat'` directly.
+ *   - Finishing binds Chief to the chosen local agent (if selected), enables selected Work Agents,
+ *     initializes starter docs (if empty), sets `onboardingDone: true, guideDone: false`, and enters `'chat'`.
  * - Web (non-desktop): Preserves the Airy Quiet-Cat Landing (`connect`) -> Appearance (`look`) -> Daily & Starter Workspace (`workspace`).
  */
 import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react'
@@ -18,6 +23,7 @@ import {
   Cloud,
   HelpCircle,
   Info,
+  KeyRound,
   Link2,
   Loader2,
   MessageSquare,
@@ -67,6 +73,17 @@ import { ServerSetupGuide } from './ServerSetupGuide'
 import { ModelApiForm } from './ModelConfiguration'
 import { QuickApiModal } from './QuickApiModal'
 import { SetupAgentModal } from './SetupAgentModal'
+import { AgentLoginModal } from '../../features/chat/AgentLoginModal'
+import type { Agent } from '../../data/types'
+import {
+  bindChiefToLocalAgent,
+  executorKindForChiefScanAgent,
+  otherInstalledAgentsForStep2,
+  partitionOnboardingAgents,
+  pickDefaultChiefBrainChoice,
+  type ChiefBrainChoice,
+  type ChiefEligibleLocalId,
+} from './onboardingChief'
 import { AccentSwatchPicker, DAILY_TIME_PRESETS, LangQuickSwitch, MobileLayoutPreview, MobileLayoutStylePicker, ThemeModePicker } from './lookControls'
 import './settings.css'
 
@@ -110,11 +127,14 @@ export default function Onboarding({
   go,
   onPause,
   initialDesktopStep = 0,
+  initialAgents,
 }: {
   go: (p: PageId, param?: string) => void
   onPause?: () => void
-  /** Optional initial step index for desktop 2-page onboarding (0 = Model, 1 = Work Agents). */
+  /** Optional initial step index for desktop 2-page onboarding (0 = Chief engine, 1 = Work Agents). */
   initialDesktopStep?: 0 | 1
+  /** Optional pre-populated scanned agents (used by deterministic SSR/unit tests). */
+  initialAgents?: ScanAgent[]
 }) {
   const t = useT()
   const { toast, lang, setLang, theme, setTheme, accent, setAccent } = useStore()
@@ -164,10 +184,17 @@ export default function Onboarding({
   const [modelSaved, setModelSaved] = useState(false)
   const [modelResult, setModelResult] = useState<number | null>(null)
 
-  const [agents, setAgents] = useState<ScanAgent[]>([])
+  const [agents, setAgents] = useState<ScanAgent[]>(() => (Array.isArray(initialAgents) ? initialAgents : []))
   const [scanningAgents, setScanningAgents] = useState(false)
   const [agentsEnabled, setAgentsEnabled] = useState(false)
   const [missingAgentsOpen, setMissingAgentsOpen] = useState(false)
+  const [localDeviceId, setLocalDeviceId] = useState<string | null>(null)
+  const [chiefChoice, setChiefChoice] = useState<ChiefBrainChoice>(() =>
+    pickDefaultChiefBrainChoice(Array.isArray(initialAgents) ? initialAgents : [], { mode }),
+  )
+  const chiefChoiceTouchedRef = useRef(false)
+  const [chiefDeferred, setChiefDeferred] = useState(false)
+  const [loginScanAgent, setLoginScanAgent] = useState<ScanAgent | null>(null)
 
   const [dailyEnabled, setDailyEnabled] = useState(p.setup.dailyEnabled)
   const [dailyTime, setDailyTime] = useState(p.setup.dailyTime || '22:30')
@@ -260,6 +287,7 @@ export default function Onboarding({
     setLocalBootError('')
     const run = (async () => {
       const started = await setupValue(bridge.startLocal())
+      if (started.deviceId) setLocalDeviceId(started.deviceId)
       const checked = await checkServer(started.hub)
       docSync.reset()
       setHub(checked.hub)
@@ -298,6 +326,7 @@ export default function Onboarding({
       if (bridge) {
         const status = await setupValue(bridge.status())
         if (!live) return
+        if (status.deviceId) setLocalDeviceId(status.deviceId)
         if (Array.isArray(status.agents) && status.agents.length > 0) {
           setAgents((prev) => (prev.length > 0 ? prev : status.agents!))
           if (!getPrefs().setup.selectedAgents.length) {
@@ -383,6 +412,15 @@ export default function Onboarding({
   useEffect(() => {
     if (stage === 'setup' && desktop && (setupStepId === 'model' || setupStepId === 'agents')) void scan()
   }, [stage, setupStepId, desktop]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    setChiefChoice((cur) => pickDefaultChiefBrainChoice(agents, {
+      mode,
+      modelConfigured: modelSaved,
+      currentChoice: cur,
+      userTouched: chiefChoiceTouchedRef.current,
+    }))
+  }, [agents, mode, modelSaved])
 
   useEffect(() => {
     return subscribeDesktopModelConfigured((info) => {
@@ -489,24 +527,60 @@ export default function Onboarding({
   const startLocalEdition = () => act(async () => {
     if (!bridge) throw new Error('E_DESKTOP_REQUIRED')
     const started = await setupValue(bridge.startLocal())
+    if (started.deviceId) setLocalDeviceId(started.deviceId)
     const checked = await checkServer(started.hub)
     docSync.reset()
     setHub(checked.hub)
     enterSetupStage('local', checked)
   })
 
+  const {
+    chiefCandidates,
+    readyChiefCandidates,
+    installedAgents,
+    missingAgents,
+  } = useMemo(() => partitionOnboardingAgents(agents), [agents])
+
+  const effectiveChiefChoice: ChiefBrainChoice = chiefDeferred ? { kind: 'api' } : chiefChoice
+  const selectedLocalChiefAgent = useMemo(
+    () => (effectiveChiefChoice.kind === 'local'
+      ? chiefCandidates.find((a) => a.id.toLowerCase() === effectiveChiefChoice.agentId) ?? null
+      : null),
+    [chiefCandidates, effectiveChiefChoice],
+  )
+  const step2WorkAgents = useMemo(
+    () => otherInstalledAgentsForStep2(agents, effectiveChiefChoice),
+    [agents, effectiveChiefChoice],
+  )
+  const hasStep2WorkAgents = step2WorkAgents.length > 0
+  const showDesktopStepper = hasStep2WorkAgents || setupStepId === 'agents' || chiefCandidates.length === 0
+
+  const selectedInstalledIds = useMemo(
+    () => installedAgents.filter((a) => p.setup.selectedAgents.includes(a.id)).map((a) => a.id),
+    [installedAgents, p.setup.selectedAgents],
+  )
+  const hasExistingDocs = Boolean(connection && connection.documents > 0)
+
   const handleModelConfigured = async (info: { latencyMs: number; model: string; models: string[] }) => {
     setModelResult(info.latencyMs)
     setModelSaved(true)
     setModelSummary(info.models.length > 1 ? `${info.model} (+${info.models.length - 1})` : info.model)
+    setChiefDeferred(false)
+    chiefChoiceTouchedRef.current = true
+    setChiefChoice({ kind: 'api' })
     patch({ modelDeferred: false })
     if (desktop) {
-      setSetupIdx(1)
-      setError('')
+      if (installedAgents.length > 0) {
+        setSetupIdx(1)
+        setError('')
+      } else {
+        void finishAndEnter({ fromModelConfigured: true })
+      }
     }
     if (!bridge) return
     try {
       const status = await setupValue(bridge.status())
+      if (status.deviceId) setLocalDeviceId(status.deviceId)
       if (status.mode) { setMode(status.mode); patch({ mode: status.mode }) }
       if (status.hub) {
         const checked = await checkServer(status.hub)
@@ -515,14 +589,6 @@ export default function Onboarding({
       }
     } catch { /* non-fatal */ }
   }
-
-  const installedAgents = useMemo(() => agents.filter((a) => a.installed), [agents])
-  const missingAgents = useMemo(() => agents.filter((a) => !a.installed), [agents])
-  const selectedInstalledIds = useMemo(
-    () => installedAgents.filter((a) => p.setup.selectedAgents.includes(a.id)).map((a) => a.id),
-    [installedAgents, p.setup.selectedAgents],
-  )
-  const hasExistingDocs = Boolean(connection && connection.documents > 0)
 
   const saveDailySchedule = async (hub: HubConfig) => {
     try {
@@ -534,22 +600,53 @@ export default function Onboarding({
     } catch { /* Older hubs or offline digest service should never block onboarding completion. */ }
   }
 
-  const finishAndEnter = (opts?: { deferModel?: boolean }) => act(async () => {
+  const finishAndEnter = (opts?: {
+    deferModel?: boolean
+    fromModelConfigured?: boolean
+    skipChiefLocalBind?: boolean
+    localChief?: Extract<ChiefBrainChoice, { kind: 'local' }>
+  }) => act(async () => {
     let activeConn = connection
     if (!activeConn && desktop && bridge && mode === 'local') {
       activeConn = await startAutoLocal()
     }
     if (!activeConn) throw new Error('E_CONNECTION_REQUIRED')
     if (desktop && bridge) {
-      if (selectedInstalledIds.length > 0 && !agentsEnabled) {
-        await setupValue(bridge.enableAgents({ ids: selectedInstalledIds }))
+      const activeLocalChief = (opts?.skipChiefLocalBind || opts?.fromModelConfigured || chiefDeferred)
+        ? null
+        : (opts?.localChief ?? (chiefChoice.kind === 'local' ? chiefChoice : null))
+
+      if (activeLocalChief) {
+        const workIds = step2WorkAgents
+          .filter((a) => p.setup.selectedAgents.includes(a.id))
+          .map((a) => a.id)
+        const bound = await bindChiefToLocalAgent({
+          hub: activeConn.hub,
+          bridge,
+          targetAgentId: activeLocalChief.agentId,
+          executorKind: activeLocalChief.executorKind,
+          selectedAgentIds: workIds,
+          deviceId: localDeviceId,
+          reason: 'onboarding_local_chief',
+        })
+        setLocalDeviceId(bound.deviceId)
         setAgentsEnabled(true)
-        patch({ agentsDeferred: false })
-      } else if (!selectedInstalledIds.length) {
-        patch({ agentsDeferred: true })
-      }
-      if (opts?.deferModel || (!modelSaved && modelResult === null)) {
-        patch({ modelDeferred: true })
+        patch({
+          selectedAgents: bound.enabledIds,
+          agentsDeferred: false,
+          modelDeferred: false,
+        })
+      } else {
+        if (selectedInstalledIds.length > 0 && !agentsEnabled) {
+          await setupValue(bridge.enableAgents({ ids: selectedInstalledIds }))
+          setAgentsEnabled(true)
+          patch({ agentsDeferred: false })
+        } else if (!selectedInstalledIds.length) {
+          patch({ agentsDeferred: true })
+        }
+        if (opts?.deferModel || (!opts?.fromModelConfigured && !modelSaved && modelResult === null)) {
+          patch({ modelDeferred: true })
+        }
       }
     }
     const checked = await checkServer(activeConn.hub)
@@ -571,14 +668,44 @@ export default function Onboarding({
   })
 
   const skipModelStep = () => {
+    setChiefDeferred(true)
     if (!modelSaved && modelResult === null) patch({ modelDeferred: true })
     setSetupIdx(1)
     setError('')
   }
 
+  const selectLocalChiefOption = (a: ScanAgent) => {
+    const kind = executorKindForChiefScanAgent(a)
+    if (!kind || a.readiness !== 'ready' || busy) return
+    chiefChoiceTouchedRef.current = true
+    setChiefDeferred(false)
+    setError('')
+    setChiefChoice({ kind: 'local', agentId: a.id.toLowerCase() as ChiefEligibleLocalId, executorKind: kind })
+  }
+
+  const selectApiChiefOption = () => {
+    if (busy) return
+    chiefChoiceTouchedRef.current = true
+    setChiefDeferred(false)
+    setError('')
+    setChiefChoice({ kind: 'api' })
+  }
+
+  const continueWithLocalChief = () => {
+    if (busy || chiefChoice.kind !== 'local') return
+    setChiefDeferred(false)
+    setError('')
+    if (hasStep2WorkAgents) {
+      setSetupIdx(1)
+    } else {
+      void finishAndEnter({ localChief: chiefChoice })
+    }
+  }
+
   const humanError = (codeStr: string) => {
     if (codeStr === 'E_SECURE_STORAGE_UNAVAILABLE') return t('first.error.keychain')
     if (codeStr === 'E_CONNECTION_CODE') return t('first.join.invalid')
+    if (codeStr === 'E_AGENT_NEEDS_LOGIN') return t('first.minimal.errNeedsLogin')
     return t('first.error', { code: errText(t, codeStr) })
   }
 
@@ -845,29 +972,39 @@ export default function Onboarding({
               )}
             </div>
 
-            <nav className="onb-min-steps" aria-label={t('onboarding.step', { n: safeSetupIdx + 1, m: setupSteps.length })}>
-              <button
-                type="button"
-                disabled={busy}
-                className={cx('onb-min-step', setupStepId === 'model' && 'is-active', setupStepId === 'agents' && modelSaved && 'is-done')}
-                onClick={() => { setSetupIdx(0); setError('') }}
-              >
-                <span className="onb-min-step-num">
-                  {setupStepId === 'agents' && modelSaved ? <Check size={10} strokeWidth={2.8} aria-hidden /> : '1'}
-                </span>
-                <span>{t('first.minimal.stepModel')}</span>
-              </button>
-              <span className="onb-min-step-line" aria-hidden />
-              <button
-                type="button"
-                disabled={busy}
-                className={cx('onb-min-step', setupStepId === 'agents' && 'is-active')}
-                onClick={() => { setSetupIdx(1); setError('') }}
-              >
-                <span className="onb-min-step-num">2</span>
-                <span>{t('first.minimal.stepAgents')}</span>
-              </button>
-            </nav>
+            {showDesktopStepper ? (
+              <nav className="onb-min-steps" aria-label={t('onboarding.step', { n: safeSetupIdx + 1, m: setupSteps.length })}>
+                <button
+                  type="button"
+                  disabled={busy}
+                  className={cx(
+                    'onb-min-step',
+                    setupStepId === 'model' && 'is-active',
+                    setupStepId === 'agents' && (modelSaved || Boolean(selectedLocalChiefAgent)) && 'is-done',
+                  )}
+                  onClick={() => { setSetupIdx(0); setError('') }}
+                >
+                  <span className="onb-min-step-num">
+                    {setupStepId === 'agents' && (modelSaved || Boolean(selectedLocalChiefAgent))
+                      ? <Check size={10} strokeWidth={2.8} aria-hidden />
+                      : '1'}
+                  </span>
+                  <span>{t(chiefCandidates.length > 0 ? 'first.minimal.stepChief' : 'first.minimal.stepModel')}</span>
+                </button>
+                <span className="onb-min-step-line" aria-hidden />
+                <button
+                  type="button"
+                  disabled={busy}
+                  className={cx('onb-min-step', setupStepId === 'agents' && 'is-active')}
+                  onClick={() => { setSetupIdx(1); setError('') }}
+                >
+                  <span className="onb-min-step-num">2</span>
+                  <span>{t('first.minimal.stepAgents')}</span>
+                </button>
+              </nav>
+            ) : (
+              <span className="onb-min-single-step" aria-hidden>{t('first.minimal.stepChief')}</span>
+            )}
 
             <div className="onb-min-top-right">
               <LangQuickSwitch value={lang} onChange={setLang} disabled={busy} variant="minimal" />
@@ -904,7 +1041,7 @@ export default function Onboarding({
                 </div>
               )}
 
-              {/* ---------- Page 1: Model API ---------- */}
+              {/* ---------- Page 1: Chief Brain (Local Agent or Model API) ---------- */}
               {setupStepId === 'model' && (
                 <section className="onb-min-page" aria-labelledby="onb-h" data-testid="onb-model-api-card">
                   <div className="onb-min-hero">
@@ -913,23 +1050,210 @@ export default function Onboarding({
                       <AiMark size={27} />
                     </div>
                     <h1 id="onb-h" ref={head} tabIndex={-1} className="onb-min-title">
-                      {t('first.minimal.modelTitle')}
+                      {t(chiefCandidates.length > 0 ? 'first.minimal.chiefTitle' : 'first.minimal.modelTitle')}
                     </h1>
+                    {chiefCandidates.length > 0 && (
+                      <p className="onb-min-sub">
+                        {t(readyChiefCandidates.length > 0 ? 'first.minimal.chiefSubLocalReady' : 'first.minimal.chiefSubNeedsLogin')}
+                      </p>
+                    )}
+                    {chiefCandidates.length === 0 && scanningAgents && (
+                      <span className="onb-min-scanning" role="status">
+                        <Loader2 size={12} className="spin" aria-hidden />
+                        <span>{t('first.minimal.scanningLocal')}</span>
+                      </span>
+                    )}
                   </div>
 
-                  <ModelApiForm
-                    minimal
-                    idPrefix="setup-api"
-                    disabled={busy}
-                    onStatusLoaded={(s) => {
-                      if (s.configured) {
-                        setModelSaved(true)
-                        setModelSummary(s.models.length > 1 ? `${s.model} (+${s.models.length - 1})` : s.model)
-                      }
-                    }}
-                    onConfigured={handleModelConfigured}
-                    onSkip={skipModelStep}
-                  />
+                  {chiefCandidates.length > 0 ? (
+                    <div className="onb-min-brain-wrap">
+                      <div className="onb-min-brain-list" role="radiogroup" aria-label={t('first.minimal.chiefTitle')}>
+                        {chiefCandidates.map((a) => {
+                          const isReady = a.readiness === 'ready'
+                          const isNeedsLogin = a.readiness === 'needs_login'
+                          const selected = chiefChoice.kind === 'local' && chiefChoice.agentId === a.id.toLowerCase() && !chiefDeferred
+                          const brand = brandOfAgent(a)
+                          return (
+                            <div
+                              key={a.id}
+                              data-testid={`onb-chief-local-option-${a.id}`}
+                              role="radio"
+                              aria-checked={selected}
+                              aria-disabled={!isReady || busy}
+                              tabIndex={isReady && !busy ? 0 : -1}
+                              className={cx('onb-min-brain-opt', selected && 'is-on', !isReady && 'is-disabled')}
+                              onClick={() => { if (isReady) selectLocalChiefOption(a) }}
+                              onKeyDown={(e) => {
+                                if ((e.key === 'Enter' || e.key === ' ') && isReady) {
+                                  e.preventDefault()
+                                  selectLocalChiefOption(a)
+                                }
+                              }}
+                            >
+                              <div className="onb-min-brain-row">
+                                <span className={cx('onb-min-brain-radio', selected && 'is-on')} aria-hidden>
+                                  {selected && <span className="onb-min-brain-radio-dot" />}
+                                </span>
+                                <span className="onb-min-agent-ic" aria-hidden>
+                                  {brand ? <BrandIcon brand={brand} variant="mono" size={16} /> : <Terminal size={15} />}
+                                </span>
+                                <div className="onb-min-brain-meta">
+                                  <div className="onb-min-brain-head">
+                                    <span className="onb-min-agent-name">{a.name}</span>
+                                    {a.version && <span className="onb-min-agent-ver">{a.version}</span>}
+                                    {isReady ? (
+                                      <span className="onb-min-brain-tag is-ok">{t('first.minimal.localReadyTag')}</span>
+                                    ) : isNeedsLogin ? (
+                                      <span className="onb-min-brain-tag is-warn">{t('first.minimal.localNeedsLoginTag')}</span>
+                                    ) : null}
+                                  </div>
+                                  <span className="onb-min-brain-sub">{t('first.minimal.localChiefSub')}</span>
+                                </div>
+                                {isNeedsLogin && (
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    variant="secondary"
+                                    data-testid={`onb-chief-login-${a.id}`}
+                                    disabled={busy}
+                                    onClick={(e) => {
+                                      e.stopPropagation()
+                                      setLoginScanAgent(a)
+                                    }}
+                                  >
+                                    {t('first.minimal.localSignInBtn')}
+                                  </Button>
+                                )}
+                              </div>
+                            </div>
+                          )
+                        })}
+
+                        {/* Built-in DSH Engine (Model API) peer option */}
+                        <div
+                          data-testid="onb-chief-api-option"
+                          className={cx('onb-min-brain-opt is-api', chiefChoice.kind === 'api' && 'is-on')}
+                        >
+                          <div
+                            role="radio"
+                            aria-checked={chiefChoice.kind === 'api'}
+                            tabIndex={busy ? -1 : 0}
+                            className="onb-min-brain-row is-clickable"
+                            onClick={selectApiChiefOption}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.preventDefault()
+                                selectApiChiefOption()
+                              }
+                            }}
+                          >
+                            <span className={cx('onb-min-brain-radio', chiefChoice.kind === 'api' && 'is-on')} aria-hidden>
+                              {chiefChoice.kind === 'api' && <span className="onb-min-brain-radio-dot" />}
+                            </span>
+                            <span className="onb-min-agent-ic" aria-hidden>
+                              <KeyRound size={15} strokeWidth={1.85} />
+                            </span>
+                            <div className="onb-min-brain-meta">
+                              <div className="onb-min-brain-head">
+                                <span className="onb-min-agent-name">{t('first.minimal.apiChiefTitle')}</span>
+                                {(mode === 'remote' || readyChiefCandidates.length === 0) && (
+                                  <span className="onb-min-brain-tag is-rec">{t('onboarding.recommended')}</span>
+                                )}
+                                {modelSaved && modelSummary && (
+                                  <span className="onb-min-brain-tag is-ok">{modelSummary}</span>
+                                )}
+                              </div>
+                              <span className="onb-min-brain-sub">{t('first.minimal.apiChiefSub')}</span>
+                            </div>
+                          </div>
+
+                          {chiefChoice.kind === 'api' && (
+                            <div className="onb-min-api-inline">
+                              <ModelApiForm
+                                minimal
+                                idPrefix="setup-api"
+                                disabled={busy}
+                                submitLabel={hasStep2WorkAgents ? t('first.minimal.verifyNext') : t('first.minimal.verifyEnter')}
+                                onStatusLoaded={(s) => {
+                                  if (s.configured) {
+                                    setModelSaved(true)
+                                    setModelSummary(s.models.length > 1 ? `${s.model} (+${s.models.length - 1})` : s.model)
+                                  }
+                                }}
+                                onConfigured={handleModelConfigured}
+                                onSkip={skipModelStep}
+                              />
+                            </div>
+                          )}
+                        </div>
+                      </div>
+
+                      {chiefChoice.kind === 'local' && selectedLocalChiefAgent && (
+                        <>
+                          <p className="onb-min-brain-note" role="note">
+                            {t('first.minimal.localChiefNote')}
+                          </p>
+                          {error && <p className="onb-result is-bad model-min-err" role="alert">{humanError(error)}</p>}
+                          <div className="model-min-actions">
+                            <Button
+                              variant="primary"
+                              size="lg"
+                              block
+                              className="model-min-submit"
+                              data-testid="onb-chief-local-cta"
+                              disabled={busy}
+                              onClick={continueWithLocalChief}
+                            >
+                              {busy ? (
+                                <>
+                                  <Loader2 size={15} className="spin" aria-hidden />
+                                  <span>{t('first.busy')}</span>
+                                </>
+                              ) : (
+                                <>
+                                  <span>
+                                    {t(
+                                      hasStep2WorkAgents ? 'first.minimal.useLocalNext' : 'first.minimal.useLocalEnter',
+                                      { name: selectedLocalChiefAgent.name },
+                                    )}
+                                  </span>
+                                  <ArrowRight size={15} aria-hidden />
+                                </>
+                              )}
+                            </Button>
+                            <button
+                              type="button"
+                              className="model-min-skip"
+                              disabled={busy}
+                              onClick={() => {
+                                if (hasStep2WorkAgents) {
+                                  skipModelStep()
+                                } else {
+                                  void finishAndEnter({ deferModel: true, skipChiefLocalBind: true })
+                                }
+                              }}
+                            >
+                              {t('first.minimal.skip')}
+                            </button>
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  ) : (
+                    <ModelApiForm
+                      minimal
+                      idPrefix="setup-api"
+                      disabled={busy}
+                      onStatusLoaded={(s) => {
+                        if (s.configured) {
+                          setModelSaved(true)
+                          setModelSummary(s.models.length > 1 ? `${s.model} (+${s.models.length - 1})` : s.model)
+                        }
+                      }}
+                      onConfigured={handleModelConfigured}
+                      onSkip={skipModelStep}
+                    />
+                  )}
                 </section>
               )}
 
@@ -937,7 +1261,16 @@ export default function Onboarding({
               {setupStepId === 'agents' && (
                 <section className="onb-min-page" aria-labelledby="onb-h" data-testid="onb-local-agents-card">
                   <div className="onb-min-hero">
-                    {modelSaved && modelSummary ? (
+                    {selectedLocalChiefAgent ? (
+                      <button
+                        type="button"
+                        className="onb-min-model-pill"
+                        onClick={() => { setSetupIdx(0); setError('') }}
+                      >
+                        <Check size={12} aria-hidden />
+                        <span>{t('first.minimal.chiefPickedPill', { name: selectedLocalChiefAgent.name })}</span>
+                      </button>
+                    ) : modelSaved && modelSummary ? (
                       <button
                         type="button"
                         className="onb-min-model-pill"
@@ -955,6 +1288,9 @@ export default function Onboarding({
                     <h1 id="onb-h" ref={head} tabIndex={-1} className="onb-min-title">
                       {t('first.minimal.agentsTitle')}
                     </h1>
+                    {selectedLocalChiefAgent && (
+                      <p className="onb-min-sub">{t('first.minimal.agentsSubWithLocalChief')}</p>
+                    )}
                   </div>
 
                   <div className="onb-min-agents-wrap">
@@ -966,8 +1302,8 @@ export default function Onboarding({
                             <span>{t('first.minimal.scanning')}</span>
                           </span>
                         </div>
-                      ) : installedAgents.length > 0 ? (
-                        installedAgents.map((a) => {
+                      ) : step2WorkAgents.length > 0 ? (
+                        step2WorkAgents.map((a) => {
                           const checked = p.setup.selectedAgents.includes(a.id)
                           const brand = brandOfAgent(a)
                           return (
@@ -997,6 +1333,19 @@ export default function Onboarding({
                             </div>
                           )
                         })
+                      ) : selectedLocalChiefAgent ? (
+                        <div className="onb-min-agents-empty">
+                          <span>{t('first.minimal.noOtherAgents', { name: selectedLocalChiefAgent.name })}</span>
+                          <button
+                            type="button"
+                            className="model-min-link is-strong"
+                            disabled={busy || scanningAgents}
+                            onClick={() => void scan(true)}
+                          >
+                            {scanningAgents ? <Loader2 size={12} className="spin" aria-hidden /> : <RefreshCw size={12} aria-hidden />}
+                            <span>{t('first.agents.scan')}</span>
+                          </button>
+                        </div>
                       ) : (
                         <div className="onb-min-agents-empty">
                           <span>{t('first.minimal.noAgents')}</span>
@@ -1863,6 +2212,48 @@ export default function Onboarding({
         onConfirm={migration.confirmPlan}
         onCancel={migration.cancel}
       />
+      {loginScanAgent && (
+        <AgentLoginModal
+          open={true}
+          agent={{
+            id: loginScanAgent.id,
+            name: loginScanAgent.name,
+            role: 'CLI',
+            kind: 'cli',
+            deviceId: localDeviceId,
+            deviceName: defaultDeviceName(lang),
+            state: 'blocked',
+            needsLogin: true,
+            runtime: loginScanAgent.transport === 'acp' ? `acp:${loginScanAgent.id}` : loginScanAgent.id,
+            loginHint: loginScanAgent.loginHint,
+            loginCommand: (loginScanAgent as ScanAgent & { loginCommand?: string }).loginCommand,
+            model: loginScanAgent.id,
+            tokensToday: 0,
+            docScope: { read: '*', write: '*' },
+          } as Agent}
+          deviceOnline={true}
+          onClose={() => setLoginScanAgent(null)}
+          onRecheck={async () => {
+            if (!bridge) return false
+            const setupExt = bridge as typeof bridge & {
+              scanAgents: (input?: { force?: boolean }) => Promise<SetupResult<ScanAgent[]>>
+            }
+            const list = await setupValue(setupExt.scanAgents({ force: true }))
+            setAgents(list)
+            const refreshed = list.find((item) => item.id === loginScanAgent.id)
+            if (refreshed?.readiness === 'ready') {
+              const kind = executorKindForChiefScanAgent(refreshed)
+              if (kind) {
+                chiefChoiceTouchedRef.current = true
+                setChiefDeferred(false)
+                setChiefChoice({ kind: 'local', agentId: refreshed.id.toLowerCase() as ChiefEligibleLocalId, executorKind: kind })
+              }
+              return true
+            }
+            return false
+          }}
+        />
+      )}
     </div>
   )
 }

@@ -34,6 +34,7 @@ import {
   MAX_ENABLED_MODELS,
   detectPresetForUrl,
   extractModelGatewayError,
+  isInsecureHttpGatewayUrl,
   isLikelyChatModel,
   isValidGatewayUrl,
   normGatewayUrl,
@@ -238,6 +239,7 @@ export function ModelApiForm({
   const [modelCapabilities, setModelCapabilities] = useState<ModelCapabilitiesMap>({})
   const [savedModelCapabilities, setSavedModelCapabilities] = useState<ModelCapabilitiesMap>({})
   const [configured, setConfigured] = useState(false)
+  const [allowInsecureHttp, setAllowInsecureHttp] = useState(false)
   const [editEndpoint, setEditEndpoint] = useState(false)
   const [moreOpen, setMoreOpen] = useState(false)
   const [modelsOpen, setModelsOpen] = useState(false)
@@ -250,9 +252,10 @@ export function ModelApiForm({
   const [search, setSearch] = useState('')
 
   const [fetching, setFetching] = useState(false)
-  const [fetchInfo, setFetchInfo] = useState<{ kind: 'idle' } | { kind: 'ok'; count: number } | { kind: 'fail'; reason: string }>({ kind: 'idle' })
+  const [fetchInfo, setFetchInfo] = useState<{ kind: 'idle' } | { kind: 'ok'; count: number } | { kind: 'fail'; reason: string; code?: string }>({ kind: 'idle' })
   const [testingKey, setTestingKey] = useState(false)
   const [keyTestResult, setKeyTestResult] = useState<SecretInputTestResult | null>(null)
+  const [keyTestErrorCode, setKeyTestErrorCode] = useState('')
   const [busy, setBusy] = useState(false)
   const [result, setResult] = useState<{ latencyMs: number; count: number; model: string } | null>(null)
   const [errorState, setErrorState] = useState<{ code: string; detail: string }>({ code: '', detail: '' })
@@ -319,6 +322,7 @@ export function ModelApiForm({
           setSavedProtocol(nextProto)
           setUrl(s.model.url)
           setSavedUrl(s.model.url)
+          setAllowInsecureHttp(isInsecureHttpGatewayUrl(s.model.url))
           setPrimaryModel(s.model.model)
           setSavedPrimaryModel(s.model.model)
           setSelected(capped)
@@ -369,6 +373,7 @@ export function ModelApiForm({
           setSavedProtocol(nextProto)
           setUrl(cfg.baseUrl)
           setSavedUrl(cfg.baseUrl)
+          setAllowInsecureHttp(isInsecureHttpGatewayUrl(cfg.baseUrl))
           setPrimaryModel(cfg.primaryModel)
           setSavedPrimaryModel(cfg.primaryModel)
           setSelected(capped)
@@ -398,6 +403,8 @@ export function ModelApiForm({
     setSearch('')
     setFetchInfo({ kind: 'idle' })
     setResult(null)
+    setKeyTestResult(null)
+    setKeyTestErrorCode('')
     setError('')
   }
 
@@ -417,6 +424,7 @@ export function ModelApiForm({
     if (p.id === 'custom') {
       setEditEndpoint(true)
       setUrl('')
+      setAllowInsecureHttp(false)
       setCustomModels([])
       setSelected([])
       setPrimaryModel('')
@@ -428,6 +436,7 @@ export function ModelApiForm({
     const changed = !sameGatewayUrl(p.url, url, p.protocol) || p.protocol !== protocol
     setProtocol(p.protocol)
     setUrl(p.url)
+    setAllowInsecureHttp(isInsecureHttpGatewayUrl(p.url))
     if (changed) {
       setCustomModels([])
       setSelected([])
@@ -440,6 +449,7 @@ export function ModelApiForm({
   const canReuseSavedKey = configured && savedUrl !== '' && sameGatewayUrl(url, savedUrl, protocol)
   const hasKey = key.trim().length >= 8 || canReuseSavedKey
   const urlValid = isValidGatewayUrl(url)
+  const needsHttpConfirm = isInsecureHttpGatewayUrl(url)
 
   const canListModels = Boolean(bridge?.listModels || useRemoteHub)
 
@@ -452,7 +462,7 @@ export function ModelApiForm({
     const cleanKey = key.trim()
     const reuse = configured && savedUrl !== '' && sameGatewayUrl(cleanUrl, savedUrl, protocol)
     if (!isValidGatewayUrl(cleanUrl) || (cleanKey.length < 8 && !reuse)) return
-    const sig = `${protocol}|${cleanUrl}|${cleanKey ? `k:${cleanKey.length}:${cleanKey.slice(0, 6)}:${cleanKey.slice(-4)}` : 'saved'}`
+    const sig = `${protocol}|${cleanUrl}|${allowInsecureHttp ? 'http1' : 'http0'}|${cleanKey ? `k:${cleanKey.length}:${cleanKey.slice(0, 6)}:${cleanKey.slice(-4)}` : 'saved'}`
     if (!force && sig === lastFetchSigRef.current) return
     lastFetchSigRef.current = sig
 
@@ -466,11 +476,13 @@ export function ModelApiForm({
             protocol,
             url: cleanUrl,
             ...(cleanKey ? { key: cleanKey } : {}),
+            ...(allowInsecureHttp ? { allowInsecureHttp: true } : {}),
           }))
         : await hubClient.post<{ models: GatewayModelEntry[] }>('/api/v1/server/chief-model/models', {
             protocol,
             baseUrl: cleanUrl,
             ...(cleanKey ? { apiKey: cleanKey } : {}),
+            ...(allowInsecureHttp ? { allowInsecureHttp: true } : {}),
           }, { timeoutMs: 25_000 })
       if (seq !== fetchSeqRef.current) return
       setGatewayModels(r.models)
@@ -497,20 +509,20 @@ export function ModelApiForm({
       const parsed = extractModelGatewayError(e, 'E_MODELS_UNSUPPORTED')
       const base = isApiError(e) && e.message && parsed.code === 'E_MODEL_CONNECTION' ? e.message : errText(t, parsed.code)
       const msg = parsed.detail ? `${base} (${parsed.detail})` : base
-      setFetchInfo({ kind: 'fail', reason: msg })
+      setFetchInfo({ kind: 'fail', reason: msg, code: parsed.code })
     } finally {
       if (seq === fetchSeqRef.current) setFetching(false)
     }
-  }, [bridge, canListModels, configured, key, protocol, savedProtocol, savedUrl, t, url])
+  }, [allowInsecureHttp, bridge, canListModels, configured, key, protocol, savedProtocol, savedUrl, t, url])
 
   // Auto-fetch supported models once URL + API key are available (or immediately on load for saved gateways).
   useEffect(() => {
-    if (!canListModels || !urlValid || !hasKey || busy) return
+    if (!canListModels || !urlValid || !hasKey || busy || (needsHttpConfirm && !allowInsecureHttp)) return
     const timer = window.setTimeout(() => {
       void fetchGatewayModels(false)
     }, canReuseSavedKey && !key.trim() ? 80 : 450)
     return () => window.clearTimeout(timer)
-  }, [canListModels, urlValid, hasKey, busy, canReuseSavedKey, protocol, url, key, fetchGatewayModels])
+  }, [allowInsecureHttp, canListModels, needsHttpConfirm, urlValid, hasKey, busy, canReuseSavedKey, protocol, url, key, fetchGatewayModels])
 
   // Only models fetched from the user's gateway or manually entered/saved by the user — never hardcoded presets.
   const catalog = useMemo<ModelRow[]>(() => {
@@ -621,6 +633,7 @@ export function ModelApiForm({
     const probeModel = primaryModel || selected[0] || parseCustomModelIds(customInput)[0] || catalog[0]?.id || ''
     setTestingKey(true)
     setKeyTestResult(null)
+    setKeyTestErrorCode('')
     try {
       const t0 = Date.now()
       if (useRemoteHub) {
@@ -630,6 +643,7 @@ export function ModelApiForm({
             baseUrl: cleanUrl,
             model: probeModel,
             ...(cleanKey ? { apiKey: cleanKey } : {}),
+            ...(allowInsecureHttp ? { allowInsecureHttp: true } : {}),
           }, { timeoutMs: 25_000 })
           setKeyTestResult({ ok: true, message: t('settings.model.testOk', { ms: r.latencyMs }) })
         } else {
@@ -637,6 +651,7 @@ export function ModelApiForm({
             protocol,
             baseUrl: cleanUrl,
             ...(cleanKey ? { apiKey: cleanKey } : {}),
+            ...(allowInsecureHttp ? { allowInsecureHttp: true } : {}),
           }, { timeoutMs: 25_000 })
           setGatewayModels(r.models)
           setKeyTestResult({ ok: true, message: t('settings.model.testOk', { ms: Math.max(1, Date.now() - t0) }) })
@@ -646,6 +661,7 @@ export function ModelApiForm({
           protocol,
           url: cleanUrl,
           ...(cleanKey ? { key: cleanKey } : {}),
+          ...(allowInsecureHttp ? { allowInsecureHttp: true } : {}),
         }))
         setGatewayModels(r.models)
         setKeyTestResult({ ok: true, message: t('settings.model.testOk', { ms: Math.max(1, Date.now() - t0) }) })
@@ -653,7 +669,10 @@ export function ModelApiForm({
     } catch (e) {
       const parsed = extractModelGatewayError(e, 'E_MODEL_CONNECTION')
       const base = errText(t, parsed.code)
-      const msg = parsed.detail ? `${base} (${parsed.detail})` : (isApiError(e) && e.message ? e.message : base)
+      const msg = parsed.detail
+        ? `${base} (${parsed.detail})`
+        : (isApiError(e) && e.message && parsed.code === 'E_MODEL_CONNECTION' ? e.message : base)
+      setKeyTestErrorCode(parsed.code)
       setKeyTestResult({ ok: false, message: msg })
     } finally {
       setTestingKey(false)
@@ -665,18 +684,22 @@ export function ModelApiForm({
       setKey('')
       setCustomInput('')
       setModelCapabilities({})
+      setAllowInsecureHttp(false)
       setKeyTestResult(null)
+      setKeyTestErrorCode('')
       setError('')
       return
     }
     if (savedProtocol) setProtocol(savedProtocol)
     setUrl(savedUrl)
+    setAllowInsecureHttp(isInsecureHttpGatewayUrl(savedUrl))
     setKey('')
     setPrimaryModel(savedPrimaryModel)
     setSelected(savedSelectedModels)
     setModelCapabilities(savedModelCapabilities)
     setCustomInput('')
     setKeyTestResult(null)
+    setKeyTestErrorCode('')
     setError('')
     setResult(null)
   }
@@ -710,7 +733,7 @@ export function ModelApiForm({
     const orderedModels = [activeDefault, ...effectiveSelected.filter((id) => id !== activeDefault)].slice(0, MAX_ENABLED_MODELS)
     const effectiveCapabilities = pruneCapabilitiesForModels(modelCapabilities, orderedModels)
     const cleanUrl = normGatewayUrl(url, protocol)
-    setBusy(true); setError(''); setResult(null); setKeyTestResult(null)
+    setBusy(true); setError(''); setResult(null); setKeyTestResult(null); setKeyTestErrorCode('')
     try {
       if (bridge) {
         const r = await setupValue(bridge.configureModel({
@@ -720,6 +743,7 @@ export function ModelApiForm({
           models: orderedModels,
           modelCapabilities: effectiveCapabilities,
           ...(key.trim() ? { key: key.trim() } : {}),
+          ...(allowInsecureHttp ? { allowInsecureHttp: true } : {}),
         }))
         const effectiveUrl = r.url || cleanUrl
         const finalModels = Array.isArray(r.models) && r.models.length ? r.models : orderedModels
@@ -735,6 +759,7 @@ export function ModelApiForm({
         setSavedProtocol(protocol)
         setUrl(effectiveUrl)
         setSavedUrl(effectiveUrl)
+        setAllowInsecureHttp(isInsecureHttpGatewayUrl(effectiveUrl))
         setKey('')
         setResult({ latencyMs: r.latencyMs, count: finalModels.length, model: activeDefault })
         if (r.chiefSync && r.chiefSync.synced === false && r.chiefSync.reason !== 'not_ready') {
@@ -754,6 +779,7 @@ export function ModelApiForm({
             baseUrl: cleanUrl,
             model: activeDefault,
             ...(key.trim() ? { apiKey: key.trim() } : {}),
+            ...(allowInsecureHttp ? { allowInsecureHttp: true } : {}),
           },
           { timeoutMs: 25_000 },
         )
@@ -780,6 +806,7 @@ export function ModelApiForm({
         setSavedProtocol(protocol)
         setUrl(effectiveUrl)
         setSavedUrl(effectiveUrl)
+        setAllowInsecureHttp(isInsecureHttpGatewayUrl(effectiveUrl))
         setSavedApiKeyHint(updated.apiKeyHint ?? savedApiKeyHint)
         setKey('')
         setResult({ latencyMs: verified.latencyMs, count: finalModels.length, model: activeDefault })
@@ -802,6 +829,41 @@ export function ModelApiForm({
   const visionChanged = !sameModelCapabilities(
     pruneCapabilitiesForModels(modelCapabilities, selected),
     pruneCapabilitiesForModels(savedModelCapabilities, savedSelectedModels),
+  )
+  const showHttpConfirm =
+    needsHttpConfirm
+    || allowInsecureHttp
+    || error === 'E_HTTPS_REQUIRED'
+    || (fetchInfo.kind === 'fail' && fetchInfo.code === 'E_HTTPS_REQUIRED')
+    || keyTestErrorCode === 'E_HTTPS_REQUIRED'
+
+  const renderAllowHttpConfirm = (marginTop?: number) => (
+    showHttpConfirm ? (
+      <label
+        className="server-confirm-check"
+        style={marginTop ? { marginTop } : undefined}
+        data-testid={`${idPrefix}-allow-http`}
+      >
+        <input
+          id={`${idPrefix}-allow-http`}
+          type="checkbox"
+          disabled={effectiveBusy}
+          checked={allowInsecureHttp}
+          onChange={(e) => {
+            const checked = e.target.checked
+            setAllowInsecureHttp(checked)
+            lastFetchSigRef.current = ''
+            if (checked) {
+              setError('')
+              setKeyTestResult(null)
+              setKeyTestErrorCode('')
+              setFetchInfo((prev) => (prev.kind === 'fail' ? { kind: 'idle' } : prev))
+            }
+          }}
+        />
+        <span>{t('first.model.allowHttpConfirm')}</span>
+      </label>
+    ) : null
   )
 
   const renderVisionToggle = (modelId: string, gatewayInput?: readonly ModelInputModality[]) => {
@@ -964,8 +1026,12 @@ export function ModelApiForm({
               onChange={(e) => {
                 const nextUrl = e.target.value
                 setUrl(nextUrl)
+                if (!isInsecureHttpGatewayUrl(nextUrl)) setAllowInsecureHttp(false)
                 lastFetchSigRef.current = ''
                 setResult(null)
+                setKeyTestResult(null)
+                setKeyTestErrorCode('')
+                setError('')
                 setFetchInfo({ kind: 'idle' })
                 if (lastFetchedUrlRef.current && !sameGatewayUrl(nextUrl, lastFetchedUrlRef.current, protocol)) {
                   setGatewayModels([])
@@ -974,6 +1040,7 @@ export function ModelApiForm({
             />
           </div>
         )}
+        {renderAllowHttpConfirm()}
 
         {/* 3. API Key field + whisper-quiet metadata row */}
         <div className="model-min-key-block">
@@ -1477,8 +1544,12 @@ export function ModelApiForm({
                 onChange={(e) => {
                   const nextUrl = e.target.value
                   setUrl(nextUrl)
+                  if (!isInsecureHttpGatewayUrl(nextUrl)) setAllowInsecureHttp(false)
                   lastFetchSigRef.current = ''
                   setResult(null)
+                  setKeyTestResult(null)
+                  setKeyTestErrorCode('')
+                  setError('')
                   setFetchInfo({ kind: 'idle' })
                   if (lastFetchedUrlRef.current && !sameGatewayUrl(nextUrl, lastFetchedUrlRef.current, protocol)) {
                     setGatewayModels([])
@@ -1488,6 +1559,7 @@ export function ModelApiForm({
             </div>
           </div>
         )}
+        {renderAllowHttpConfirm(8)}
       </div>
 
       <div className="row gap-2 wrap between" style={{ alignItems: 'center' }}>

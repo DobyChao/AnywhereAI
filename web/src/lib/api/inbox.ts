@@ -125,12 +125,14 @@ const asErr = (e: unknown): ApiError => (isApiError(e) ? e : new ApiError('E_NET
 export interface LiveInbox {
   data: InboxPending[]
   loading: boolean
+  /** True once at least one fetch for the active hub has succeeded. */
+  hydrated: boolean
   error: ApiError | null
   refresh(): Promise<void>
   count: number
 }
 
-interface InboxSnapshot { data: InboxPending[]; loading: boolean; error: ApiError | null }
+interface InboxSnapshot { data: InboxPending[]; loading: boolean; hydrated: boolean; hubKey: string; error: ApiError | null }
 const EMPTY_LIVE_INBOX: InboxPending[] = []
 
 function reuseInboxRows(prev: readonly InboxPending[], next: readonly InboxPending[]): InboxPending[] {
@@ -146,7 +148,7 @@ function reuseInboxRows(prev: readonly InboxPending[], next: readonly InboxPendi
 }
 
 class LiveInboxStore {
-  private snap: InboxSnapshot = { data: EMPTY_LIVE_INBOX, loading: false, error: null }
+  private snap: InboxSnapshot = { data: EMPTY_LIVE_INBOX, loading: false, hydrated: false, hubKey: '', error: null }
   private readonly subs = new Set<() => void>()
   private refs = 0
   private key = ''
@@ -170,7 +172,7 @@ class LiveInboxStore {
 
   private start(): void {
     this.everLoaded = false
-    this.set({ data: EMPTY_LIVE_INBOX, loading: true, error: null })
+    this.set({ data: EMPTY_LIVE_INBOX, loading: true, hydrated: false, hubKey: this.key, error: null })
     void this.load()
     // Poll even when the window is hidden: a pending request is exactly when a reminder must fire (the desktop shell also
     // disables Chromium's background timer throttling for this reason). Coming back to the window refreshes immediately.
@@ -204,7 +206,8 @@ class LiveInboxStore {
   private stop(): void {
     this.teardown?.(); this.teardown = null
     this.inflight = null; this.again = false
-    if (this.snap.data.length || this.snap.loading || this.snap.error) this.set({ data: EMPTY_LIVE_INBOX, loading: false, error: null })
+    this.everLoaded = false
+    if (this.snap.data.length || this.snap.loading || this.snap.hydrated || this.snap.hubKey !== '' || this.snap.error) this.set({ data: EMPTY_LIVE_INBOX, loading: false, hydrated: false, hubKey: '', error: null })
   }
 
   private schedule(delayMs = 120): void {
@@ -224,11 +227,11 @@ class LiveInboxStore {
         const next = reuseInboxRows(this.snap.data, parseInbox(r))
         const unchanged = next === this.snap.data
         this.everLoaded = true; this.lastAt = Date.now()
-        if (!unchanged || this.snap.loading || this.snap.error) this.set({ data: unchanged ? this.snap.data : next, loading: false, error: null })
+        if (!unchanged || this.snap.loading || !this.snap.hydrated || this.snap.hubKey !== key || this.snap.error) this.set({ data: unchanged ? this.snap.data : next, loading: false, hydrated: true, hubKey: key, error: null })
       } catch (e) {
         if (this.key !== key) return
         const err = asErr(e)
-        if (!this.everLoaded || this.snap.error?.code !== err.code) this.set({ ...this.snap, loading: false, error: err })
+        if (!this.everLoaded || this.snap.error?.code !== err.code) this.set({ ...this.snap, loading: false, hydrated: this.everLoaded, hubKey: key, error: err })
       }
     })()
     this.inflight = run
@@ -251,8 +254,9 @@ export function useLiveInbox(): LiveInbox {
   const snap = useSyncExternalStore(liveInboxStore.subscribe, liveInboxStore.getSnapshot)
   const refresh = useCallback(() => liveInboxStore.load(), [])
   const live = key !== ''
-  const data = live ? snap.data : EMPTY_LIVE_INBOX
-  return { data, loading: live ? snap.loading : false, error: live ? snap.error : null, refresh, count: data.length }
+  const sameHub = live && snap.hubKey === key
+  const data = sameHub ? snap.data : EMPTY_LIVE_INBOX
+  return { data, loading: live ? (sameHub ? snap.loading : true) : false, hydrated: sameHub ? snap.hydrated : false, error: sameHub ? snap.error : null, refresh, count: data.length }
 }
 
 /* ---------------- answering from the inbox ---------------- */

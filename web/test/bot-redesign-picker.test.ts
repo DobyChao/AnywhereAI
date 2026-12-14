@@ -5,6 +5,7 @@ import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   buildEqualExecutorGroups,
+  fallbackEffortIdsForEngine,
   pickDefaultExecutorSelection,
   resolveBotCatalogTarget,
   resolveCustomBotCreateStrategy,
@@ -257,4 +258,17 @@ test('resolveBotCatalogTarget & visibleAgentsForEnginePicker sync model catalog 
     { key: 'a3', deviceId: 'dev_mac', deviceName: 'Mac', agentId: 'cursor', label: 'Cursor Agent', executionMode: 'local', executorKind: 'acp', executorEngine: 'other', selectable: false, isCurrent: false, online: true, unavailableReason: 'unverified' },
   ])
   assert.deepEqual(visible.map((a) => a.agentId), ['claude', 'antigravity'])
+
+  // Fallback effort IDs match each engine's real vocabulary when live catalog is unavailable
+  assert.deepEqual(fallbackEffortIdsForEngine('antigravity'), ['low', 'medium', 'high', 'xhigh'])
+  assert.deepEqual(fallbackEffortIdsForEngine('codex'), ['low', 'medium', 'high', 'xhigh'])
+  assert.deepEqual(fallbackEffortIdsForEngine('claude'), ['low', 'medium', 'high', 'max'])
+  assert.deepEqual(fallbackEffortIdsForEngine('dsh'), ['low', 'medium', 'high', 'max'])
+
+  // BotSettingsModal surfaces offline catalog hint + Rescan action and schedules one automatic retry on empty catalog
+  const settingsModalSrc = readFileSync(resolve(here, '..', 'src/features/bots/BotSettingsModal.tsx'), 'utf8')
+  assert.ok(settingsModalSrc.includes('bot-settings-model-offline'))
+  assert.ok(settingsModalSrc.includes('bot-settings-model-rescan'))
+  assert.ok(settingsModalSrc.includes('EMPTY_CATALOG_TTL_MS'))
+  assert.ok(settingsModalSrc.includes('fallbackEffortIdsForEngine'))
 })

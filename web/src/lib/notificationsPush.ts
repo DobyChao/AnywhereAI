@@ -21,11 +21,11 @@
  * they can be unit-tested by bundling this file with esbuild (see the task report for the ad-hoc check).
  */
 import { useEffect, useRef, useSyncExternalStore } from 'react'
-import { hubClient, useLiveMode } from './api'
+import { hubClient, useHub, useLiveMode } from './api'
 import { clientStream } from './api/clientStream'
 import { notifyNow } from './native'
 import { isNotificationViewedByTargets, normalizeDocPathKey, notificationTargetHash } from '../features/notifications/reminderCenterModel'
-import { claimOsNotificationSlot, getViewedTargets } from '../features/notifications/reminderReadStore'
+import { claimOsNotificationSlot, getViewedTargets, isReminderKeyRead } from '../features/notifications/reminderReadStore'
 import { formatReminderPlainText } from '../features/notifications/reminderSummary'
 
 /** localStorage key for announced notification ids. */
@@ -37,6 +37,10 @@ export const PUSH_LIMIT = 40
 const KEEP_MS = 7 * 24 * 60 * 60 * 1000
 const MAX_SEEN = 500
 const FALLBACK_TITLE = 'AnywhereAI'
+/** Max age for OS push catch-up on initial hydration when local history exists (24 hours). */
+export const STALE_INITIAL_PUSH_MS = 24 * 60 * 60 * 1000
+/** Max age for OS push catch-up on a brand-new client / cleared localStorage (2 minutes). */
+export const EMPTY_SEEN_INITIAL_PUSH_MS = 2 * 60 * 1000
 
 export interface UserNotification {
   id: number
@@ -54,16 +58,26 @@ export interface UserNotification {
 export type NotifiedMap = Record<string, number>
 
 /**
- * Drop entries older than `keepMs`, cap the map (oldest out) so localStorage cannot grow without bound.
- * Same retention policy as the pending-request notifier: 7 days / 500 ids.
+ * Drop entries older than `keepMs`, cap the map (oldest out) so localStorage cannot grow without bound,
+ * while NEVER evicting `pinnedIds` (still-unread server rows must never lose their announced record after 7 days).
  */
-export function pruneNotified(seen: NotifiedMap, now: number, keepMs = KEEP_MS, max = MAX_SEEN): NotifiedMap {
-  const out: [string, number][] = []
+export function pruneNotified(
+  seen: NotifiedMap,
+  now: number,
+  keepMs = KEEP_MS,
+  max = MAX_SEEN,
+  pinnedIds?: ReadonlySet<string>,
+): NotifiedMap {
+  const pinned: [string, number][] = []
+  const rest: [string, number][] = []
   for (const [k, at] of Object.entries(seen)) {
-    if (Number.isFinite(at) && now - at < keepMs) out.push([k, at])
+    if (!Number.isFinite(at)) continue
+    if (pinnedIds?.has(k)) pinned.push([k, at])
+    else if (now - at < keepMs) rest.push([k, at])
   }
-  out.sort((a, b) => b[1] - a[1])
-  return Object.fromEntries(out.slice(0, max))
+  rest.sort((a, b) => b[1] - a[1])
+  const remainingCap = Math.max(0, max - pinned.length)
+  return Object.fromEntries([...pinned, ...rest.slice(0, remainingCap)])
 }
 
 /** Unread notifications this client has never announced. Read/dismissed rows are ignored defensively. */
@@ -89,28 +103,54 @@ export interface PushTickOptions {
   foreground?: boolean
   /** Show OS toasts while the app is focused. Default true; a future settings switch may turn this off. */
   notifyWhenForeground?: boolean
+  /** True on the first successful poll after startup/hub switch so stale multi-day unread rows are silently absorbed. */
+  initialHydration?: boolean
+  /** True when the client started with an empty `aa.notifications.notified` map (fresh device / cleared storage). */
+  seenWasEmpty?: boolean
+  /** Override stale cutoff on initial hydration (default 24h). */
+  staleAgeMs?: number
+  /** Override stale cutoff on initial hydration when `seenWasEmpty` (default 2m). */
+  emptySeenAgeMs?: number
 }
 
 export interface PushTickPlan {
-  /** Fresh unread ids handled by this tick (announced or recorded as handled under the foreground policy). */
+  /** Fresh unread ids handled by this tick (announced or recorded as handled under the foreground/stale policy). */
   handled: UserNotification[]
   /** Notifications to hand to `notifyNow`, in server order (newest first). */
   notify: UserNotification[]
-  /** Seen map after recording this tick's fresh ids (and pruning). Persist it when `handled` is non-empty. */
+  /** Seen map after recording this tick's fresh ids (and pruning while pinning active unread ids). */
   seen: NotifiedMap
 }
 
 /**
  * Decide one poll's side effects. Pure: the hook only performs the I/O. Every fresh unread id is recorded as handled,
- * even when the foreground policy suppressed the toast — that keeps "one notification per id" true and stops stale
- * toasts from piling up for when the window is backgrounded.
+ * even when suppressed by foreground or initial-hydration stale guards — keeping "at most one OS toast per id" true
+ * and pinning all active unread IDs so 7-day pruning never re-pops an old notification 30 s later.
  */
 export function planPushTick(seen: NotifiedMap, items: readonly UserNotification[], opts: PushTickOptions): PushTickPlan {
   const fresh = newUnreadNotifications(seen, items)
   const suppressed = (opts.foreground ?? false) && opts.notifyWhenForeground === false
+  const activeUnreadIds = new Set<string>()
+  for (const n of items) {
+    if (n.readAt == null) activeUnreadIds.add(String(n.id))
+  }
   const next: NotifiedMap = { ...seen }
   for (const n of fresh) next[String(n.id)] = opts.now
-  return { handled: fresh, notify: suppressed ? [] : fresh, seen: pruneNotified(next, opts.now) }
+  let notify: UserNotification[]
+  if (suppressed) {
+    notify = []
+  } else if (opts.initialHydration) {
+    const threshold = opts.seenWasEmpty
+      ? (opts.emptySeenAgeMs ?? EMPTY_SEEN_INITIAL_PUSH_MS)
+      : (opts.staleAgeMs ?? STALE_INITIAL_PUSH_MS)
+    notify = fresh.filter((n) => {
+      if (typeof n.createdAt !== 'number' || !Number.isFinite(n.createdAt) || n.createdAt <= 0) return true
+      return opts.now - n.createdAt <= threshold
+    })
+  } else {
+    notify = fresh
+  }
+  return { handled: fresh, notify, seen: pruneNotified(next, opts.now, KEEP_MS, MAX_SEEN, activeUnreadIds) }
 }
 
 function storage(): Storage | null {
@@ -284,10 +324,14 @@ export function useNotificationUnread(): number {
  * returns the current unread count for the nav badge. Returns 0 in demo mode / without a hub.
  */
 export function useNotificationPush(opts: NotificationPushOptions = {}): number {
+  const hub = useHub()
   const live = useLiveMode()
+  const hubScope = live && hub ? `${hub.url}\u0000${hub.token}` : ''
   const { intervalMs = PUSH_POLL_MS, limit = PUSH_LIMIT, notifyWhenForeground = true } = opts
   const unread = useNotificationUnread()
   const seen = useRef<NotifiedMap | null>(null)
+  const seenWasEmpty = useRef<boolean>(false)
+  const prevHubScopeRef = useRef<string>(hubScope)
   // Options are read through refs so changing them does not restart the poll (a new poll would re-notify nothing extra,
   // but it would reset the badge to 0 while the first request is in flight).
   const fgPolicy = useRef(notifyWhenForeground)
@@ -295,15 +339,25 @@ export function useNotificationPush(opts: NotificationPushOptions = {}): number 
 
   useEffect(() => {
     if (!live) {
+      prevHubScopeRef.current = ''
       sharedSnapshot = EMPTY_NOTIFICATION_SNAPSHOT
       emitUnread()
       return
     }
+    if (prevHubScopeRef.current !== hubScope) {
+      prevHubScopeRef.current = hubScope
+      sharedSnapshot = EMPTY_NOTIFICATION_SNAPSHOT
+      emitUnread()
+    }
     let stopped = false
     let inFlight = false
     let pendingAgain = false
+    let initialHydrationPending = true
     let pushTimer: ReturnType<typeof setTimeout> | null = null
-    seen.current ??= loadNotified()
+    if (seen.current === null) {
+      seen.current = loadNotified()
+      seenWasEmpty.current = Object.keys(seen.current).length === 0
+    }
     const tick = async () => {
       if (stopped) return
       if (inFlight) { pendingAgain = true; return }
@@ -316,15 +370,24 @@ export function useNotificationPush(opts: NotificationPushOptions = {}): number 
         const list = Array.isArray(r?.notifications) ? r.notifications : []
         const count = Number.isFinite(r?.unread) ? Number(r.unread) : list.filter((x) => x.readAt == null).length
         setNotificationState(list, count, true)
-        const plan = planPushTick(seen.current ?? {}, list, {
+        const prevSeen = seen.current ?? {}
+        const isInitial = initialHydrationPending
+        initialHydrationPending = false
+        const plan = planPushTick(prevSeen, list, {
           now: Date.now(),
           foreground: appInForeground(),
           notifyWhenForeground: fgPolicy.current,
+          initialHydration: isInitial,
+          seenWasEmpty: seenWasEmpty.current,
         })
         seen.current = plan.seen
-        if (plan.handled.length > 0) saveNotified(plan.seen)
+        if (plan.handled.length > 0 || Object.keys(plan.seen).length !== Object.keys(prevSeen).length) {
+          saveNotified(plan.seen)
+        }
         const viewedTargets = getViewedTargets()
         for (const n of plan.notify) {
+          // Local optimistic read receipt guard (e.g., marked read right before this poll returned).
+          if (isReminderKeyRead(`notif:${n.id}`)) continue
           // Foreground viewing guard: never flash an OS popup if the user is already focused on that exact page/doc/session.
           if (isNotificationViewedByTargets(n, viewedTargets)) continue
           const ref = typeof n.ref === 'string' ? n.ref.trim() : ''
@@ -377,7 +440,7 @@ export function useNotificationPush(opts: NotificationPushOptions = {}): number 
       if (pushTimer !== null) clearTimeout(pushTimer)
       unsubInbox()
     }
-  }, [live, intervalMs, limit])
+  }, [live, hubScope, intervalMs, limit])
 
   return live ? unread : 0
 }

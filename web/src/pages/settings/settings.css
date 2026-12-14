@@ -3699,6 +3699,134 @@ button.settings-dev-head:hover { background: var(--surface-2); }
   color: var(--text);
   outline: none;
 }
+.onb-min-sub {
+  margin: 0;
+  font-size: var(--fs-sm);
+  line-height: 1.5;
+  color: var(--text-3);
+  max-width: 360px;
+}
+.onb-min-single-step {
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-ui);
+  color: var(--text-3);
+}
+.onb-min-brain-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.onb-min-brain-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.onb-min-brain-opt {
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--surface-card);
+  transition: border-color var(--t-micro), background var(--t-micro), box-shadow var(--t-micro);
+}
+.onb-min-brain-opt:not(.is-disabled):not(.is-api) {
+  cursor: pointer;
+}
+.onb-min-brain-opt:not(.is-disabled):hover {
+  border-color: var(--line-strong);
+}
+.onb-min-brain-opt.is-on {
+  border-color: var(--text);
+  box-shadow: var(--shadow-card);
+}
+:root[data-theme="dark"] .onb-min-brain-opt.is-on {
+  border-color: color-mix(in srgb, var(--text) 48%, transparent);
+  background: var(--surface-2);
+}
+.onb-min-brain-opt.is-disabled {
+  background: color-mix(in srgb, var(--surface-2) 65%, var(--surface-card));
+}
+.onb-min-brain-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 11px 12px;
+}
+.onb-min-brain-row.is-clickable {
+  cursor: pointer;
+}
+.onb-min-brain-radio {
+  width: 16px;
+  height: 16px;
+  border-radius: var(--r-pill);
+  border: 1.5px solid var(--line-strong);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  transition: border-color var(--t-micro);
+}
+.onb-min-brain-radio.is-on {
+  border-color: var(--accent);
+}
+.onb-min-brain-radio-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: var(--r-pill);
+  background: var(--accent);
+}
+.onb-min-brain-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.onb-min-brain-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.onb-min-brain-sub {
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--text-3);
+}
+.onb-min-brain-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: var(--r-pill);
+  font-size: 11px;
+  font-weight: var(--fw-ui);
+  line-height: 1.45;
+  white-space: nowrap;
+}
+.onb-min-brain-tag.is-ok {
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+.onb-min-brain-tag.is-warn {
+  background: var(--warn-soft, color-mix(in srgb, var(--warn) 14%, transparent));
+  color: var(--warn);
+}
+.onb-min-brain-tag.is-rec {
+  background: var(--surface-2);
+  color: var(--text-2);
+}
+.onb-min-api-inline {
+  padding: 12px 12px 14px;
+  border-top: 1px solid var(--line);
+}
+.onb-min-brain-note {
+  margin: 0;
+  padding: 8px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--text-3);
+  font-size: 12px;
+  line-height: 1.5;
+}
 .onb-min-model-pill {
   display: inline-flex;
   align-items: center;

@@ -8,7 +8,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { PageId } from '../../lib/router'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
-import { useDemoMode, useLiveMode } from '../../lib/api'
+import { useDemoMode, useHub, useLiveMode } from '../../lib/api'
 import { useLiveInbox } from '../../lib/api/inbox'
 import { activeAcceptancesOf, markAcceptanceRead, useExtractionInbox } from '../../lib/api/extraction'
 import { syncProviderName, useCalendarSync } from '../../lib/api/calendarSync'
@@ -22,6 +22,8 @@ import {
 import { useTriggeredReminders } from '../../lib/reminders'
 import { useLocalReminders } from './localReminderBus'
 import {
+  ANNOUNCED_KEEP_MS,
+  ANNOUNCED_MAX_MAP,
   buildDemoReminderFeed,
   buildLiveReminderFeed,
   computeArrivalBatch,
@@ -36,7 +38,7 @@ import {
 import {
   markReminderKeysRead,
   refreshReminderReads,
-  useReminderReadMap,
+  useReminderReadState,
   useViewedTargets,
 } from './reminderReadStore'
 
@@ -51,7 +53,7 @@ function loadAnnouncedMap(): ReadTimestampMap {
     for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
       if (typeof v === 'number' && Number.isFinite(v)) out[k] = v
     }
-    return pruneTimestampMap(out, Date.now())
+    return pruneTimestampMap(out, Date.now(), ANNOUNCED_KEEP_MS, ANNOUNCED_MAX_MAP)
   } catch { return {} }
 }
 
@@ -90,6 +92,7 @@ export interface ReminderCenterController {
 
 export function useReminderCenter(opts: { enabled?: boolean } = {}): ReminderCenterController {
   const { enabled = true } = opts
+  const hub = useHub()
   const live = useLiveMode()
   const demo = useDemoMode()
   const t = useT()
@@ -100,7 +103,7 @@ export function useReminderCenter(opts: { enabled?: boolean } = {}): ReminderCen
   const ext = useExtractionInbox()
   const calSync = useCalendarSync()
   const localNotices = useLocalReminders()
-  const readMap = useReminderReadMap()
+  const { reads: readMap, hydrated: readsHydrated } = useReminderReadState()
   const viewedTargets = useViewedTargets()
 
   const [arrivalBanner, setArrivalBanner] = useState<ArrivalBannerState | null>(null)
@@ -111,22 +114,20 @@ export function useReminderCenter(opts: { enabled?: boolean } = {}): ReminderCen
   const announcedMapRef = useRef<ReadTimestampMap | null>(null)
   const seededSourcesRef = useRef<Set<ReminderSource>>(new Set())
   const seqRef = useRef(0)
-  // Track per-source loading transitions so we only mark live async stores as seeded once their first load settles.
-  const sawLoadingRef = useRef({ inbox: false, extraction: false, calsync: false })
   const prevUnreadByIdRef = useRef<Map<string, ReminderFeedItem>>(new Map())
 
-  // Reset hydration tracking when switching between Demo and Live mode.
-  const prevLiveRef = useRef(live)
+  // Reset hydration tracking when switching between Demo and Live mode or switching hubs.
+  const scopeKey = live ? `live:${hub?.url ?? ''}\u0000${hub?.token ?? ''}` : (demo ? 'demo' : 'none')
+  const prevScopeRef = useRef(scopeKey)
   useEffect(() => {
-    if (prevLiveRef.current === live) return
-    prevLiveRef.current = live
+    if (prevScopeRef.current === scopeKey) return
+    prevScopeRef.current = scopeKey
     mountTimeRef.current = Date.now()
     knownIdsRef.current = new Set()
     seededSourcesRef.current = new Set()
-    sawLoadingRef.current = { inbox: false, extraction: false, calsync: false }
     prevUnreadByIdRef.current = new Map()
     setArrivalBanner(null)
-  }, [live])
+  }, [scopeKey])
 
   const items = useMemo<ReminderFeedItem[]>(() => {
     if (live) {
@@ -182,6 +183,9 @@ export function useReminderCenter(opts: { enabled?: boolean } = {}): ReminderCen
   // Detect brand-new unread arrivals and surface the anchored Top-Bar Notification Box / Menu Bar Alert.
   useEffect(() => {
     if (!enabled) return
+    // Wait until server-authoritative read receipts have loaded before seeding or popping live arrivals,
+    // so items already read on another device or >7 days ago never flash as brand-new arrivals.
+    if (live && !readsHydrated) return
     const now = Date.now()
     announcedMapRef.current ??= loadAnnouncedMap()
 
@@ -199,21 +203,13 @@ export function useReminderCenter(opts: { enabled?: boolean } = {}): ReminderCen
       saveAnnouncedMap(nextAnnouncedMap)
     }
 
-    // Mark sources as seeded AFTER their first settled snapshot has been absorbed into `knownIdsRef`.
+    // Mark each live source as seeded ONLY after its first real fetch has succeeded (`hydrated === true`)
+    // and its initial snapshot has been absorbed into `knownIdsRef` (never seed on a 502 / network failure!).
     if (live) {
       if (notifState.hydrated) seededSourcesRef.current.add('notification')
-      if (liveInbox.loading) sawLoadingRef.current.inbox = true
-      else if (sawLoadingRef.current.inbox || liveInbox.data.length > 0 || now - mountTimeRef.current > 1500) {
-        seededSourcesRef.current.add('inbox')
-      }
-      if (ext.loading) sawLoadingRef.current.extraction = true
-      else if (sawLoadingRef.current.extraction || ext.count > 0 || now - mountTimeRef.current > 1500) {
-        seededSourcesRef.current.add('extraction')
-      }
-      if (calSync.loading) sawLoadingRef.current.calsync = true
-      else if (sawLoadingRef.current.calsync || calSync.count > 0 || now - mountTimeRef.current > 1500) {
-        seededSourcesRef.current.add('calsync')
-      }
+      if (liveInbox.hydrated) seededSourcesRef.current.add('inbox')
+      if (ext.hydrated) seededSourcesRef.current.add('extraction')
+      if (calSync.hydrated) seededSourcesRef.current.add('calsync')
       seededSourcesRef.current.add('reminder')
       seededSourcesRef.current.add('local')
     } else {
@@ -247,27 +243,14 @@ export function useReminderCenter(opts: { enabled?: boolean } = {}): ReminderCen
   }, [
     enabled,
     live,
+    readsHydrated,
     items,
     viewedTargets,
     notifState.hydrated,
-    liveInbox.loading,
-    liveInbox.data.length,
-    ext.loading,
-    ext.count,
-    calSync.loading,
-    calSync.count,
+    liveInbox.hydrated,
+    ext.hydrated,
+    calSync.hydrated,
   ])
-
-  // Fallback: if live stores were already settled before mount, ensure sources are marked seeded shortly after mount.
-  useEffect(() => {
-    if (!enabled || !live) return
-    const timer = window.setTimeout(() => {
-      if (!liveInbox.loading) seededSourcesRef.current.add('inbox')
-      if (!ext.loading) seededSourcesRef.current.add('extraction')
-      if (!calSync.loading) seededSourcesRef.current.add('calsync')
-    }, 1500)
-    return () => window.clearTimeout(timer)
-  }, [enabled, live, liveInbox.loading, ext.loading, calSync.loading])
 
   // Keep arrivalBanner synced if any item inside it gets resolved or marked read elsewhere.
   useEffect(() => {

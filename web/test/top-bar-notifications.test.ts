@@ -1,8 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
-import { fileURLToPath } from 'node:url'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { build } from 'esbuild'
 import {
+  ANNOUNCED_KEEP_MS,
   buildDemoReminderFeed,
   buildLiveReminderFeed,
   categoryOfNotification,
@@ -17,12 +20,38 @@ import {
   notificationTargetHash,
   parseHashTarget,
   pruneTimestampMap,
+  READ_RECEIPT_KEEP_MS,
   resolveDesktopArrivalCoordination,
   resolveNotificationTarget,
   type ReminderFeedItem,
   type ReminderSource,
 } from '../src/features/notifications/reminderCenterModel.ts'
 import type { TFn } from '../src/lib/i18n.tsx'
+
+const here = dirname(fileURLToPath(import.meta.url))
+const webDir = resolve(here, '..')
+const cacheRoot = join(webDir, 'node_modules', '.cache', 'top-bar-notif-test')
+const loadTs = async <T = Record<string, any>>(rel: string): Promise<T> => {
+  const entry = resolve(here, rel)
+  mkdirSync(cacheRoot, { recursive: true })
+  const tmpDir = mkdtempSync(join(cacheRoot, 'mod-'))
+  const outFile = join(tmpDir, 'bundle.mjs')
+  try {
+    await build({
+      entryPoints: [entry],
+      outfile: outFile,
+      bundle: true,
+      format: 'esm',
+      platform: 'node',
+      external: ['react', 'react-dom', 'react-dom/*', 'lucide-react', 'zustand', 'zod', 'qrcode'],
+      logLevel: 'silent',
+      define: { 'import.meta.env': '{}' },
+    })
+    return await import(`${pathToFileURL(outFile).href}?t=${Date.now()}_${Math.random()}`) as T
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true })
+  }
+}
 
 const t: TFn = (key, vars) => {
   if (!vars) return key
@@ -566,4 +595,188 @@ test('resolveDesktopArrivalCoordination keeps top-right bell active on Desktop w
   const shellSrc = readFileSync(fileURLToPath(new URL('../src/shell/Shell.tsx', import.meta.url)), 'utf8')
   assert.doesNotMatch(shellSrc, /showNotifications=\{!isDesktopApp\}/, 'Desktop Shell must render the top-right notification bell')
   assert.match(shellSrc, /<TopBarNotifications[\s\S]*?suppressArrival=\{suppressArrival\}/, 'TopStrip must render TopBarNotifications with coordinated suppressArrival')
+})
+
+test('Regression: >7-day-old read receipts and announced banners never resurrect as unread or re-pop', () => {
+  const day = 24 * 60 * 60 * 1000
+  const now = Date.parse('2026-12-14T08:00:00Z')
+
+  // 1. Server-authoritative read receipts older than 7d (even 250d+) are NEVER dropped by client mergeReadMaps.
+  const merged = mergeReadMaps(
+    {
+      'inbox:local:10d': now - 10 * day,
+      'inbox:local:stale': now - (READ_RECEIPT_KEEP_MS + day),
+    },
+    {
+      'inbox:srv:14d': now - 14 * day,
+      'ext:prop:srv_250d': now - 250 * day,
+    },
+    now,
+  )
+  assert.equal(merged['inbox:local:10d'], now - 10 * day, '10-day local receipt must survive')
+  assert.equal(merged['inbox:local:stale'], undefined, 'unpinned >180d local receipt still prunes')
+  assert.equal(merged['inbox:srv:14d'], now - 14 * day, '14-day server receipt must survive')
+  assert.equal(merged['ext:prop:srv_250d'], now - 250 * day, '250-day server receipt for active pending item must survive')
+
+  // 2. pruneTimestampMap pins active keys immune to both age and max cap.
+  const prunedPinned = pruneTimestampMap(
+    {
+      pinned_old: now - 120 * day,
+      recent_1: now - 1_000,
+      recent_2: now - 2_000,
+    },
+    now,
+    7 * day,
+    2,
+    new Set(['pinned_old']),
+  )
+  assert.deepEqual(Object.keys(prunedPinned), ['pinned_old', 'recent_1'])
+
+  // 3. computeArrivalBatch NEVER re-pops an already-announced item even if knownIds resets while source is seeded,
+  //    and pins active feed items in announcedMap past ANNOUNCED_KEEP_MS.
+  const oldUnread: ReminderFeedItem = {
+    id: 'ext:prop:p_old',
+    source: 'extraction',
+    category: 'proposal',
+    title: '十天前的提案',
+    body: '早已提示过',
+    createdAt: now - 40 * day,
+    urgent: false,
+    read: false,
+    target: { page: 'inbox', param: 'p_old' },
+  }
+  const brandNew: ReminderFeedItem = {
+    id: 'ext:prop:p_new',
+    source: 'extraction',
+    category: 'proposal',
+    title: '新提案',
+    body: '刚刚到达',
+    createdAt: now - 1_000,
+    urgent: false,
+    read: false,
+    target: { page: 'inbox', param: 'p_new' },
+  }
+  const batch = computeArrivalBatch({
+    items: [brandNew, oldUnread],
+    knownIds: new Set(), // simulate transient reset
+    announcedMap: {
+      'ext:prop:p_old': now - (ANNOUNCED_KEEP_MS + 5 * day),
+      'ext:prop:vanished_old': now - (ANNOUNCED_KEEP_MS + 5 * day),
+    },
+    seededSources: new Set<ReminderSource>(['extraction']),
+    now,
+    mountTime: now - 60_000,
+  })
+  assert.deepEqual(batch.arrivals.map((x) => x.id), ['ext:prop:p_new'], 'already-announced old item must NOT re-pop')
+  assert.ok(batch.nextAnnouncedMap['ext:prop:p_old'] !== undefined, 'active old item stays pinned in announcedMap')
+  assert.equal(batch.nextAnnouncedMap['ext:prop:vanished_old'], undefined, 'vanished >30d entry is pruned')
+})
+
+test('Regression: pendingNotifyPlan pins active & unloaded-store keys and suppresses stale initial OS popups', async () => {
+  const PN = await loadTs('../src/lib/pendingNotifyPlan.ts')
+  const day = 24 * 60 * 60 * 1000
+  const now = Date.parse('2026-12-14T08:00:00Z')
+
+  // 1. pruneSeen preserves activeKeys even when >7 days old and past max cap, while dropping resolved >7d entries.
+  const active = new Set(['ses_1:req_old', 'ext:prop:p_old'])
+  const seen = {
+    'ses_1:req_old': now - 12 * day,
+    'ext:prop:p_old': now - 20 * day,
+    'ses_gone:req_gone': now - 12 * day,
+    'ses_recent:req_1': now - 1_000,
+  }
+  const pruned = PN.pruneSeen(seen, now, 7 * day, 3, active)
+  assert.ok(pruned['ses_1:req_old'] !== undefined, 'active pending inbox item >7d must stay in seen')
+  assert.ok(pruned['ext:prop:p_old'] !== undefined, 'active pending proposal >7d must stay in seen')
+  assert.ok(pruned['ses_recent:req_1'] !== undefined)
+  assert.equal(pruned['ses_gone:req_gone'], undefined, 'resolved >7d item should be pruned')
+
+  // 2. pruneSeenSafely never prunes keys belonging to stores that have not yet finished loading cleanly.
+  const safePruned = PN.pruneSeenSafely(
+    {
+      'ses_1:req_old': now - 10 * day,
+      'ext:prop:p_unloaded': now - 10 * day,
+      'calsync:cf_unloaded': now - 10 * day,
+      'ses_2:req_resolved': now - 10 * day,
+    },
+    now,
+    {
+      inboxLoaded: true,
+      extLoaded: false,
+      calSyncLoaded: false,
+      activeKeys: new Set(['ses_1:req_old']),
+    },
+  )
+  assert.ok(safePruned['ses_1:req_old'] !== undefined, 'active loaded inbox key preserved')
+  assert.ok(safePruned['ext:prop:p_unloaded'] !== undefined, 'unloaded extraction key must NOT be pruned prematurely')
+  assert.ok(safePruned['calsync:cf_unloaded'] !== undefined, 'unloaded calsync key must NOT be pruned prematurely')
+  assert.equal(safePruned['ses_2:req_resolved'], undefined, 'resolved key from loaded inbox store is pruned')
+
+  // 3. collectActivePendingSeenKeys captures inbox, proposals, acceptances+latest reply, todo candidates, confirmations, calsync.
+  const activeKeys: Set<string> = PN.collectActivePendingSeenKeys({
+    inbox: [{ sessionId: 's1', agentId: 'claude', requestId: 'r1', kind: 'approval', askedAt: now - 10 * day }],
+    extraction: {
+      proposals: [{ id: 'p1', title: 'P', goal: '', doneWhen: [], target: { mode: 'new' }, message: '', sideEffects: [], risk: 'low', contentHash: 'h', status: 'pending', createdAt: now - 10 * day, updatedAt: now - 10 * day }],
+      acceptances: [{ id: 'a1', status: 'pending', title: 'A', replies: [{ id: 'rep1', by: 'agent', text: 'hi', createdAt: now - 10 * day }], createdAt: now - 10 * day, updatedAt: now - 10 * day }],
+      candidates: [{ id: 'c1', sourceId: 'src', kind: 'todo', title: 'T', confidence: 0.9, evidence: [], payload: {}, status: 'pending', createdAt: now - 10 * day }],
+      confirmations: [{ id: 'cf1', sessionId: 's1', action: 'agent_stop', reason: '', dropQueue: false, requestedBy: 'chief', status: 'pending', createdAt: now - 10 * day, sessionTitle: 'S', agentId: 'claude', privacy: 'normal' }],
+    },
+    calendarConflicts: [{ id: 'cal1' }],
+  })
+  for (const k of ['s1:r1', 'ext:prop:p1', 'ext:acc:a1', 'ext:acc:a1:rep:rep1', 'ext:cand:c1', 'ext:conf:cf1', 'calsync:cal1']) {
+    assert.equal(activeKeys.has(k), true, `expected active key ${k}`)
+  }
+
+  // 4. isStaleForInitialNotify suppresses multi-day items on initial hydration, but allows live post-hydration items.
+  assert.equal(PN.isStaleForInitialNotify(now - 5 * day, now, { initialHydration: true, seenWasEmpty: false }), true)
+  assert.equal(PN.isStaleForInitialNotify(now - 30 * 60_000, now, { initialHydration: true, seenWasEmpty: false }), false)
+  assert.equal(PN.isStaleForInitialNotify(now - 30 * 60_000, now, { initialHydration: true, seenWasEmpty: true }), true)
+  assert.equal(PN.isStaleForInitialNotify(now - 30_000, now, { initialHydration: true, seenWasEmpty: true }), false)
+  assert.equal(PN.isStaleForInitialNotify(now - 5 * day, now, { initialHydration: false, seenWasEmpty: false }), false)
+})
+
+test('Regression: notificationsPush pins active unread IDs across 7-day boundary and absorbs stale rows on cold boot', async () => {
+  const NP = await loadTs('../src/lib/notificationsPush.ts')
+  const day = 24 * 60 * 60 * 1000
+  const now = Date.parse('2026-12-14T08:00:00Z')
+
+  const oldUnread = { id: 100, kind: 'notice', title: '8天前通知', body: '旧内容', createdAt: now - 8 * day, readAt: null }
+  const freshUnread = { id: 101, kind: 'notice', title: '新通知', body: '刚到达', createdAt: now - 15_000, readAt: null }
+  const readOld = { id: 99, kind: 'notice', title: '已读旧通知', body: '已读', createdAt: now - 10 * day, readAt: now - 9 * day }
+
+  // 1. After 8 days, tick 1 MUST NOT prune active unread id=100 from `seen` (otherwise tick 2 30s later re-pops it!).
+  const tick1 = NP.planPushTick(
+    { '100': now - 8 * day, '99': now - 10 * day },
+    [oldUnread, readOld],
+    { now, foreground: true, notifyWhenForeground: true },
+  )
+  assert.deepEqual(tick1.notify, [], 'already-seen old unread does not re-pop on tick 1')
+  assert.ok(tick1.seen['100'] !== undefined, 'active unread id=100 must remain pinned in seen past 7 days')
+  assert.equal(tick1.seen['99'], undefined, 'already-read >7d id=99 can be pruned cleanly')
+
+  const tick2 = NP.planPushTick(
+    tick1.seen,
+    [oldUnread, readOld],
+    { now: now + 30_000, foreground: true, notifyWhenForeground: true },
+  )
+  assert.deepEqual(tick2.notify, [], 'tick 2 (30s later) must NOT re-pop id=100')
+
+  // 2. Initial hydration with stale multi-day unread items absorbs them silently into `seen` without blasting OS toasts.
+  const boot = NP.planPushTick(
+    {},
+    [freshUnread, oldUnread],
+    { now, foreground: true, notifyWhenForeground: true, initialHydration: true, seenWasEmpty: true },
+  )
+  assert.deepEqual(boot.notify.map((x: { id: number }) => x.id), [101], 'only fresh notification pops on cold boot')
+  assert.ok(boot.seen['100'] !== undefined, 'stale old unread is recorded in seen so it never pops on tick 2')
+  assert.ok(boot.seen['101'] !== undefined)
+
+  // 3. Regression source guards: useReminderCenter & pendingNotify wait for real hydration (no 1500ms timer, no seeding on 502).
+  const centerSrc = readFileSync(fileURLToPath(new URL('../src/features/notifications/useReminderCenter.ts', import.meta.url)), 'utf8')
+  assert.match(centerSrc, /if\s*\(live\s*&&\s*!readsHydrated\)\s*return/, 'useReminderCenter must wait for readsHydrated before seeding/popping')
+  assert.doesNotMatch(centerSrc, /now - mountTimeRef\.current > 1500/, 'useReminderCenter must not use time-based seeding fallback')
+
+  const pendingSrc = readFileSync(fileURLToPath(new URL('../src/lib/pendingNotify.ts', import.meta.url)), 'utf8')
+  assert.match(pendingSrc, /readsHydrated/, 'pendingNotify must wait for server reminder reads hydration')
+  assert.match(pendingSrc, /pruneSeenSafely/, 'pendingNotify must prune seen safely across loaded stores')
 })

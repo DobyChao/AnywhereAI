@@ -2167,6 +2167,7 @@ export default {
   "botSettings.model.manualPh": "Leave blank for default ({model}), or enter a model ID",
   "botSettings.model.catalogHint": "Loaded live from the currently bound executor.",
   "botSettings.model.offlineHint": "Could not read the host device catalog right now; you can still enter a model ID or clear to follow default.",
+  "botSettings.model.rescan": "Rescan",
   "botSettings.model.persistHint": "Applied to the current session and persisted across restarts.",
   "botSettings.effort.label": "Reasoning effort",
   "botSettings.effort.followDefault": "Follow default",
