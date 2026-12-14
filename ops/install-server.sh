@@ -40,6 +40,7 @@ STATE_DIR=${AA_STATE_DIR:-/etc/anywhereai}
 DATA_DIR=${AA_DATA_DIR:-/var/lib/anywhereai/data}
 DATA_PARENT=$(dirname "$DATA_DIR")
 VAULT_DIR=${AA_VAULT_DIR:-$DATA_PARENT/vault}
+BACKUP_DIR=${AA_BACKUP_DIR:-$DATA_PARENT/backups}
 RUN_DIR=${AA_RUN_DIR:-/var/lib/anywhereai/run}
 LOG_DIR=${AA_LOG_DIR:-/var/log/anywhereai}
 CHIEF_HOME=${AA_CHIEF_HOME:-/var/lib/anywhereai-chief}
@@ -341,6 +342,7 @@ install_supervisor_scripts() {
     printf 'ROOT=%q\n' "$ROOT"
     printf 'STATE_DIR=%q\n' "$STATE_DIR"
     printf 'DATA_DIR=%q\n' "$DATA_DIR"
+    printf 'BACKUP_DIR=%q\n' "$BACKUP_DIR"
     printf 'VAULT_DIR=%q\n' "$VAULT_DIR"
     printf 'RUN_DIR=%q\n' "$RUN_DIR"
     printf 'LOG_DIR=%q\n' "$LOG_DIR"
@@ -353,7 +355,7 @@ install_supervisor_scripts() {
     cat <<'SUPBIN'
 
 case "$SVC" in
-  core|chief|caddy|ip-renew) ;;
+  core|chief|caddy|ip-renew|upgrader) ;;
   *)
     printf 'unknown service: %s\n' "$SVC" >&2
     exit 2
@@ -361,6 +363,7 @@ case "$SVC" in
 esac
 
 mkdir -p "$RUN_DIR" "$LOG_DIR"
+chmod 0755 "$RUN_DIR" 2>/dev/null || true
 echo "$$" > "$RUN_DIR/$SVC.sup.pid"
 
 STOPPING=0
@@ -475,8 +478,18 @@ while [ "$STOPPING" = 0 ]; do
   case "$SVC" in
     core)
       (
+        export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-2}"
+        export VIPS_CONCURRENCY="${VIPS_CONCURRENCY:-1}"
         load_env_file_safe "$STATE_DIR/core.env"
-        run_as_target "$SERVICE_USER" "$ROOT" "$ROOT/current" 0077 "$NODE_BIN" packages/core/dist/main.js
+        _core_heap_mb=512
+        if [ -r /proc/meminfo ]; then
+          _mem_mb=$(awk '/^MemTotal:/ { printf "%d", $2/1024 }' /proc/meminfo 2>/dev/null || echo 2048)
+          if [ "${_mem_mb:-2048}" -le 2600 ]; then _core_heap_mb=320
+          elif [ "${_mem_mb:-2048}" -le 4600 ]; then _core_heap_mb=512
+          elif [ "${_mem_mb:-2048}" -le 8600 ]; then _core_heap_mb=768
+          else _core_heap_mb=1024; fi
+        fi
+        run_as_target "$SERVICE_USER" "$ROOT" "$ROOT/current" 0077 "$NODE_BIN" "--max-old-space-size=${_core_heap_mb}" packages/core/dist/main.js
       ) &
       CHILD_PID=$!
       echo "$CHILD_PID" > "$RUN_DIR/$SVC.pid"
@@ -491,8 +504,10 @@ while [ "$STOPPING" = 0 ]; do
       ;;
     chief)
       (
+        export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-2}"
+        export VIPS_CONCURRENCY="${VIPS_CONCURRENCY:-1}"
         load_env_file_safe "$STATE_DIR/chief.env"
-        run_as_target "$CHIEF_USER" "$CHIEF_HOME" "$CHIEF_WORKDIR" 0007 "$NODE_BIN" "$CHIEF_ENTRYPOINT"
+        run_as_target "$CHIEF_USER" "$CHIEF_HOME" "$CHIEF_WORKDIR" 0007 "$NODE_BIN" --max-old-space-size=256 "$CHIEF_ENTRYPOINT"
       ) &
       CHILD_PID=$!
       echo "$CHILD_PID" > "$RUN_DIR/$SVC.pid"
@@ -527,6 +542,30 @@ while [ "$STOPPING" = 0 ]; do
         fi
       done
       ;;
+    upgrader)
+      (
+        cd "$ROOT" 2>/dev/null || true
+        umask 0027
+        load_env_file_safe "$STATE_DIR/upgrader.env"
+        exec_in_new_group env \
+          AA_INSTALL_ROOT="$ROOT" \
+          AA_STATE_DIR="$STATE_DIR" \
+          AA_DATA_DIR="$DATA_DIR" \
+          AA_BACKUP_DIR="${BACKUP_DIR:-/var/lib/anywhereai/backups}" \
+          AA_RUN_DIR="$RUN_DIR" \
+          AA_LOG_DIR="$LOG_DIR" \
+          AA_SERVICE_USER="$SERVICE_USER" \
+          "$NODE_BIN" "$ROOT/current/ops/server-upgrader-daemon.mjs"
+      ) &
+      CHILD_PID=$!
+      echo "$CHILD_PID" > "$RUN_DIR/$SVC.pid"
+      wait "$CHILD_PID" || true
+      reap_child_group "$CHILD_PID"
+      rm -f "$RUN_DIR/$SVC.pid"
+      [ "$STOPPING" = 1 ] && break
+      printf '[%s] anywhereai-upgrader exited; restarting in 3s...\n' "$(date -u +%FT%TZ)"
+      interruptible_sleep 3
+      ;;
   esac
 done
 SUPBIN
@@ -547,12 +586,13 @@ SUPBIN
 SUP_BIN="$ROOT/bin/anywhereai-supervise"
 
 mkdir -p "$RUN_DIR" "$LOG_DIR"
+chmod 0755 "$RUN_DIR" 2>/dev/null || true
 
 validate_svc() {
   case "$1" in
-    core|chief|caddy|ip-renew) return 0 ;;
+    core|chief|caddy|ip-renew|upgrader) return 0 ;;
     *)
-      printf 'unknown service: %s (expected core|chief|caddy|ip-renew)\n' "$1" >&2
+      printf 'unknown service: %s (expected core|chief|caddy|ip-renew|upgrader)\n' "$1" >&2
       exit 2
       ;;
   esac
@@ -635,6 +675,7 @@ status_one() {
 
 default_targets() {
   local list=(core)
+  [ -f "$ROOT/current/ops/server-upgrader-daemon.mjs" ] && list+=(upgrader)
   [ -f "$STATE_DIR/chief.env" ] && list+=(chief)
   [ -s /etc/caddy/Caddyfile ] && list+=(caddy)
   [ -x "$ROOT/acme/acme.sh" ] && list+=(ip-renew)
@@ -659,16 +700,20 @@ do_rollback() {
     fi
   else
     local cand=""
-    for cand in $(ls -1r "$ROOT/releases" 2>/dev/null || true); do
-      local full="$ROOT/releases/$cand"
-      [ -d "$full" ] || continue
+    while IFS= read -r full; do
+      [ -n "$full" ] && [ -d "$full" ] || continue
+      cand=$(basename "$full")
+      case "$cand" in
+        staged-*) continue ;;
+      esac
+      [ -f "$full/.staged.json" ] && continue
       local full_real
       full_real=$(readlink -f "$full" 2>/dev/null || printf '%s' "$full")
       if [ "$full_real" != "$cur_real" ]; then
         target_dir="$full"
         break
       fi
-    done
+    done < <(ls -1dt "$ROOT/releases"/* 2>/dev/null || true)
     if [ -z "$target_dir" ]; then
       echo "No previous release available in $ROOT/releases" >&2
       exit 1
@@ -697,7 +742,7 @@ case "$ACTION" in
     ;;
   stop)
     if [ "$TARGET" = "all" ]; then
-      for s in ip-renew caddy chief core; do stop_one "$s"; done
+      for s in ip-renew caddy chief core upgrader; do stop_one "$s"; done
     else
       stop_one "$TARGET"
     fi
@@ -754,7 +799,7 @@ case "$ACTION" in
       bash "$ROOT/current/ops/upgrade-server.sh" "$@"
     ;;
   *)
-    echo "Usage: $0 {start|stop|restart|reload|status|logs|rollback|upgrade} [core|chief|caddy|ip-renew|all|<release>]" >&2
+    echo "Usage: $0 {start|stop|restart|reload|status|logs|rollback|upgrade} [core|chief|caddy|ip-renew|upgrader|all|<release>]" >&2
     exit 2
     ;;
 esac
@@ -1571,12 +1616,29 @@ if [ "$DRY_RUN" = 0 ]; then
   fi
 fi
 
-# ── 5. Start anywhereai-core (systemd OR lightweight container supervisor) ───────────────────────────────────
+# ── 5. Start anywhereai-core & privilege-separated self-upgrader (systemd OR container supervisor) ─────────
+UPGRADER_SOCK_DIR="$RUN_DIR/upgrader"
+if [ "$DRY_RUN" = 0 ]; then
+  install -d -m 0755 "$RUN_DIR"
+  chown root:root "$RUN_DIR" 2>/dev/null || true
+  install -d -m 0750 "$UPGRADER_SOCK_DIR"
+  chown "root:$SERVICE_USER" "$UPGRADER_SOCK_DIR" 2>/dev/null || true
+fi
+
 if [ "$SERVICE_MANAGER" = "systemd" ]; then
   CORE_UNIT=/etc/systemd/system/anywhereai-core.service
+  UPGRADER_UNIT=/etc/systemd/system/anywhereai-upgrader.service
   if [ "$DRY_RUN" = 1 ]; then
-    say "DRY: write and enable $CORE_UNIT"
+    say "DRY: write and enable $CORE_UNIT and $UPGRADER_UNIT"
   else
+    CORE_HEAP_MB=512
+    if [ -r /proc/meminfo ]; then
+      _host_mem_mb=$(awk '/^MemTotal:/ { printf "%d", $2/1024 }' /proc/meminfo 2>/dev/null || echo 2048)
+      if [ "${_host_mem_mb:-2048}" -le 2600 ]; then CORE_HEAP_MB=320
+      elif [ "${_host_mem_mb:-2048}" -le 4600 ]; then CORE_HEAP_MB=512
+      elif [ "${_host_mem_mb:-2048}" -le 8600 ]; then CORE_HEAP_MB=768
+      else CORE_HEAP_MB=1024; fi
+    fi
     cat > "$CORE_UNIT" <<UNIT
 [Unit]
 Description=AnywhereAI core (hub)
@@ -1589,8 +1651,10 @@ User=$SERVICE_USER
 Group=$SERVICE_USER
 SupplementaryGroups=$VAULT_GROUP
 WorkingDirectory=$ROOT/current
+Environment=MALLOC_ARENA_MAX=2
+Environment=VIPS_CONCURRENCY=1
 EnvironmentFile=$ENV_FILE
-ExecStart=$NODE_BIN packages/core/dist/main.js
+ExecStart=$NODE_BIN --max-old-space-size=$CORE_HEAP_MB packages/core/dist/main.js
 Restart=on-failure
 RestartSec=3
 UMask=0077
@@ -1599,7 +1663,7 @@ CapabilityBoundingSet=
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=$DATA_DIR $VAULT_DIR
+ReadWritePaths=$DATA_DIR $VAULT_DIR -$UPGRADER_SOCK_DIR
 InaccessiblePaths=-$STATE_DIR -$CHIEF_HOME -$ROOT/acme
 KillMode=control-group
 TimeoutStopSec=20
@@ -1607,14 +1671,52 @@ TimeoutStopSec=20
 [Install]
 WantedBy=multi-user.target
 UNIT
+    if [ -f "$ROOT/current/ops/server-upgrader-daemon.mjs" ]; then
+      cat > "$UPGRADER_UNIT" <<UNIT
+[Unit]
+Description=AnywhereAI privilege-separated server self-upgrader
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+WorkingDirectory=$ROOT
+Environment=AA_INSTALL_ROOT=$ROOT
+Environment=AA_STATE_DIR=$STATE_DIR
+Environment=AA_DATA_DIR=$DATA_DIR
+Environment=AA_BACKUP_DIR=${BACKUP_DIR:-/var/lib/anywhereai/backups}
+Environment=AA_RUN_DIR=$RUN_DIR
+Environment=AA_LOG_DIR=$LOG_DIR
+Environment=AA_SERVICE_USER=$SERVICE_USER
+EnvironmentFile=-$STATE_DIR/upgrader.env
+ExecStart=$NODE_BIN $ROOT/current/ops/server-upgrader-daemon.mjs
+Restart=always
+RestartSec=3
+KillMode=process
+TimeoutStopSec=180
+PrivateTmp=true
+MemoryHigh=384M
+MemoryMax=768M
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+      svc_restart anywhereai-upgrader
+    fi
     svc_restart anywhereai-core
   fi
 else
   install_supervisor_scripts
   if [ "$DRY_RUN" = 1 ]; then
-    say "DRY: start anywhereai-core via lightweight supervisor ($ROOT/bin/anywhereai-ctl restart core)"
+    say "DRY: start anywhereai-core and anywhereai-upgrader via lightweight supervisor ($ROOT/bin/anywhereai-ctl restart core)"
   else
     say "starting anywhereai-core via lightweight supervisor (container=$CONTAINER_TYPE, no systemd)..."
+    if [ -f "$ROOT/current/ops/server-upgrader-daemon.mjs" ]; then
+      svc_restart anywhereai-upgrader || true
+    fi
     svc_restart anywhereai-core
   fi
 fi
@@ -1944,8 +2046,10 @@ User=$CHIEF_USER
 Group=$CHIEF_GROUP
 SupplementaryGroups=$VAULT_GROUP
 WorkingDirectory=$CHIEF_WORKDIR
+Environment=MALLOC_ARENA_MAX=2
+Environment=VIPS_CONCURRENCY=1
 EnvironmentFile=$CHIEF_ENV
-ExecStart=$NODE_BIN $CHIEF_ENTRYPOINT
+ExecStart=$NODE_BIN --max-old-space-size=256 $CHIEF_ENTRYPOINT
 Restart=always
 RestartSec=5
 KillMode=control-group
@@ -1956,7 +2060,7 @@ PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
 ReadWritePaths=$CHIEF_HOME $VAULT_DIR
-InaccessiblePaths=-$STATE_DIR ${CHIEF_INACCESSIBLE_DATA:+$CHIEF_INACCESSIBLE_DATA }-$ROOT/acme -$LOG_DIR
+InaccessiblePaths=-$STATE_DIR ${CHIEF_INACCESSIBLE_DATA:+$CHIEF_INACCESSIBLE_DATA }-$ROOT/acme -$LOG_DIR -$UPGRADER_SOCK_DIR
 UMask=0007
 
 [Install]
@@ -2766,7 +2870,7 @@ function postJson(port, path, body, bearer) {
       code: r.pairingCode,
       deviceName: label,
       platform: "web",
-      appVersion: "0.1.5",
+      appVersion: "0.1.6",
     });
     if (!joined.deviceToken) throw new Error("Server returned empty clientToken");
     out.clientToken = joined.deviceToken;

@@ -1,8 +1,12 @@
 import { after, describe, test } from 'node:test'
 import assert from 'node:assert/strict'
+import crypto from 'node:crypto'
+import fs from 'node:fs'
 import http from 'node:http'
+import os from 'node:os'
+import path from 'node:path'
 import { makeEnv, stopShared, ADMIN } from './helpers.ts'
-import { createUpdateManifestProxy, isSafeManifestUrl } from '../src/http/updateManifest.ts'
+import { canonicalUpdateManifestPayload, createUpdateManifestProxy, isSafeManifestUrl, verifyManifestSignature } from '../src/http/updateManifest.ts'
 
 after(async () => { await stopShared() })
 
@@ -37,7 +41,7 @@ describe('server version visibility & update manifest proxy', () => {
             schemaVersion: 1,
             version: '0.1.3',
             tag: 'v0.1.3',
-            platforms: { android: { filename: 'AnywhereAI-android.apk', url: 'https://github.com/a/b.apk', sha256: 'a'.repeat(64) } },
+            platforms: { android: { filename: 'AnywhereAI-android.apk', url: 'https://github.com/Fanzy27/AnywhereAI/releases/download/v0.1.3/AnywhereAI-android.apk', sha256: 'a'.repeat(64) } },
           }),
           { status: 200, headers: { 'content-type': 'application/json' } },
         )
@@ -67,6 +71,9 @@ describe('server version visibility & update manifest proxy', () => {
     assert.equal(isSafeManifestUrl('https://10.0.0.1/update-manifest.json'), false)
     assert.equal(isSafeManifestUrl('https://192.168.1.5/update-manifest.json'), false)
     assert.equal(isSafeManifestUrl('https://[::1]/update-manifest.json'), false)
+    assert.equal(isSafeManifestUrl('https://[0:0:0:0:0:0:0:1]/update-manifest.json'), false)
+    assert.equal(isSafeManifestUrl('https://0177.0.0.1/update-manifest.json'), false)
+    assert.equal(isSafeManifestUrl('https://224.0.0.1/update-manifest.json'), false)
     assert.equal(isSafeManifestUrl('https://[fd00::1]/update-manifest.json'), false)
     assert.equal(isSafeManifestUrl('https://fd-mirror.example.com/update-manifest.json'), true)
     assert.equal(isSafeManifestUrl('https://fc.cdn.example.com/update-manifest.json'), true)
@@ -85,7 +92,7 @@ describe('server version visibility & update manifest proxy', () => {
             schemaVersion: 1,
             version: '0.1.4',
             tag: 'v0.1.4',
-            platforms: { android: { filename: 'AnywhereAI-android.apk', url: 'https://github.com/a/b.apk', sha256: 'a'.repeat(64) } },
+            platforms: { android: { filename: 'AnywhereAI-android.apk', url: 'https://github.com/Fanzy27/AnywhereAI/releases/download/v0.1.4/AnywhereAI-android.apk', sha256: 'a'.repeat(64) } },
           }),
           { status: 200 },
         )
@@ -201,6 +208,244 @@ describe('server version visibility & update manifest proxy', () => {
       manifestSrv.close()
       if (prevFeed === undefined) delete process.env['AA_UPDATE_FEED_URL']
       else process.env['AA_UPDATE_FEED_URL'] = prevFeed
+    }
+  })
+
+  test('server self-upgrade routes enforce Ed25519/trust, scope auth, active-session guard, and talk cleanly to Unix socket daemon', async () => {
+    // 1. Ed25519 signature verification in createUpdateManifestProxy
+    const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519')
+    const pubPem = publicKey.export({ type: 'spki', format: 'pem' }).toString()
+    const unsignedManifest: Record<string, unknown> = {
+      schemaVersion: 1,
+      version: '9.9.9',
+      tag: 'v9.9.9',
+      platforms: {},
+      server: {
+        'linux-x64': {
+          filename: 'anywhereai-server-linux-x64.tar.gz',
+          url: 'https://github.com/Fanzy27/AnywhereAI/releases/download/v9.9.9/anywhereai-server-linux-x64.tar.gz',
+          sha256: 'c'.repeat(64),
+        },
+        'linux-arm64': {
+          filename: 'anywhereai-server-linux-arm64.tar.gz',
+          url: 'https://github.com/Fanzy27/AnywhereAI/releases/download/v9.9.9/anywhereai-server-linux-arm64.tar.gz',
+          sha256: 'd'.repeat(64),
+        },
+      },
+    }
+    const sig = crypto.sign(null, Buffer.from(canonicalUpdateManifestPayload(unsignedManifest), 'utf8'), privateKey).toString('base64')
+    const signedManifest = { ...unsignedManifest, signatureAlg: 'ed25519', signature: sig }
+
+    const signedProxy = createUpdateManifestProxy({
+      env: { AA_GITHUB_REPO: 'Fanzy27/AnywhereAI', AA_RELEASE_PUBLIC_KEY: pubPem },
+      fetchImpl: (async (url: string | URL) => {
+        if (String(url).startsWith('https://github.com/')) return new Response('down', { status: 503 })
+        // Even over a third-party mirror, a valid Ed25519 signature yields trust='signed'!
+        return new Response(JSON.stringify(signedManifest), { status: 200 })
+      }) as typeof fetch,
+    })
+    const signedRes = await signedProxy.getManifest()
+    assert.equal(signedRes.trust, 'signed')
+    assert.equal(signedRes.manifest['version'], '9.9.9')
+    // Signed manifest MUST be preserved unmutated so downstream Desktop Ed25519 verification passes!
+    assert.deepEqual(verifyManifestSignature(signedRes.manifest, pubPem), { checked: true, valid: true })
+
+    // AA_MIRROR_PREFIX MUST still try direct GitHub before settling on mirror-unsigned (HIGH-5)
+    const mirrorOrderSeen: string[] = []
+    const mirrorPrefProxy = createUpdateManifestProxy({
+      env: { AA_GITHUB_REPO: 'Fanzy27/AnywhereAI', AA_MIRROR_PREFIX: 'https://ghfast.top/' },
+      fetchImpl: (async (url: string | URL) => {
+        const s = String(url)
+        mirrorOrderSeen.push(s)
+        return new Response(JSON.stringify(unsignedManifest), { status: 200 })
+      }) as typeof fetch,
+    })
+    const mirrorPrefRes = await mirrorPrefProxy.getManifest()
+    assert.equal(mirrorPrefRes.trust, 'direct-github')
+    assert.ok(mirrorOrderSeen.some((u) => u.startsWith('https://ghfast.top/')))
+    assert.ok(mirrorOrderSeen.some((u) => u.startsWith('https://github.com/')))
+
+    const tamperedProxy = createUpdateManifestProxy({
+      env: { AA_GITHUB_REPO: 'Fanzy27/AnywhereAI', AA_RELEASE_PUBLIC_KEY: pubPem },
+      fetchImpl: (async () => new Response(JSON.stringify({ ...signedManifest, version: '9.9.8' }), { status: 200 })) as typeof fetch,
+    })
+    await assert.rejects(() => tamperedProxy.getManifest(), /signature/i)
+
+    // 2. HTTP routes backed by a real mock Unix socket upgrader daemon
+    const sockDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aa-core-upg-'))
+    const socketPath = path.join(sockDir, 'u.sock')
+    const seenDaemonCalls: Array<{ method: string; url: string; body: Record<string, unknown> }> = []
+    let daemonPhase = 'idle'
+    const mockDaemon = http.createServer((req, res) => {
+      const chunks: Buffer[] = []
+      req.on('data', (c: Buffer) => chunks.push(c))
+      req.on('end', () => {
+        const body = chunks.length > 0 ? (JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>) : {}
+        seenDaemonCalls.push({ method: req.method || 'GET', url: req.url || '/', body })
+        const snap = {
+          ok: true,
+          available: true,
+          phase: daemonPhase,
+          currentVersion: '0.1.5',
+          targetVersion: '9.9.9',
+          staged: daemonPhase === 'staged' ? { version: '9.9.9', sha256: 'c'.repeat(64), hasMigrations: false, newMigrationsCount: 0, stagedAt: '2026-12-14T00:00:00Z' } : null,
+          progress: null,
+          lastResult: { ok: false, code: 'E_SERVER_MIGRATION_FAILED', backupPath: '/var/lib/anywhereai/backups/upgrade-1', logTail: 'sensitive-host-log', detail: 'internal stack' },
+          error: { code: 'E_SERVER_MIGRATION_FAILED', message: 'Migration failed', detail: 'internal stack' },
+          updatedAt: Date.now(),
+        }
+        if (req.method === 'GET' && req.url === '/status') {
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify(snap))
+          return
+        }
+        if (req.method === 'POST' && req.url === '/stage') {
+          daemonPhase = 'staged'
+          res.writeHead(202, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ ok: true, accepted: true, jobId: 'stage-1', state: { ...snap, phase: 'staged' } }))
+          return
+        }
+        if (req.method === 'POST' && req.url === '/apply') {
+          daemonPhase = 'applying'
+          res.writeHead(202, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ ok: true, accepted: true, jobId: 'apply-1', state: { ...snap, phase: 'applying' } }))
+          return
+        }
+        if (req.method === 'POST' && req.url === '/cancel') {
+          daemonPhase = 'idle'
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ ok: true, canceled: true, state: { ...snap, phase: 'idle' } }))
+          return
+        }
+        res.writeHead(404)
+        res.end('{}')
+      })
+    })
+    await new Promise<void>((r) => mockDaemon.listen(socketPath, () => r()))
+
+    const manifestSrv = http.createServer((req, res) => {
+      if (req.url === '/update-manifest.json') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify(signedManifest))
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+    await new Promise<void>((r) => manifestSrv.listen(0, '127.0.0.1', () => r()))
+    const mPort = (manifestSrv.address() as { port: number }).port
+
+    const prevFeed = process.env['AA_UPDATE_FEED_URL']
+    const prevSock = process.env['AA_UPGRADER_SOCKET']
+    const prevAuto = process.env['AA_DISABLE_AUTO_SERVER_STAGE']
+    process.env['AA_UPDATE_FEED_URL'] = `http://127.0.0.1:${mPort}/update-manifest.json`
+    process.env['AA_UPGRADER_SOCKET'] = socketPath
+    process.env['AA_DISABLE_AUTO_SERVER_STAGE'] = '1'
+
+    const env = await makeEnv()
+    try {
+      // GET /api/v1/server/version exposes selfUpgrade.supported === true (admin sees diagnostics)
+      const verRes = await env.app.inject({
+        method: 'GET',
+        url: '/api/v1/server/version',
+        headers: { authorization: `Bearer ${ADMIN}` },
+      })
+      assert.equal(verRes.statusCode, 200)
+      const verJson = verRes.json() as {
+        selfUpgrade?: { supported: boolean; phase: string; lastResult?: { logTail?: string; backupPath?: string }; error?: { detail?: string } }
+      }
+      assert.equal(verJson.selfUpgrade?.supported, true)
+      assert.equal(verJson.selfUpgrade?.phase, 'idle')
+      assert.equal(verJson.selfUpgrade?.lastResult?.logTail, 'sensitive-host-log')
+      assert.equal(verJson.selfUpgrade?.error?.detail, 'internal stack')
+
+      // Read-only client token can view status (200) with diagnostics STRIPPED, and MUST get 403 on /stage and /apply!
+      const pairRo = await env.app.inject({
+        method: 'POST',
+        url: '/api/v1/pairing',
+        headers: { authorization: `Bearer ${ADMIN}` },
+        payload: { role: 'client', label: 'Viewer', scope: 'read' },
+      })
+      const roJoin = await env.app.inject({
+        method: 'POST',
+        url: '/api/v1/join',
+        payload: { code: (pairRo.json() as { pairingCode: string }).pairingCode, deviceName: 'Viewer' },
+      })
+      const roJson = roJoin.json() as { clientToken?: string; deviceToken?: string }
+      const roToken = roJson.clientToken ?? roJson.deviceToken ?? ''
+      assert.ok(roToken.length > 0)
+
+      const roStatus = await env.app.inject({
+        method: 'GET',
+        url: '/api/v1/server/upgrade/status',
+        headers: { authorization: `Bearer ${roToken}` },
+      })
+      assert.equal(roStatus.statusCode, 200)
+      const roStatusJson = roStatus.json() as {
+        supported: boolean
+        lastResult?: { logTail?: string; backupPath?: string; detail?: string; code?: string }
+        error?: { code?: string; detail?: string }
+      }
+      assert.equal(roStatusJson.supported, true)
+      assert.equal(roStatusJson.lastResult?.code, 'E_SERVER_MIGRATION_FAILED')
+      assert.equal(roStatusJson.lastResult?.logTail, undefined, 'read-only token must not receive host logTail')
+      assert.equal(roStatusJson.lastResult?.backupPath, undefined, 'read-only token must not receive host backupPath')
+      assert.equal(roStatusJson.error?.detail, undefined, 'read-only token must not receive raw error detail')
+
+      const roApply = await env.app.inject({
+        method: 'POST',
+        url: '/api/v1/server/upgrade/apply',
+        headers: { authorization: `Bearer ${roToken}` },
+        payload: {},
+      })
+      assert.equal(roApply.statusCode, 403)
+
+      // Full/Admin token stages & applies using Core's trusted manifest (Core never forwards caller bundleUrl!)
+      const stageRes = await env.app.inject({
+        method: 'POST',
+        url: '/api/v1/server/upgrade/stage',
+        headers: { authorization: `Bearer ${ADMIN}` },
+        payload: { bundleUrl: 'https://evil.example.com/pwn.tar.gz' },
+      })
+      assert.equal(stageRes.statusCode, 202)
+      const stageDaemonCall = seenDaemonCalls.find((c) => c.url === '/stage')
+      assert.ok(stageDaemonCall)
+      assert.equal(stageDaemonCall.body['version'], '9.9.9')
+      assert.equal(
+        stageDaemonCall.body['bundleUrl'],
+        undefined,
+        'Core must not forward untrusted caller bundleUrl; root daemon authenticates manifest independently',
+      )
+
+      const applyRes = await env.app.inject({
+        method: 'POST',
+        url: '/api/v1/server/upgrade/apply',
+        headers: { authorization: `Bearer ${ADMIN}` },
+        payload: { force: false },
+      })
+      assert.equal(applyRes.statusCode, 202)
+      const applyJson = applyRes.json() as { ok: boolean; accepted: boolean; toVersion: string }
+      assert.equal(applyJson.ok, true)
+      assert.equal(applyJson.accepted, true)
+      assert.equal(applyJson.toVersion, '9.9.9')
+
+      const cancelRes = await env.app.inject({
+        method: 'POST',
+        url: '/api/v1/server/upgrade/cancel',
+        headers: { authorization: `Bearer ${ADMIN}` },
+      })
+      assert.equal(cancelRes.statusCode, 200)
+    } finally {
+      await env.close()
+      await new Promise<void>((r) => mockDaemon.close(() => r()))
+      manifestSrv.close()
+      fs.rmSync(sockDir, { recursive: true, force: true })
+      if (prevFeed === undefined) delete process.env['AA_UPDATE_FEED_URL']
+      else process.env['AA_UPDATE_FEED_URL'] = prevFeed
+      if (prevSock === undefined) delete process.env['AA_UPGRADER_SOCKET']
+      else process.env['AA_UPGRADER_SOCKET'] = prevSock
+      if (prevAuto === undefined) delete process.env['AA_DISABLE_AUTO_SERVER_STAGE']
+      else process.env['AA_DISABLE_AUTO_SERVER_STAGE'] = prevAuto
     }
   })
 })

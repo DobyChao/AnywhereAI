@@ -1,0 +1,30 @@
+[Unit]
+Description=AnywhereAI privilege-separated server self-upgrader
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+WorkingDirectory=/opt/anywhereai
+Environment=AA_INSTALL_ROOT=/opt/anywhereai
+Environment=AA_STATE_DIR=/etc/anywhereai
+Environment=AA_DATA_DIR=/var/lib/anywhereai/data
+Environment=AA_BACKUP_DIR=/var/lib/anywhereai/backups
+Environment=AA_RUN_DIR=/var/lib/anywhereai/run
+Environment=AA_LOG_DIR=/var/log/anywhereai
+Environment=AA_SERVICE_USER=anywhereai
+EnvironmentFile=-/etc/anywhereai/upgrader.env
+ExecStart=/opt/anywhereai/runtime/current-bin/node /opt/anywhereai/current/ops/server-upgrader-daemon.mjs
+Restart=always
+RestartSec=3
+KillMode=process
+TimeoutStopSec=180
+PrivateTmp=true
+MemoryHigh=384M
+MemoryMax=768M
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target

@@ -10,8 +10,10 @@ Group=anywhereai-chief
 SupplementaryGroups=anywhereai-vault
 WorkingDirectory=/opt/anywhereai/chief/current
 Environment=AA_VAULT=/var/lib/anywhereai/vault
+Environment=MALLOC_ARENA_MAX=2
+Environment=VIPS_CONCURRENCY=1
 EnvironmentFile=/etc/anywhereai/chief.env
-ExecStart=/opt/anywhereai/runtime/current-bin/node runtime/device.mjs
+ExecStart=/opt/anywhereai/runtime/current-bin/node --max-old-space-size=256 runtime/device.mjs
 Restart=always
 RestartSec=5
 KillMode=control-group
@@ -22,7 +24,7 @@ PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
 ReadWritePaths=/var/lib/anywhereai-chief /var/lib/anywhereai/vault
-InaccessiblePaths=-/etc/anywhereai -/var/lib/anywhereai/data -/opt/anywhereai/acme -/var/log/anywhereai
+InaccessiblePaths=-/etc/anywhereai -/var/lib/anywhereai/data -/opt/anywhereai/acme -/var/log/anywhereai -/var/lib/anywhereai/run/upgrader
 # PLAYWRIGHT_BROWSERS_PATH is supplied via /etc/anywhereai/chief.env; allow headroom for headless Chromium
 # and server-hosted CLI/ACP agents (agy / claude / codex) scanned under /usr/local/bin or $AA_HOME/home.
 # Optional /etc/anywhereai/chief.env overrides: AA_CLI_HOME (default /var/lib/anywhereai-chief/home), AA_CLI_PATH.

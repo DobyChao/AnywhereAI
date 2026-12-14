@@ -29,6 +29,8 @@ SERVICE_CTL_HOOK=${AA_SERVICE_CTL_HOOK:-}
 BUNDLE=""
 EXPECTED_SHA256=""
 TARGET_VERSION=""
+STAGED_DIR=""
+STAGE_ONLY=0
 FORCE=0
 DRY_RUN=0
 PRINT_JSON=1
@@ -46,6 +48,8 @@ while [ $# -gt 0 ]; do
     --backup-dir) BACKUP_ROOT=${2:?}; shift 2 ;;
     --log-dir) LOG_DIR=${2:?}; shift 2 ;;
     --health-timeout) HEALTH_TIMEOUT_SECONDS=${2:?}; shift 2 ;;
+    --stage-only) STAGE_ONLY=1; shift ;;
+    --staged-dir) STAGED_DIR=${2:?}; shift 2 ;;
     --force) FORCE=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     --print-json) PRINT_JSON=1; shift ;;
@@ -141,9 +145,58 @@ svc_is_active() {
   elif [ "$SERVICE_MANAGER" = "systemd" ]; then
     systemctl is-active --quiet "anywhereai-$svc" 2>/dev/null
   else
+    local childf="$RUN_DIR/$svc.pid"
+    if [ -s "$childf" ]; then
+      kill -0 "$(cat "$childf" 2>/dev/null)" 2>/dev/null
+      return $?
+    fi
     local pidf="$RUN_DIR/$svc.sup.pid"
     [ -s "$pidf" ] && kill -0 "$(cat "$pidf" 2>/dev/null)" 2>/dev/null
   fi
+}
+
+is_valid_semver() {
+  printf '%s' "${1:-}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
+}
+
+wait_embedded_pg_stop() {
+  if [ "$DB_MODE" = "embedded" ]; then
+    local pidfile="$DATA_DIR/pg/data/postmaster.pid"
+    if [ -f "$pidfile" ]; then
+      local pg_pid
+      pg_pid=$(head -n 1 "$pidfile" 2>/dev/null | tr -d '[:space:]' || true)
+      if [ -n "$pg_pid" ] && kill -0 "$pg_pid" 2>/dev/null; then
+        kill -INT "$pg_pid" 2>/dev/null || true
+        local w=0
+        while [ "$w" -lt 100 ] && kill -0 "$pg_pid" 2>/dev/null; do
+          sleep 0.1
+          w=$((w + 1))
+        done
+      fi
+    fi
+  fi
+}
+
+patch_unit_key_token() {
+  local unit_file=$1 key=$2 token=$3
+  [ -f "$unit_file" ] || return 1
+  if grep -Fq -- "$token" "$unit_file" 2>/dev/null; then
+    return 1
+  fi
+  if ! grep -Eq "^${key}=" "$unit_file" 2>/dev/null; then
+    return 1
+  fi
+  local tmp_unit="${unit_file}.tmp.$$"
+  awk -v k="$key" -v tok="$token" '
+    BEGIN { done=0 }
+    !done && index($0, k "=") == 1 {
+      print $0
+      print k "=" tok
+      done=1
+      next
+    }
+    { print }
+  ' "$unit_file" > "$tmp_unit" && chmod 0644 "$tmp_unit" && mv "$tmp_unit" "$unit_file"
 }
 
 read_core_logs() {
@@ -216,7 +269,11 @@ download_with_mirrors() {
   esac
   local last_err=""
   for cand in "${candidates[@]}"; do
-    if curl -fsSL --connect-timeout 15 --max-time 600 --retry 2 "$cand" -o "$dest" 2>/dev/null; then
+    local proto_flags=()
+    case "$cand" in
+      https://*) proto_flags=(--proto =https --proto-redir =https) ;;
+    esac
+    if curl -fsSL ${proto_flags[@]+"${proto_flags[@]}"} --connect-timeout 15 --max-time 600 --max-filesize 1073741824 --speed-limit 10240 --speed-time 25 --retry 2 "$cand" -o "$dest" 2>/dev/null; then
       return 0
     fi
     last_err="failed to fetch $cand"
@@ -252,7 +309,8 @@ esac
 CORE_ENV="$STATE_DIR/core.env"
 AA_PORT=$(read_env_val "$CORE_ENV" "AA_PORT")
 AA_PORT=${AA_PORT:-8787}
-DATABASE_URL_VAL=$(read_env_val "$CORE_ENV" "DATABASE_URL")
+DATABASE_URL_VAL=$(read_env_val "$CORE_ENV" "AA_DB_URL")
+[ -z "$DATABASE_URL_VAL" ] && DATABASE_URL_VAL=$(read_env_val "$CORE_ENV" "DATABASE_URL")
 ADMIN_TOKEN_VAL=$(read_env_val "$CORE_ENV" "AA_ADMIN_TOKEN")
 HAS_CHIEF=0
 [ -f "$STATE_DIR/chief.env" ] && HAS_CHIEF=1
@@ -279,13 +337,16 @@ if [ "${FREE_MB:-0}" -lt "$REQ_MB" ] && [ "$DRY_RUN" = 0 ]; then
   emit_error "E_SERVER_DISK_FULL" "Insufficient disk space for safe backup and upgrade" "Need ${REQ_MB}MB free on $ROOT, only ${FREE_MB}MB available."
 fi
 
-# Check active running sessions unless --force
-if [ "$FORCE" = 0 ] && [ -n "$ADMIN_TOKEN_VAL" ] && command -v curl >/dev/null 2>&1; then
-  SESS_JSON=$(curl -fsS --max-time 4 --noproxy '*' \
-    -H "authorization: Bearer ${ADMIN_TOKEN_VAL}" \
-    "http://127.0.0.1:${AA_PORT}/api/v1/sessions?state=running&limit=20" 2>/dev/null || true)
+# Check active running sessions unless --force or --stage-only (pre-staging never stops services)
+# Pass AA_ADMIN_TOKEN via curl -K - stdin so the secret never appears in /proc/<pid>/cmdline.
+if [ "$STAGE_ONLY" = 0 ] && [ "$FORCE" = 0 ] && [ -n "$ADMIN_TOKEN_VAL" ] && command -v curl >/dev/null 2>&1; then
+  ESC_TOK=${ADMIN_TOKEN_VAL//\\/\\\\}
+  ESC_TOK=${ESC_TOK//\"/\\\"}
+  SESS_JSON=$(printf 'header = "authorization: Bearer %s"\n' "$ESC_TOK" \
+    | curl -fsS --max-time 4 --noproxy '*' -K - \
+      "http://127.0.0.1:${AA_PORT}/api/v1/sessions?state=running&limit=20" 2>/dev/null || true)
   if [ -n "$SESS_JSON" ]; then
-    ACTIVE_CNT=$(printf '%s' "$SESS_JSON" | grep -o '"id"[[:space:]]*:' | wc -l | tr -d '[:space:]' || echo 0)
+    ACTIVE_CNT=$({ printf '%s' "$SESS_JSON" | grep -o '"id"[[:space:]]*:' || true; } | wc -l | tr -d '[:space:]')
     if [ "${ACTIVE_CNT:-0}" -gt 0 ]; then
       emit_error "E_SERVER_ACTIVE_SESSIONS" "Server has ${ACTIVE_CNT} active running session(s)" "Wait for running tasks to complete or re-run with force confirmation."
     fi
@@ -295,77 +356,130 @@ fi
 progress preflight 15 "Preflight passed (v${FROM_VERSION}, db=${DB_MODE}, free=${FREE_MB}MB)"
 
 # =========================================================================
-# PHASE 2: Download, Verify Checksum & Stage New Release
+# PHASE 2: Download, Verify Checksum & Stage New Release (or reuse --staged-dir)
 # =========================================================================
-if [ -z "$BUNDLE" ]; then
-  if [ "$RELEASE_TAG" = "latest" ]; then
-    BUNDLE="https://github.com/${GITHUB_REPO}/releases/latest/download/anywhereai-server-linux-${ARCH}.tar.gz"
-  else
-    BUNDLE="https://github.com/${GITHUB_REPO}/releases/download/${RELEASE_TAG}/anywhereai-server-linux-${ARCH}.tar.gz"
-  fi
-fi
-
-WORK_TMP=$(mktemp -d "${TMPDIR:-/tmp}/aa-srv-upgrade-XXXXXX")
+mkdir -p "$ROOT/releases"
+WORK_TMP=$(mktemp -d "${TMPDIR:-$ROOT/releases}/.tmp-upgrade-XXXXXX")
+NEW_RELEASE=""
+USED_PRE_STAGED=0
+STAGING_MUTABLE=1
 cleanup_tmp() {
+  local rc=$?
   rm -rf "$WORK_TMP" 2>/dev/null || true
+  return "$rc"
+}
+on_signal() {
+  if [ "$STAGING_MUTABLE" = 1 ] && [ "$USED_PRE_STAGED" = 0 ] && [ -n "$NEW_RELEASE" ] && [ -d "$NEW_RELEASE" ]; then
+    rm -rf "$NEW_RELEASE" 2>/dev/null || true
+  fi
+  cleanup_tmp
+  exit 143
 }
 trap cleanup_tmp EXIT
-
-TARBALL="$WORK_TMP/server-bundle.tar.gz"
-progress download 20 "Downloading target server bundle..."
-
-case "$BUNDLE" in
-  http://*|https://*)
-    if ! download_with_mirrors "$BUNDLE" "$TARBALL"; then
-      emit_error "E_SERVER_DOWNLOAD_FAILED" "Failed to download server release bundle" "Check server network access to GitHub or configure a mirror prefix."
-    fi
-    if [ -z "$EXPECTED_SHA256" ]; then
-      SHA_TMP="$WORK_TMP/bundle.sha256"
-      if download_with_mirrors "${BUNDLE}.sha256" "$SHA_TMP"; then
-        EXPECTED_SHA256=$(awk '{print $1}' "$SHA_TMP" | head -n 1 | tr -d '[:space:]')
-      fi
-    fi
-    ;;
-  *)
-    if [ ! -f "$BUNDLE" ]; then
-      emit_error "E_SERVER_BUNDLE_MISSING" "Local server bundle file not found" "$BUNDLE"
-    fi
-    cp "$BUNDLE" "$TARBALL"
-    if [ -z "$EXPECTED_SHA256" ] && [ -f "${BUNDLE}.sha256" ]; then
-      EXPECTED_SHA256=$(awk '{print $1}' "${BUNDLE}.sha256" | head -n 1 | tr -d '[:space:]')
-    fi
-    ;;
-esac
-
-progress download 32 "Verifying bundle SHA-256 checksum..."
-ACTUAL_SHA256=$(compute_sha256 "$TARBALL" | tr 'A-F' 'a-f')
-EXPECTED_LOWER=$(printf '%s' "$EXPECTED_SHA256" | tr 'A-F' 'a-f' | tr -d '[:space:]')
-if [ -n "$EXPECTED_LOWER" ]; then
-  if [ "$ACTUAL_SHA256" != "$EXPECTED_LOWER" ]; then
-    emit_error "E_SERVER_CHECKSUM_MISMATCH" "Downloaded bundle failed SHA-256 integrity verification" "expected=${EXPECTED_LOWER} actual=${ACTUAL_SHA256}"
-  fi
-fi
+trap on_signal TERM INT
 
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
 mkdir -p "$ROOT/releases"
-NEW_RELEASE="$ROOT/releases/${STAMP}-${RANDOM}"
-mkdir -p "$NEW_RELEASE"
+ACTUAL_SHA256=""
 
-progress download 38 "Extracting new release into staging directory..."
-if ! tar -xzf "$TARBALL" -C "$NEW_RELEASE" 2>"$WORK_TMP/tar.err"; then
-  rm -rf "$NEW_RELEASE" 2>/dev/null || true
-  emit_error "E_SERVER_EXTRACT_FAILED" "Failed to extract server bundle" "$(cat "$WORK_TMP/tar.err" 2>/dev/null || true)"
-fi
+if [ -n "$STAGED_DIR" ]; then
+  if [ -L "$STAGED_DIR" ] || [ ! -d "$STAGED_DIR" ]; then
+    emit_error "E_SERVER_STAGED_INVALID" "Pre-staged server release directory does not exist" "$STAGED_DIR"
+  fi
+  RELEASES_REAL=$(readlink -f "$ROOT/releases" 2>/dev/null || printf '%s' "$ROOT/releases")
+  STAGED_REAL=$(readlink -f "$STAGED_DIR" 2>/dev/null || printf '%s' "$STAGED_DIR")
+  case "$STAGED_REAL" in
+    "$RELEASES_REAL"/*) ;;
+    *) emit_error "E_SERVER_STAGED_INVALID" "Pre-staged directory escapes releases root" "$STAGED_DIR" ;;
+  esac
+  if [ ! -f "$STAGED_REAL/packages/core/dist/main.js" ]; then
+    emit_error "E_SERVER_BUNDLE_INVALID" "Pre-staged release is missing packages/core/dist/main.js" "$STAGED_REAL"
+  fi
+  EXPECTED_LOWER=$(printf '%s' "$EXPECTED_SHA256" | tr 'A-F' 'a-f' | tr -d '[:space:]')
+  if [ -n "$EXPECTED_LOWER" ]; then
+    if [ ! -f "$STAGED_REAL/.staged.json" ]; then
+      emit_error "E_SERVER_STAGED_INVALID" "Pre-staged release is missing .staged.json verification metadata" "$STAGED_REAL"
+    fi
+    STAGED_SHA=$(sed -n 's/.*"sha256"[[:space:]]*:[[:space:]]*"\([0-9a-fA-F]*\)".*/\1/p' "$STAGED_REAL/.staged.json" 2>/dev/null | head -n 1 | tr 'A-F' 'a-f' || true)
+    if [ "$STAGED_SHA" != "$EXPECTED_LOWER" ]; then
+      emit_error "E_SERVER_CHECKSUM_MISMATCH" "Pre-staged release checksum mismatch" "expected=${EXPECTED_LOWER} staged=${STAGED_SHA}"
+    fi
+    ACTUAL_SHA256="$STAGED_SHA"
+  fi
+  NEW_RELEASE="$STAGED_REAL"
+  USED_PRE_STAGED=1
+  progress download 38 "Using verified pre-staged release..."
+else
+  if [ -z "$BUNDLE" ]; then
+    if [ "$RELEASE_TAG" = "latest" ]; then
+      BUNDLE="https://github.com/${GITHUB_REPO}/releases/latest/download/anywhereai-server-linux-${ARCH}.tar.gz"
+    else
+      BUNDLE="https://github.com/${GITHUB_REPO}/releases/download/${RELEASE_TAG}/anywhereai-server-linux-${ARCH}.tar.gz"
+    fi
+  fi
 
-if [ ! -f "$NEW_RELEASE/packages/core/dist/main.js" ]; then
-  rm -rf "$NEW_RELEASE" 2>/dev/null || true
-  emit_error "E_SERVER_BUNDLE_INVALID" "Server bundle is missing packages/core/dist/main.js" "Refusing to switch to an incomplete bundle."
+  TARBALL="$WORK_TMP/server-bundle.tar.gz"
+  progress download 20 "Downloading target server bundle..."
+
+  case "$BUNDLE" in
+    http://*|https://*)
+      if ! download_with_mirrors "$BUNDLE" "$TARBALL"; then
+        emit_error "E_SERVER_DOWNLOAD_FAILED" "Failed to download server release bundle" "Check server network access to GitHub or configure a mirror prefix."
+      fi
+      if [ -z "$EXPECTED_SHA256" ]; then
+        SHA_TMP="$WORK_TMP/bundle.sha256"
+        if download_with_mirrors "${BUNDLE}.sha256" "$SHA_TMP"; then
+          EXPECTED_SHA256=$(awk '{print $1}' "$SHA_TMP" | head -n 1 | tr -d '[:space:]')
+        fi
+      fi
+      ;;
+    *)
+      if [ ! -f "$BUNDLE" ]; then
+        emit_error "E_SERVER_BUNDLE_MISSING" "Local server bundle file not found" "$BUNDLE"
+      fi
+      cp "$BUNDLE" "$TARBALL"
+      if [ -z "$EXPECTED_SHA256" ] && [ -f "${BUNDLE}.sha256" ]; then
+        EXPECTED_SHA256=$(awk '{print $1}' "${BUNDLE}.sha256" | head -n 1 | tr -d '[:space:]')
+      fi
+      ;;
+  esac
+
+  progress download 32 "Verifying bundle SHA-256 checksum..."
+  ACTUAL_SHA256=$(compute_sha256 "$TARBALL" | tr 'A-F' 'a-f')
+  EXPECTED_LOWER=$(printf '%s' "$EXPECTED_SHA256" | tr 'A-F' 'a-f' | tr -d '[:space:]')
+  if [ -n "$EXPECTED_LOWER" ]; then
+    if [ "$ACTUAL_SHA256" != "$EXPECTED_LOWER" ]; then
+      emit_error "E_SERVER_CHECKSUM_MISMATCH" "Downloaded bundle failed SHA-256 integrity verification" "expected=${EXPECTED_LOWER} actual=${ACTUAL_SHA256}"
+    fi
+  fi
+
+  if [ "$STAGE_ONLY" = 1 ]; then
+    NEW_RELEASE="$ROOT/releases/staged-${STAMP}-${RANDOM}"
+  else
+    NEW_RELEASE="$ROOT/releases/${STAMP}-${RANDOM}"
+  fi
+  mkdir -p "$NEW_RELEASE"
+
+  progress download 38 "Extracting new release into staging directory..."
+  TAR_SAFE_FLAGS=()
+  if [ "$(uname -s)" = "Linux" ]; then
+    TAR_SAFE_FLAGS=(--no-same-owner --no-same-permissions)
+  fi
+  if ! tar ${TAR_SAFE_FLAGS[@]+"${TAR_SAFE_FLAGS[@]}"} -xzf "$TARBALL" -C "$NEW_RELEASE" 2>"$WORK_TMP/tar.err"; then
+    rm -rf "$NEW_RELEASE" 2>/dev/null || true
+    emit_error "E_SERVER_EXTRACT_FAILED" "Failed to extract server bundle" "$(cat "$WORK_TMP/tar.err" 2>/dev/null || true)"
+  fi
+
+  if [ ! -f "$NEW_RELEASE/packages/core/dist/main.js" ]; then
+    rm -rf "$NEW_RELEASE" 2>/dev/null || true
+    emit_error "E_SERVER_BUNDLE_INVALID" "Server bundle is missing packages/core/dist/main.js" "Refusing to switch to an incomplete bundle."
+  fi
 fi
 
 if [ "$SKIP_NATIVE_CHECK" = 0 ]; then
   PG_NATIVE="$NEW_RELEASE/node_modules/@embedded-postgres/linux-${ARCH}/native/bin/postgres"
   if [ ! -x "$PG_NATIVE" ]; then
-    rm -rf "$NEW_RELEASE" 2>/dev/null || true
+    [ "$USED_PRE_STAGED" = 0 ] && rm -rf "$NEW_RELEASE" 2>/dev/null || true
     emit_error "E_SERVER_BUNDLE_INVALID" "Server bundle is missing executable embedded PostgreSQL binary for linux-${ARCH}" "$PG_NATIVE"
   fi
 fi
@@ -373,6 +487,19 @@ fi
 TO_VERSION=$(read_release_version "$NEW_RELEASE")
 if [ "$TO_VERSION" = "unknown" ] && [ -n "$TARGET_VERSION" ]; then
   TO_VERSION="$TARGET_VERSION"
+fi
+TO_VERSION=${TO_VERSION#v}
+TARGET_CLEAN=${TARGET_VERSION#v}
+if ! is_valid_semver "$TO_VERSION"; then
+  [ "$USED_PRE_STAGED" = 0 ] && rm -rf "$NEW_RELEASE" 2>/dev/null || true
+  emit_error "E_SERVER_BUNDLE_INVALID" "Server bundle contains an invalid version string" "version=${TO_VERSION}"
+fi
+if [ -n "$TARGET_CLEAN" ] && [ "$TO_VERSION" != "$TARGET_CLEAN" ]; then
+  [ "$USED_PRE_STAGED" = 0 ] && rm -rf "$NEW_RELEASE" 2>/dev/null || true
+  emit_error "E_SERVER_VERSION_MISMATCH" "Server bundle version does not match requested target" "expected=${TARGET_CLEAN} actual=${TO_VERSION}"
+fi
+if ! is_valid_semver "$FROM_VERSION"; then
+  FROM_VERSION="unknown"
 fi
 
 # Detect new SQL migrations
@@ -389,8 +516,43 @@ fi
 HAS_MIGRATIONS="false"
 [ "$NEW_MIG_COUNT" -gt 0 ] && HAS_MIGRATIONS="true"
 
+if [ "$STAGE_ONLY" = 1 ]; then
+  if [ "$(id -u)" = 0 ] && [ -z "$SERVICE_CTL_HOOK" ]; then
+    chown -R root:root "$NEW_RELEASE" 2>/dev/null || true
+    chmod -R u-s,g-s,a+rX,go-w "$NEW_RELEASE" 2>/dev/null || true
+  fi
+  cat > "$NEW_RELEASE/.staged.json" <<EOF
+{
+  "version": "$(json_escape "$TO_VERSION")",
+  "sha256": "$(json_escape "$ACTUAL_SHA256")",
+  "stagedDir": "$(json_escape "$NEW_RELEASE")",
+  "hasMigrations": $HAS_MIGRATIONS,
+  "newMigrationsCount": $NEW_MIG_COUNT,
+  "stagedAt": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+}
+EOF
+  chmod 644 "$NEW_RELEASE/.staged.json" 2>/dev/null || true
+  # Prune any older unused staged-* directories (never touch current or the newly staged release)
+  for old_stage in "$ROOT/releases"/staged-*; do
+    [ -d "$old_stage" ] || continue
+    if [ "$old_stage" != "$NEW_RELEASE" ] && [ "$(readlink -f "$old_stage" 2>/dev/null || true)" != "$PREV_RELEASE" ]; then
+      rm -rf "$old_stage" 2>/dev/null || true
+    fi
+  done
+  progress done 100 "Staged v${TO_VERSION} ready for fast cutover"
+  printf '{"ok":true,"staged":true,"fromVersion":"%s","toVersion":"%s","stagedDir":"%s","sha256":"%s","dbMode":"%s","hasMigrations":%s,"newMigrationsCount":%s}\n' \
+    "$(json_escape "$FROM_VERSION")" \
+    "$(json_escape "$TO_VERSION")" \
+    "$(json_escape "$NEW_RELEASE")" \
+    "$(json_escape "$ACTUAL_SHA256")" \
+    "$(json_escape "$DB_MODE")" \
+    "$HAS_MIGRATIONS" \
+    "$NEW_MIG_COUNT"
+  exit 0
+fi
+
 if [ "$DRY_RUN" = 1 ]; then
-  rm -rf "$NEW_RELEASE" 2>/dev/null || true
+  [ "$USED_PRE_STAGED" = 0 ] && rm -rf "$NEW_RELEASE" 2>/dev/null || true
   progress done 100 "Dry run verified (v${FROM_VERSION} -> v${TO_VERSION})"
   printf '{"ok":true,"dryRun":true,"fromVersion":"%s","toVersion":"%s","dbMode":"%s","hasMigrations":%s,"newMigrationsCount":%s}\n' \
     "$(json_escape "$FROM_VERSION")" \
@@ -473,31 +635,20 @@ svc_stop core
 
 # Wait for embedded postmaster to exit cleanly so physical snapshot is 100% consistent
 if [ "$DB_MODE" = "embedded" ]; then
-  PIDFILE="$DATA_DIR/pg/data/postmaster.pid"
-  if [ -f "$PIDFILE" ]; then
-    PG_PID=$(head -n 1 "$PIDFILE" 2>/dev/null | tr -d '[:space:]' || true)
-    if [ -n "$PG_PID" ] && kill -0 "$PG_PID" 2>/dev/null; then
-      kill -INT "$PG_PID" 2>/dev/null || true
-      w=0
-      while [ "$w" -lt 100 ] && kill -0 "$PG_PID" 2>/dev/null; do
-        sleep 0.1
-        w=$((w + 1))
-      done
-    fi
-  fi
+  wait_embedded_pg_stop
 
   progress backup 58 "Snapshotting embedded PostgreSQL database..."
   if ! tar -czf "$BACKUP_DIR/pg-backup.tar.gz" -C "$DATA_DIR" pg 2>"$WORK_TMP/pgtar.err"; then
     svc_start core || true
     [ "$HAS_CHIEF" = 1 ] && svc_start chief || true
-    rm -rf "$NEW_RELEASE" 2>/dev/null || true
+    [ "$USED_PRE_STAGED" = 0 ] && rm -rf "$NEW_RELEASE" 2>/dev/null || true
     emit_error "E_SERVER_BACKUP_FAILED" "Failed to snapshot embedded PostgreSQL data directory" "$(cat "$WORK_TMP/pgtar.err" 2>/dev/null || true)" true true "$FROM_VERSION" "$BACKUP_DIR"
   fi
   chmod 600 "$BACKUP_DIR/pg-backup.tar.gz"
   if ! tar -tzf "$BACKUP_DIR/pg-backup.tar.gz" >/dev/null 2>&1; then
     svc_start core || true
     [ "$HAS_CHIEF" = 1 ] && svc_start chief || true
-    rm -rf "$NEW_RELEASE" 2>/dev/null || true
+    [ "$USED_PRE_STAGED" = 0 ] && rm -rf "$NEW_RELEASE" 2>/dev/null || true
     emit_error "E_SERVER_BACKUP_FAILED" "Embedded PostgreSQL backup archive failed verification" "Archive could not be read back." true true "$FROM_VERSION" "$BACKUP_DIR"
   fi
 fi
@@ -510,6 +661,7 @@ rollback_all() {
   progress rollback 88 "Upgrade failed (${fail_code}); rolling back database and previous release..."
   [ "$HAS_CHIEF" = 1 ] && svc_stop chief
   svc_stop core
+  wait_embedded_pg_stop
 
   local db_restored=1
   if [ "$DB_MODE" = "embedded" ] && [ -f "$BACKUP_DIR/pg-backup.tar.gz" ]; then
@@ -520,7 +672,6 @@ rollback_all() {
     fi
     if tar -xzf "$BACKUP_DIR/pg-backup.tar.gz" -C "$DATA_DIR" 2>/dev/null; then
       rm -rf "$failed_pg" 2>/dev/null || true
-      # Preserve service user ownership on restored PG data dir when running as root
       if [ "$(id -u)" = 0 ] && id -u "${AA_SERVICE_USER:-anywhereai}" >/dev/null 2>&1; then
         chown -R "${AA_SERVICE_USER:-anywhereai}:${AA_SERVICE_USER:-anywhereai}" "$DATA_DIR/pg" 2>/dev/null || true
       fi
@@ -540,7 +691,13 @@ rollback_all() {
     fi
   fi
 
-  ln -sfn "$PREV_RELEASE" "$ROOT/current"
+  ln -sfn "$PREV_RELEASE" "$ROOT/current" || true
+  # Remove failed release (and any .staged.json) so daemon restart never resurrects a broken staged dir!
+  if [ -n "$NEW_RELEASE" ] && [ "$NEW_RELEASE" != "$PREV_RELEASE" ]; then
+    rm -f "$NEW_RELEASE/.staged.json" 2>/dev/null || true
+    rm -rf "$NEW_RELEASE" 2>/dev/null || true
+  fi
+
   svc_start core || true
   [ "$HAS_CHIEF" = 1 ] && svc_start chief || true
 
@@ -563,14 +720,34 @@ rollback_all() {
 # =========================================================================
 # PHASE 4: Hardened Permissions, Atomic Symlink Swap & Startup + Migrations
 # =========================================================================
+STAGING_MUTABLE=0
 progress switch 64 "Switching server release to v${TO_VERSION}..."
 
 if [ "$(id -u)" = 0 ] && [ -z "$SERVICE_CTL_HOOK" ]; then
   chown -R root:root "$NEW_RELEASE" 2>/dev/null || true
-  chmod -R a+rX,go-w "$NEW_RELEASE" 2>/dev/null || true
+  chmod -R u-s,g-s,a+rX,go-w "$NEW_RELEASE" 2>/dev/null || true
 fi
 
 ln -sfn "$NEW_RELEASE" "$ROOT/current"
+
+# Prepare Core socket ReadWritePaths before starting Core (safe optional '-' prefix; unit install deferred until after healthz!)
+if [ "$(id -u)" = 0 ] && [ -z "$SERVICE_CTL_HOOK" ] && [ -f "$NEW_RELEASE/ops/server-upgrader-daemon.mjs" ]; then
+  SVC_USER="${AA_SERVICE_USER:-anywhereai}"
+  UPG_SOCK_DIR="$RUN_DIR/upgrader"
+  mkdir -p "$RUN_DIR" "$UPG_SOCK_DIR"
+  chown root:root "$RUN_DIR" 2>/dev/null || true
+  chmod 0755 "$RUN_DIR" 2>/dev/null || true
+  if id -u "$SVC_USER" >/dev/null 2>&1; then
+    chown "root:${SVC_USER}" "$UPG_SOCK_DIR" 2>/dev/null || true
+  fi
+  chmod 0750 "$UPG_SOCK_DIR" 2>/dev/null || true
+  if [ "$SERVICE_MANAGER" = "systemd" ]; then
+    CORE_UNIT="/etc/systemd/system/anywhereai-core.service"
+    if patch_unit_key_token "$CORE_UNIT" "ReadWritePaths" "-${UPG_SOCK_DIR}"; then
+      systemctl daemon-reload >/dev/null 2>&1 || true
+    fi
+  fi
+fi
 
 progress switch 72 "Starting AnywhereAI Core (applying pending migrations if any)..."
 if ! svc_start core; then
@@ -625,9 +802,132 @@ if [ "$HAS_CHIEF" = 1 ]; then
   fi
 fi
 
-# Prune old upgrade backups (keep newest 5)
+# Promote pre-staged directory into a regular release by removing the temporary marker after health verify
+rm -f "$NEW_RELEASE/.staged.json" 2>/dev/null || true
+
+# Post-healthz: ensure privilege-separated self-upgrader daemon is safely provisioned (legacy v0.1.0-v0.1.5 hosts too).
+# CRITICAL-3: Verify anywhereai-chief is NOT in group anywhereai before exposing upgrader.sock!
+# IMPORTANT: Never restart an already-active anywhereai-upgrader from inside upgrade-server.sh (it may be our parent!).
+if [ "$(id -u)" = 0 ] && [ -z "$SERVICE_CTL_HOOK" ] && [ -f "$NEW_RELEASE/ops/server-upgrader-daemon.mjs" ]; then
+  SVC_USER="${AA_SERVICE_USER:-anywhereai}"
+  CHIEF_USER="${AA_CHIEF_USER:-anywhereai-chief}"
+  CHIEF_GROUP="${AA_CHIEF_GROUP:-$CHIEF_USER}"
+  UPG_SOCK_DIR="$RUN_DIR/upgrader"
+  CHIEF_ISOLATED=1
+  if id -u "$CHIEF_USER" >/dev/null 2>&1; then
+    if id -Gn "$CHIEF_USER" 2>/dev/null | tr ' ' '\n' | grep -Fxq "$SVC_USER"; then
+      getent group "$CHIEF_GROUP" >/dev/null 2>&1 || groupadd -r "$CHIEF_GROUP" 2>/dev/null || true
+      usermod -g "$CHIEF_GROUP" "$CHIEF_USER" 2>/dev/null || true
+      gpasswd -d "$CHIEF_USER" "$SVC_USER" >/dev/null 2>&1 || true
+    fi
+    if id -Gn "$CHIEF_USER" 2>/dev/null | tr ' ' '\n' | grep -Fxq "$SVC_USER"; then
+      CHIEF_ISOLATED=0
+    fi
+  fi
+  if [ "$CHIEF_ISOLATED" = 1 ]; then
+    if [ "$SERVICE_MANAGER" = "systemd" ]; then
+      CHIEF_UNIT="/etc/systemd/system/anywhereai-chief.service"
+      UNIT_CHANGED=0
+      if patch_unit_key_token "$CHIEF_UNIT" "InaccessiblePaths" "-${UPG_SOCK_DIR}"; then
+        UNIT_CHANGED=1
+      fi
+      UPG_UNIT="/etc/systemd/system/anywhereai-upgrader.service"
+      NODE_BIN_CUR="$ROOT/runtime/current-bin/node"
+      [ -x "$NODE_BIN_CUR" ] || NODE_BIN_CUR=$(command -v node || echo /usr/bin/node)
+      cat > "${UPG_UNIT}.tmp.$$" <<UNIT
+[Unit]
+Description=AnywhereAI privilege-separated server self-upgrader
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+WorkingDirectory=$ROOT
+Environment=AA_INSTALL_ROOT=$ROOT
+Environment=AA_STATE_DIR=$STATE_DIR
+Environment=AA_DATA_DIR=$DATA_DIR
+Environment=AA_BACKUP_DIR=$BACKUP_ROOT
+Environment=AA_RUN_DIR=$RUN_DIR
+Environment=AA_LOG_DIR=$LOG_DIR
+Environment=AA_SERVICE_USER=$SVC_USER
+EnvironmentFile=-$STATE_DIR/upgrader.env
+ExecStart=$NODE_BIN_CUR $ROOT/current/ops/server-upgrader-daemon.mjs
+Restart=always
+RestartSec=3
+KillMode=process
+TimeoutStopSec=180
+PrivateTmp=true
+MemoryHigh=384M
+MemoryMax=768M
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+      chmod 0644 "${UPG_UNIT}.tmp.$$"
+      if ! cmp -s "${UPG_UNIT}.tmp.$$" "$UPG_UNIT" 2>/dev/null; then
+        mv "${UPG_UNIT}.tmp.$$" "$UPG_UNIT"
+        UNIT_CHANGED=1
+      else
+        rm -f "${UPG_UNIT}.tmp.$$"
+      fi
+      if [ "$UNIT_CHANGED" = 1 ]; then
+        systemctl daemon-reload >/dev/null 2>&1 || true
+      fi
+      systemctl enable anywhereai-upgrader >/dev/null 2>&1 || true
+      if ! systemctl is-active --quiet anywhereai-upgrader 2>/dev/null; then
+        systemctl start anywhereai-upgrader >/dev/null 2>&1 || true
+      fi
+    elif [ "$SERVICE_MANAGER" = "supervisor" ]; then
+      if ! svc_is_active upgrader; then
+        mkdir -p "$LOG_DIR"
+        if [ -x "$ROOT/bin/anywhereai-ctl" ] && grep -q 'upgrader' "$ROOT/bin/anywhereai-ctl" 2>/dev/null; then
+          "$ROOT/bin/anywhereai-ctl" start upgrader >/dev/null 2>&1 || true
+        else
+          NODE_BIN_CUR="$ROOT/runtime/current-bin/node"
+          [ -x "$NODE_BIN_CUR" ] || NODE_BIN_CUR=$(command -v node || echo /usr/bin/node)
+          UPG_PIDF="$RUN_DIR/upgrader.pid"
+          if [ ! -s "$UPG_PIDF" ] || ! kill -0 "$(cat "$UPG_PIDF" 2>/dev/null)" 2>/dev/null; then
+            (
+              umask 0027
+              nohup env AA_INSTALL_ROOT="$ROOT" AA_STATE_DIR="$STATE_DIR" AA_DATA_DIR="$DATA_DIR" AA_BACKUP_DIR="$BACKUP_ROOT" AA_RUN_DIR="$RUN_DIR" AA_LOG_DIR="$LOG_DIR" AA_SERVICE_USER="$SVC_USER" "$NODE_BIN_CUR" "$ROOT/current/ops/server-upgrader-daemon.mjs" </dev/null >>"$LOG_DIR/upgrader.log" 2>&1 &
+              echo $! > "$UPG_PIDF" 2>/dev/null || true
+            )
+          fi
+        fi
+      fi
+    fi
+  fi
+fi
+
+# Prune old upgrade backups (keep newest 5; whitespace-safe)
 if [ -d "$BACKUP_ROOT" ]; then
-  ls -1dt "$BACKUP_ROOT"/upgrade-* 2>/dev/null | tail -n +6 | xargs -r rm -rf 2>/dev/null || true
+  _bk_i=0
+  for _bk in $(ls -1dt "$BACKUP_ROOT"/upgrade-* 2>/dev/null || true); do
+    _bk_i=$((_bk_i + 1))
+    [ "$_bk_i" -gt 5 ] && rm -rf "$_bk" 2>/dev/null || true
+  done
+fi
+
+# Prune old unpacked releases (keep current, previous, and newest 3 releases so disk does not fill with stale copies)
+if [ -d "$ROOT/releases" ]; then
+  _cur_real=$(readlink -f "$ROOT/current" 2>/dev/null || printf '%s' "$NEW_RELEASE")
+  _prev_real=$(readlink -f "$PREV_RELEASE" 2>/dev/null || printf '%s' "$PREV_RELEASE")
+  _rel_i=0
+  for _rel in $(ls -1dt "$ROOT/releases"/* 2>/dev/null || true); do
+    [ -d "$_rel" ] || continue
+    case "$(basename "$_rel")" in
+      .tmp-*|staged-*) continue ;;
+    esac
+    _rel_real=$(readlink -f "$_rel" 2>/dev/null || printf '%s' "$_rel")
+    _rel_i=$((_rel_i + 1))
+    if [ "$_rel_real" = "$_cur_real" ] || [ "$_rel_real" = "$_prev_real" ]; then
+      continue
+    fi
+    [ "$_rel_i" -gt 3 ] && rm -rf "$_rel" 2>/dev/null || true
+  done
 fi
 
 progress done 100 "Server upgraded from v${FROM_VERSION} to v${TO_VERSION}"

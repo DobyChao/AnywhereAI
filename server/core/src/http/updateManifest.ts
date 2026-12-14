@@ -9,11 +9,18 @@
  * - Enforces a minimum refresh cooldown (default 30s) so `?refresh=1` cannot amplify upstream requests.
  * - Strictly validates manifest schema (`version` semver, non-array object `platforms`, safe HTTPS URLs).
  */
+import crypto from 'node:crypto'
 import { Readable } from 'node:stream'
+
+export type ManifestTrust = 'signed' | 'direct-github' | 'mirror-unsigned'
+
+// Optional pinned Ed25519 release public key (SPKI PEM). May be injected at build time or via AA_RELEASE_PUBLIC_KEY.
+const PINNED_RELEASE_PUBLIC_KEY_PEM = ''
 
 const DEFAULT_GITHUB_REPO = 'Fanzy27/AnywhereAI'
 const DEFAULT_MIRROR_FALLBACKS = ['https://ghfast.top/', 'https://gh-proxy.com/']
 const DEFAULT_CACHE_TTL_MS = 10 * 60 * 1000 // 10 minutes
+const MAX_STALE_CACHE_AGE_MS = 24 * 60 * 60 * 1000 // 24 hours
 const DEFAULT_MIN_REFRESH_COOLDOWN_MS = 30_000 // 30 seconds
 const DEFAULT_FETCH_TIMEOUT_MS = 12_000
 const MAX_REDIRECT_HOPS = 5
@@ -31,30 +38,60 @@ export interface UpdateManifestProxyOptions {
 
 function isLoopbackHost(hostname: string): boolean {
   const h = hostname.toLowerCase().replace(/^\[|\]$/g, '')
-  return h === '127.0.0.1' || h === 'localhost' || h === '::1' || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h)
+  return (
+    h === '127.0.0.1' ||
+    h === 'localhost' ||
+    h === '::1' ||
+    /^0{0,4}(?::0{0,4}){6}:0{0,3}1$/.test(h) ||
+    /^127\.(?:0|[1-9]\d{0,2})\.(?:0|[1-9]\d{0,2})\.(?:0|[1-9]\d{0,2})$/.test(h)
+  )
+}
+
+function isLoopbackFeedUrl(rawUrl: string): boolean {
+  const trimmed = String(rawUrl || '').trim()
+  if (!trimmed) return false
+  try {
+    const u = new URL(trimmed)
+    return u.protocol === 'http:' && isLoopbackHost(u.hostname)
+  } catch {
+    return false
+  }
 }
 
 function isPrivateOrLocalHost(hostname: string): boolean {
   const h = hostname.toLowerCase().replace(/^\[|\]$/g, '')
   if (!h || h === 'localhost' || h.endsWith('.local') || h.endsWith('.internal')) return true
-  if (
-    h.includes(':') &&
-    (h === '::1' || h === '::' || h.startsWith('fe80:') || h.startsWith('fc') || h.startsWith('fd') || h.startsWith('::ffff:'))
-  ) {
-    return true
+  if (h.includes(':')) {
+    if (
+      h === '::1' ||
+      h === '::' ||
+      /^0{0,4}(?::0{0,4}){6}:0{0,3}[01]$/.test(h) ||
+      /^fe[89ab][0-9a-f]?:/.test(h) ||
+      h.startsWith('fc') ||
+      h.startsWith('fd') ||
+      h.startsWith('ff') ||
+      h.startsWith('::ffff:')
+    ) {
+      return true
+    }
   }
-  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h)
-  if (m) {
-    const a = Number(m[1])
-    const b = Number(m[2])
+  // Any all-numeric/hex/octal dotted or integer host is parsed strictly as IPv4 (rejecting octal/hex/short tricks).
+  if (/^(?:0x[0-9a-f]+|\d+)(?:\.(?:0x[0-9a-f]+|\d+))*$/i.test(h)) {
+    const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h)
+    if (!m) return true
+    const octets = [m[1]!, m[2]!, m[3]!, m[4]!]
+    if (octets.some((o) => o.length > 1 && o.startsWith('0'))) return true // octal IPv4
+    const nums = octets.map(Number)
+    if (nums.some((n) => n < 0 || n > 255)) return true
+    const [a, b] = nums as [number, number, number, number]
     if (a === 0 || a === 10 || a === 127) return true
     if (a === 169 && b === 254) return true // AWS/cloud metadata link-local
     if (a === 172 && b >= 16 && b <= 31) return true
     if (a === 192 && b === 168) return true
     if (a === 100 && b >= 64 && b <= 127) return true // CGNAT
+    if (a >= 224) return true // multicast (224.0.0.0/4) & reserved (240.0.0.0/4)
+    return false
   }
-  // Reject raw numeric / hex / octal IP tricks (e.g., 2130706433, 0x7f000001)
-  if (/^(?:0x[0-9a-f]+|\d+)$/i.test(h)) return true
   return false
 }
 
@@ -120,7 +157,149 @@ function parseSha256Sums(text: string): Map<string, string> {
   return map
 }
 
-function sanitizeValidatedManifest(raw: unknown, allowLoopbackHttp: boolean): Record<string, unknown> | null {
+export function canonicalUpdateManifestPayload(manifest: unknown): string {
+  const sortDeep = (val: unknown): unknown => {
+    if (Array.isArray(val)) return val.map(sortDeep)
+    if (val && typeof val === 'object') {
+      const out: Record<string, unknown> = {}
+      const rec = val as Record<string, unknown>
+      for (const k of Object.keys(rec).sort()) {
+        if (k === 'signature' || k === 'signatureAlg') continue
+        out[k] = sortDeep(rec[k])
+      }
+      return out
+    }
+    return val
+  }
+  return JSON.stringify(sortDeep(manifest))
+}
+
+export function verifyManifestSignature(raw: unknown, publicKeyPem: string): { checked: boolean; valid: boolean } {
+  if (!publicKeyPem) return { checked: false, valid: false }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { checked: true, valid: false }
+  const obj = raw as Record<string, unknown>
+  if (obj['signatureAlg'] !== 'ed25519' || typeof obj['signature'] !== 'string' || !obj['signature'].trim()) {
+    return { checked: true, valid: false }
+  }
+  try {
+    const payload = Buffer.from(canonicalUpdateManifestPayload(obj), 'utf8')
+    const ok = crypto.verify(null, payload, publicKeyPem, Buffer.from(obj['signature'], 'base64'))
+    return { checked: true, valid: Boolean(ok) }
+  } catch {
+    return { checked: true, valid: false }
+  }
+}
+
+export function isDirectGithubHostUrl(rawUrl: string, allowLoopbackHttp = false): boolean {
+  try {
+    const u = new URL(String(rawUrl || '').trim())
+    const h = u.hostname.toLowerCase().replace(/^\[|\]$/g, '')
+    if (u.protocol === 'https:') {
+      return (
+        h === 'github.com' ||
+        h === 'api.github.com' ||
+        h === 'raw.githubusercontent.com' ||
+        h === 'objects.githubusercontent.com' ||
+        h === 'release-assets.githubusercontent.com'
+      )
+    }
+    if (allowLoopbackHttp && u.protocol === 'http:') {
+      return isLoopbackHost(h)
+    }
+    return false
+  } catch {
+    return false
+  }
+}
+
+export function isAllowedReleaseAssetUrl(
+  rawUrl: string,
+  repo: string,
+  allowLoopbackHttp = false,
+  allowCustomFeedHost = false,
+): boolean {
+  if (!isSafeManifestUrl(rawUrl, allowLoopbackHttp)) return false
+  if (allowCustomFeedHost) return true
+  try {
+    const u = new URL(String(rawUrl || '').trim())
+    if (u.protocol !== 'https:') return false
+    const h = u.hostname.toLowerCase().replace(/^\[|\]$/g, '')
+    if (h === 'github.com') {
+      return u.pathname.toLowerCase().startsWith(`/${repo.toLowerCase()}/releases/`)
+    }
+    return h === 'objects.githubusercontent.com' || h === 'release-assets.githubusercontent.com'
+  } catch {
+    return false
+  }
+}
+
+function sanitizeServerBlock(
+  rawServer: unknown,
+  opts: { allowLoopbackHttp: boolean; repo: string; allowCustomFeedHost: boolean },
+): Record<string, unknown> | undefined {
+  if (!rawServer || typeof rawServer !== 'object' || Array.isArray(rawServer)) return undefined
+  const src = rawServer as Record<string, unknown>
+  const out: Record<string, unknown> = {}
+  for (const key of ['linux-x64', 'linux-arm64', 'upgradeScript', 'installScript'] as const) {
+    const entry = src[key]
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue
+    const rec = entry as Record<string, unknown>
+    if (typeof rec['url'] !== 'string' || !isAllowedReleaseAssetUrl(rec['url'], opts.repo, opts.allowLoopbackHttp, opts.allowCustomFeedHost)) continue
+    out[key] = { ...rec }
+  }
+  if (typeof src['migrationCount'] === 'number') out['migrationCount'] = src['migrationCount']
+  if (typeof src['latestMigration'] === 'string' || src['latestMigration'] === null) out['latestMigration'] = src['latestMigration']
+  return Object.keys(out).length > 0 ? out : undefined
+}
+
+function validateSignedManifestInPlace(
+  obj: Record<string, unknown>,
+  opts: { allowLoopbackHttp: boolean; repo: string; allowCustomFeedHost: boolean },
+): Record<string, unknown> | null {
+  if (obj['releaseUrl'] !== undefined && (typeof obj['releaseUrl'] !== 'string' || !isSafeManifestUrl(obj['releaseUrl'], opts.allowLoopbackHttp))) {
+    return null
+  }
+  const platforms = obj['platforms'] as Record<string, unknown>
+  for (const v of Object.values(platforms)) {
+    if (!v || typeof v !== 'object' || Array.isArray(v)) continue
+    const rec = v as Record<string, unknown>
+    const isRemind = rec['strategy'] === 'remind'
+    if (typeof rec['url'] === 'string') {
+      const ok = isRemind
+        ? isSafeManifestUrl(rec['url'], opts.allowLoopbackHttp)
+        : isAllowedReleaseAssetUrl(rec['url'], opts.repo, opts.allowLoopbackHttp, opts.allowCustomFeedHost)
+      if (!ok) return null
+    }
+    if (typeof rec['fallbackUrl'] === 'string' && !isSafeManifestUrl(rec['fallbackUrl'], opts.allowLoopbackHttp)) return null
+    if (typeof rec['releaseUrl'] === 'string' && !isSafeManifestUrl(rec['releaseUrl'], opts.allowLoopbackHttp)) return null
+  }
+  if (obj['webBundle'] !== undefined && obj['webBundle'] !== null) {
+    if (typeof obj['webBundle'] !== 'object' || Array.isArray(obj['webBundle'])) return null
+    const wb = obj['webBundle'] as Record<string, unknown>
+    if (typeof wb['url'] === 'string' && !isAllowedReleaseAssetUrl(wb['url'], opts.repo, opts.allowLoopbackHttp, opts.allowCustomFeedHost)) {
+      return null
+    }
+  }
+  if (obj['server'] !== undefined && obj['server'] !== null) {
+    if (typeof obj['server'] !== 'object' || Array.isArray(obj['server'])) return null
+    const srv = obj['server'] as Record<string, unknown>
+    for (const key of ['linux-x64', 'linux-arm64', 'upgradeScript', 'installScript'] as const) {
+      const entry = srv[key]
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue
+      const rec = entry as Record<string, unknown>
+      if (typeof rec['url'] === 'string' && !isAllowedReleaseAssetUrl(rec['url'], opts.repo, opts.allowLoopbackHttp, opts.allowCustomFeedHost)) {
+        return null
+      }
+    }
+  }
+  // Preserve exact signed payload fields unmutated so downstream clients verifying Ed25519 succeed.
+  return obj
+}
+
+function sanitizeValidatedManifest(
+  raw: unknown,
+  opts: { allowLoopbackHttp: boolean; repo: string; allowCustomFeedHost: boolean; preserveSigned?: boolean },
+): Record<string, unknown> | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
   const obj = raw as Record<string, unknown>
   if (obj['schemaVersion'] !== 1) return null
@@ -129,8 +308,12 @@ function sanitizeValidatedManifest(raw: unknown, allowLoopbackHttp: boolean): Re
   const platforms = obj['platforms']
   if (!platforms || typeof platforms !== 'object' || Array.isArray(platforms)) return null
 
+  if (opts.preserveSigned) {
+    return validateSignedManifestInPlace(obj, opts)
+  }
+
   // Validate URL fields inside platforms & top-level releaseUrl
-  const releaseUrl = typeof obj['releaseUrl'] === 'string' && isSafeManifestUrl(obj['releaseUrl'], allowLoopbackHttp)
+  const releaseUrl = typeof obj['releaseUrl'] === 'string' && isSafeManifestUrl(obj['releaseUrl'], opts.allowLoopbackHttp)
     ? obj['releaseUrl']
     : undefined
 
@@ -138,13 +321,17 @@ function sanitizeValidatedManifest(raw: unknown, allowLoopbackHttp: boolean): Re
   for (const [k, v] of Object.entries(platforms as Record<string, unknown>)) {
     if (!v || typeof v !== 'object' || Array.isArray(v)) continue
     const rec = { ...(v as Record<string, unknown>) }
-    if (typeof rec['url'] === 'string' && !isSafeManifestUrl(rec['url'], allowLoopbackHttp)) {
-      continue
+    const isRemind = rec['strategy'] === 'remind'
+    if (typeof rec['url'] === 'string') {
+      const ok = isRemind
+        ? isSafeManifestUrl(rec['url'], opts.allowLoopbackHttp)
+        : isAllowedReleaseAssetUrl(rec['url'], opts.repo, opts.allowLoopbackHttp, opts.allowCustomFeedHost)
+      if (!ok) continue
     }
-    if (typeof rec['fallbackUrl'] === 'string' && !isSafeManifestUrl(rec['fallbackUrl'], allowLoopbackHttp)) {
+    if (typeof rec['fallbackUrl'] === 'string' && !isSafeManifestUrl(rec['fallbackUrl'], opts.allowLoopbackHttp)) {
       delete rec['fallbackUrl']
     }
-    if (typeof rec['releaseUrl'] === 'string' && !isSafeManifestUrl(rec['releaseUrl'], allowLoopbackHttp)) {
+    if (typeof rec['releaseUrl'] === 'string' && !isSafeManifestUrl(rec['releaseUrl'], opts.allowLoopbackHttp)) {
       delete rec['releaseUrl']
     }
     cleanPlatforms[k] = rec
@@ -153,18 +340,20 @@ function sanitizeValidatedManifest(raw: unknown, allowLoopbackHttp: boolean): Re
   let cleanWebBundle: Record<string, unknown> | undefined
   if (obj['webBundle'] && typeof obj['webBundle'] === 'object' && !Array.isArray(obj['webBundle'])) {
     const wb = obj['webBundle'] as Record<string, unknown>
-    if (typeof wb['url'] === 'string' && isSafeManifestUrl(wb['url'], allowLoopbackHttp)) {
+    if (typeof wb['url'] === 'string' && isAllowedReleaseAssetUrl(wb['url'], opts.repo, opts.allowLoopbackHttp, opts.allowCustomFeedHost)) {
       cleanWebBundle = wb
     }
   }
 
-  return {
-    ...obj,
-    version,
-    ...(releaseUrl ? { releaseUrl } : {}),
-    platforms: cleanPlatforms,
-    ...(cleanWebBundle ? { webBundle: cleanWebBundle } : {}),
-  }
+  const cleanServer = sanitizeServerBlock(obj['server'], opts)
+  const out: Record<string, unknown> = { ...obj, version, platforms: cleanPlatforms }
+  if (releaseUrl) out['releaseUrl'] = releaseUrl
+  else delete out['releaseUrl']
+  if (cleanWebBundle) out['webBundle'] = cleanWebBundle
+  else delete out['webBundle']
+  if (cleanServer) out['server'] = cleanServer
+  else delete out['server']
+  return out
 }
 
 function normalizeGitHubReleasePayload(
@@ -229,6 +418,19 @@ function normalizeGitHubReleasePayload(
     minNativeVersion: `${Number(verParts[1])}.${Number(verParts[2])}.0`,
   })
 
+  const serverX64 = pick('anywhereai-server-linux-x64.tar.gz')
+  const serverArm64 = pick('anywhereai-server-linux-arm64.tar.gz')
+  const upgradeScript = pick('upgrade-server.sh')
+  const installScript = pick('install-server.sh')
+  const server = serverX64 || serverArm64 || upgradeScript || installScript
+    ? {
+        ...(serverX64 ? { 'linux-x64': serverX64 } : {}),
+        ...(serverArm64 ? { 'linux-arm64': serverArm64 } : {}),
+        ...(upgradeScript ? { upgradeScript } : {}),
+        ...(installScript ? { installScript } : {}),
+      }
+    : undefined
+
   return {
     schemaVersion: 1,
     version,
@@ -239,6 +441,7 @@ function normalizeGitHubReleasePayload(
     releaseNotes: typeof raw['body'] === 'string' ? raw['body'] : '',
     platforms,
     ...(webBundle ? { webBundle } : {}),
+    ...(server ? { server } : {}),
   }
 }
 
@@ -276,8 +479,9 @@ export function createUpdateManifestProxy(opts: UpdateManifestProxyOptions = {})
   const nowFn = opts.nowFn ?? (() => Date.now())
 
   let cachedManifest: Record<string, unknown> | null = null
+  let cachedTrust: ManifestTrust = 'mirror-unsigned'
   let cachedAt = 0
-  let inFlight: Promise<Record<string, unknown>> | null = null
+  let inFlight: Promise<{ manifest: Record<string, unknown>; trust: ManifestTrust }> | null = null
 
   async function fetchWithSafeRedirects(startUrl: string, allowLoopbackHttp: boolean, headers: Record<string, string> = {}): Promise<Response> {
     const ctl = new AbortController()
@@ -332,12 +536,14 @@ export function createUpdateManifestProxy(opts: UpdateManifestProxyOptions = {})
     return await readBoundedText(res, MAX_MANIFEST_BYTES)
   }
 
-  async function loadFresh(): Promise<Record<string, unknown>> {
+  async function loadFresh(): Promise<{ manifest: Record<string, unknown>; trust: ManifestTrust }> {
     const repo = (env['AA_GITHUB_REPO'] || DEFAULT_GITHUB_REPO).trim()
     const customFeedUrl = (env['AA_UPDATE_FEED_URL'] || '').trim()
-    const allowLoopbackHttp = Boolean(customFeedUrl)
+    const allowLoopbackHttp = isLoopbackFeedUrl(customFeedUrl)
+    const allowCustomFeedHost = Boolean(customFeedUrl)
     const baseManifestUrl = customFeedUrl || `https://github.com/${repo}/releases/latest/download/update-manifest.json`
     const mirrorPrefix = (env['AA_MIRROR_PREFIX'] || '').trim()
+    const publicKeyPem = (env['AA_RELEASE_PUBLIC_KEY'] || PINNED_RELEASE_PUBLIC_KEY_PEM || '').trim()
     const mirrorFallbacks = (env['AA_MIRROR_FALLBACKS'] || DEFAULT_MIRROR_FALLBACKS.join(','))
       .split(/[,\s]+/)
       .map((s) => s.trim())
@@ -345,19 +551,48 @@ export function createUpdateManifestProxy(opts: UpdateManifestProxyOptions = {})
 
     const candidates = buildManifestCandidateUrls(baseManifestUrl, { mirrorPrefix, mirrorFallbacks })
     let lastErr: unknown = null
+    let signatureErr: (Error & { code?: string }) | null = null
+    let fallbackUnsignedMirror: { manifest: Record<string, unknown>; trust: ManifestTrust } | null = null
     for (const url of candidates) {
       if (!isSafeManifestUrl(url, allowLoopbackHttp)) continue
       try {
         const raw = await fetchJson(url, allowLoopbackHttp)
-        const validated = sanitizeValidatedManifest(raw, allowLoopbackHttp)
-        if (validated) return validated
+        const sigCheck = verifyManifestSignature(raw, publicKeyPem)
+        if (sigCheck.checked && !sigCheck.valid) {
+          signatureErr = Object.assign(new Error('Release manifest Ed25519 signature verification failed'), {
+            code: 'E_UPDATE_SIGNATURE_INVALID',
+          })
+          lastErr = signatureErr
+          continue
+        }
+        const validated = sanitizeValidatedManifest(raw, {
+          allowLoopbackHttp,
+          repo,
+          allowCustomFeedHost,
+          preserveSigned: sigCheck.valid,
+        })
+        if (validated) {
+          const trust: ManifestTrust = sigCheck.valid
+            ? 'signed'
+            : isDirectGithubHostUrl(url, allowLoopbackHttp) || allowCustomFeedHost
+              ? 'direct-github'
+              : 'mirror-unsigned'
+          if (trust === 'mirror-unsigned') {
+            // Keep unsigned mirror as last-resort fallback, but ALWAYS attempt direct GitHub first
+            // so AA_MIRROR_PREFIX never starves trusted server self-upgrades!
+            if (!fallbackUnsignedMirror) fallbackUnsignedMirror = { manifest: validated, trust }
+            continue
+          }
+          return { manifest: validated, trust }
+        }
       } catch (err) {
         lastErr = err
       }
     }
 
-    // Fallback to GitHub Releases API when latest release has not uploaded update-manifest.json
-    if (!customFeedUrl) {
+    // Fallback to GitHub Releases API when latest release has not uploaded update-manifest.json.
+    // Disabled when an Ed25519 public key is pinned so unsigned API responses can never bypass signature enforcement.
+    if (!customFeedUrl && !signatureErr && !publicKeyPem) {
       try {
         const ghRaw = await fetchJson(`https://api.github.com/repos/${repo}/releases/latest`, false, {
           accept: 'application/vnd.github+json',
@@ -368,7 +603,7 @@ export function createUpdateManifestProxy(opts: UpdateManifestProxyOptions = {})
           const assets = Array.isArray(rec['assets']) ? rec['assets'] as Array<Record<string, unknown>> : []
           const shaAsset = assets.find((a) => a?.['name'] === 'SHA256SUMS.txt' && typeof a['browser_download_url'] === 'string')
           if (shaAsset && typeof shaAsset['browser_download_url'] === 'string') {
-            if (isSafeManifestUrl(shaAsset['browser_download_url'], false)) {
+            if (isAllowedReleaseAssetUrl(shaAsset['browser_download_url'], repo, false, false)) {
               try {
                 const txt = await fetchText(shaAsset['browser_download_url'], false)
                 if (txt) checksums = parseSha256Sums(txt)
@@ -376,44 +611,51 @@ export function createUpdateManifestProxy(opts: UpdateManifestProxyOptions = {})
             }
           }
           const normalized = normalizeGitHubReleasePayload(rec, checksums, repo, env)
-          if (normalized) return normalized
+          if (normalized) return { manifest: normalized, trust: 'direct-github' }
         }
       } catch (err) {
         lastErr = err
       }
     }
 
-    throw lastErr instanceof Error ? lastErr : new Error('Unable to load update manifest')
+    if (fallbackUnsignedMirror && !signatureErr) {
+      return fallbackUnsignedMirror
+    }
+
+    const finalErr = signatureErr ?? lastErr
+    throw finalErr instanceof Error ? finalErr : new Error('Unable to load update manifest')
   }
 
   return {
-    async getManifest(opts: { refresh?: boolean } = {}): Promise<{ manifest: Record<string, unknown>; cached: boolean; fetchedAt: number }> {
+    async getManifest(opts: { refresh?: boolean } = {}): Promise<{ manifest: Record<string, unknown>; cached: boolean; fetchedAt: number; trust: ManifestTrust }> {
       const now = nowFn()
       const ageMs = now - cachedAt
       if (cachedManifest && ageMs < cacheTtlMs) {
         // Respect minimum refresh cooldown so `?refresh=1` cannot amplify upstream traffic
         if (!opts.refresh || ageMs < minRefreshCooldownMs) {
-          return { manifest: cachedManifest, cached: true, fetchedAt: cachedAt }
+          return { manifest: cachedManifest, cached: true, fetchedAt: cachedAt, trust: cachedTrust }
         }
       }
       if (!inFlight) {
         inFlight = loadFresh()
-          .then((m) => {
-            cachedManifest = m
+          .then((res) => {
+            cachedManifest = res.manifest
+            cachedTrust = res.trust
             cachedAt = nowFn()
-            return m
+            return res
           })
           .finally(() => {
             inFlight = null
           })
       }
       try {
-        const manifest = await inFlight
-        return { manifest, cached: false, fetchedAt: cachedAt }
+        const res = await inFlight
+        return { manifest: res.manifest, cached: false, fetchedAt: cachedAt, trust: res.trust }
       } catch (err) {
-        // Serve stale cached manifest if upstream is transiently unreachable
-        if (cachedManifest) {
-          return { manifest: cachedManifest, cached: true, fetchedAt: cachedAt }
+        const errCode = (err as { code?: string } | null)?.code
+        // Never mask Ed25519 signature rejection or serve unbounded stale cache (> 24h)
+        if (cachedManifest && errCode !== 'E_UPDATE_SIGNATURE_INVALID' && nowFn() - cachedAt <= MAX_STALE_CACHE_AGE_MS) {
+          return { manifest: cachedManifest, cached: true, fetchedAt: cachedAt, trust: cachedTrust }
         }
         throw err
       }

@@ -10,6 +10,8 @@ SupplementaryGroups=anywhereai-vault
 WorkingDirectory=/opt/anywhereai/current
 Environment=AA_VAULT=/var/lib/anywhereai/vault
 Environment=HOME=/var/lib/anywhereai/home
+Environment=MALLOC_ARENA_MAX=2
+Environment=VIPS_CONCURRENCY=1
 EnvironmentFile=/etc/anywhereai/core.env
 ExecStart=/opt/anywhereai/runtime/current-bin/node packages/core/dist/main.js
 Restart=on-failure
@@ -21,7 +23,7 @@ CapabilityBoundingSet=
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/var/lib/anywhereai/data /var/lib/anywhereai/vault /var/lib/anywhereai/home
+ReadWritePaths=/var/lib/anywhereai/data /var/lib/anywhereai/vault /var/lib/anywhereai/home -/var/lib/anywhereai/run/upgrader
 InaccessiblePaths=-/etc/anywhereai -/var/lib/anywhereai-chief -/opt/anywhereai/acme
 MemoryHigh=550M
 MemoryMax=700M

@@ -187,6 +187,11 @@ export function buildUpdateManifest(opts = {}) {
     const m = /^(\d+)\.(\d+)\./.exec(version)
     return m ? `${Number(m[1])}.${Number(m[2])}.0` : version
   })()
+  const webOnlyRelease = Boolean(
+    opts.webOnly === true ||
+    webBundleMeta?.webOnly === true ||
+    rootPkg?.anywhereai?.webOnlyRelease === true,
+  )
   const webBundle = inspectAsset(dir, 'anywhereai-web-bundle.tar.gz', baseUrl, {
     strategy: 'hot-reload',
     webVersion: typeof webBundleMeta?.webVersion === 'string' && webBundleMeta.webVersion.trim()
@@ -196,6 +201,7 @@ export function buildUpdateManifest(opts = {}) {
       ? webBundleMeta.minNativeVersion.trim()
       : (opts.webMinNativeVersion || defaultMinNative),
     signed: Boolean(webBundleMeta?.signed),
+    ...(webOnlyRelease ? { webOnly: true } : {}),
   })
 
   const manifest = {
@@ -234,6 +240,7 @@ if (isDirectRun) {
   let migrationsDir = join(REPO_ROOT, 'server/core/migrations')
   let outPath = ''
   let baseUrl = ''
+  let webOnly = false
 
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]
@@ -244,11 +251,12 @@ if (isDirectRun) {
     else if (a === '--migrations' && argv[i + 1]) migrationsDir = argv[++i]
     else if (a === '--base-url' && argv[i + 1]) baseUrl = argv[++i]
     else if (a === '--out' && argv[i + 1]) outPath = argv[++i]
+    else if (a === '--web-only') webOnly = true
     else if (a === '--keygen') {
       const { publicKey, privateKey } = generateKeyPairSync('ed25519')
       console.log('# Store AA_RELEASE_SIGN_KEY in GitHub Repository Secrets:')
       console.log(privateKey.export({ type: 'pkcs8', format: 'pem' }).toString())
-      console.log('# Pin PINNED_RELEASE_PUBLIC_KEY_PEM in desktop/src/release-config.cjs:')
+      console.log('# Pin PINNED_RELEASE_PUBLIC_KEY_PEM in desktop/src/release-config.cjs, server/core/src/http/updateManifest.ts, and ops/server-upgrader-daemon.mjs:')
       console.log(publicKey.export({ type: 'spki', format: 'pem' }).toString())
       process.exit(0)
     }
@@ -265,6 +273,7 @@ if (isDirectRun) {
     notesPath,
     migrationsDir,
     ...(baseUrl ? { baseUrl } : {}),
+    ...(webOnly ? { webOnly: true } : {}),
   })
   const json = JSON.stringify(manifest, null, 2) + '\n'
   if (outPath) {

@@ -10,8 +10,9 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import { fileURLToPath } from 'node:url'
-import Fastify, { type FastifyBaseLogger, type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify'
+import Fastify, { LogController, type FastifyBaseLogger, type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify'
 import { createUpdateManifestProxy } from './updateManifest.ts'
+import { createServerUpgrader } from './serverUpgrader.ts'
 import fastifyWebsocket from '@fastify/websocket'
 import { z } from 'zod'
 import { terminalRoutes } from './terminals.ts'
@@ -213,7 +214,7 @@ export interface ServerDeps { hub: Hub; log: Log; cfg: Config; tokenize?: Tokeni
 
 export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, chief, monitor, tasks, embedder, projects, speech }: ServerDeps): Promise<FastifyInstance> {
   const nowFn = chiefNow ?? Date.now
-  const app: FastifyInstance = Fastify({ loggerInstance: log as unknown as FastifyBaseLogger, trustProxy: cfg.AA_TRUST_PROXY, bodyLimit: 2_097_152, keepAliveTimeout: 65_000, requestTimeout: 0, forceCloseConnections: true, requestIdHeader: false, genReqId: () => newId('req').slice(0, 20) })
+  const app: FastifyInstance = Fastify({ loggerInstance: log as unknown as FastifyBaseLogger, ...(process.env.AA_HTTP_REQUEST_LOG !== '1' ? { logController: new LogController({ disableRequestLogging: true }) } : {}), trustProxy: cfg.AA_TRUST_PROXY, bodyLimit: 2_097_152, keepAliveTimeout: 65_000, requestTimeout: 0, forceCloseConnections: true, requestIdHeader: false, genReqId: () => newId('req').slice(0, 20) })
   await app.register(fastifyWebsocket, { options: { maxPayload: cfg.AA_MAX_FRAME_BYTES * 2 } })
   const rest = new RateLimiter(cfg.AA_REST_RATE_PER_MIN, 60_000)
 
@@ -280,6 +281,16 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
   }
 
   const updateManifestProxy = createUpdateManifestProxy()
+  const serverUpgrader = createServerUpgrader({
+    currentVersion: CORE_VERSION,
+    getManifest: (o) => updateManifestProxy.getManifest(o),
+    countActiveSessions: async () => {
+      const r = await hub.store.list({ state: 'running', limit: 50 })
+      return Array.isArray(r?.sessions) ? r.sessions.length : 0
+    },
+  })
+  serverUpgrader.startAutoStage()
+  app.addHook('onClose', async () => { serverUpgrader.stop() })
   const CLIENT_VERSION_RE = /^[0-9A-Za-z][0-9A-Za-z._+-]{0,39}$/
   const ZERO_PLACEHOLDER_VERSION_RE = /^0+(?:\.0+)*(?:[-+].*)?$/
   const cleanDeviceVersion = (v: unknown): string | undefined => {
@@ -342,6 +353,9 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
     }
   }
 
+  const canReadUpgradeDiagnostics = (p: Principal): boolean =>
+    p.kind === 'admin' || (p.kind === 'token' && p.scope === 'full' && p.agent !== true)
+
   // ── health / metrics / version ────────────────────────────────────────────────────────────────────────
   app.get('/healthz', async () => ({ ok: true, version: CORE_VERSION }))
   app.get('/api/v1/healthz', async () => ({ ok: true, version: CORE_VERSION }))
@@ -359,23 +373,86 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
     } catch {
       /* schema_migrations may not exist in lightweight in-memory fixtures */
     }
+    const selfUpgrade = await serverUpgrader
+      .getStatus(true, { includeDiagnostics: canReadUpgradeDiagnostics(p) })
+      .catch(() => null)
     return {
       version: CORE_VERSION,
       platform: process.platform,
       arch: process.arch,
       migrationCount,
       latestMigration,
+      ...(selfUpgrade ? { selfUpgrade } : {}),
     }
   })
+
+  const ServerUpgradeStageBody = z.object({
+    mirrorPrefix: z.string().max(512).optional(),
+    refresh: z.boolean().optional(),
+  })
+  const ServerUpgradeApplyBody = z.object({
+    force: z.boolean().optional(),
+    mirrorPrefix: z.string().max(512).optional(),
+    refresh: z.boolean().optional(),
+  })
+
+  app.get('/api/v1/server/upgrade/status', async (req) => {
+    const p = await clientAuth(req, 'read')
+    return await serverUpgrader.getStatus(true, { includeDiagnostics: canReadUpgradeDiagnostics(p) })
+  })
+  app.post('/api/v1/server/upgrade/stage', async (req, reply) => {
+    const p = await clientAuth(req, 'full')
+    const b = parse(ServerUpgradeStageBody, req.body ?? {})
+    const res = await serverUpgrader.stageLatest(b)
+    await hub.auth.audit(p, 'server.upgrade.stage', 'server', null, {
+      ok: res.ok,
+      ...('targetVersion' in res && res.targetVersion ? { targetVersion: res.targetVersion } : {}),
+      ...('alreadyUpToDate' in res && res.alreadyUpToDate ? { alreadyUpToDate: true } : {}),
+      ...('alreadyStaged' in res && res.alreadyStaged ? { alreadyStaged: true } : {}),
+      ...('code' in res && res.code ? { code: res.code } : {}),
+    })
+    if (res.ok && 'accepted' in res && res.accepted) {
+      reply.code(202)
+    }
+    return res
+  })
+  app.post('/api/v1/server/upgrade/apply', async (req, reply) => {
+    const p = await clientAuth(req, 'full')
+    const b = parse(ServerUpgradeApplyBody, req.body ?? {})
+    const res = await serverUpgrader.applyLatest(b)
+    await hub.auth.audit(p, 'server.upgrade.apply', 'server', null, {
+      ok: res.ok,
+      force: Boolean(b.force),
+      ...('fromVersion' in res && res.fromVersion ? { fromVersion: res.fromVersion } : {}),
+      ...('toVersion' in res && res.toVersion ? { toVersion: res.toVersion } : {}),
+      ...('needsForce' in res && res.needsForce ? { needsForce: true, activeSessionsCount: res.activeSessionsCount } : {}),
+      ...('code' in res && res.code ? { code: res.code } : {}),
+    })
+    if (res.ok && 'accepted' in res && res.accepted) {
+      reply.code(202)
+    }
+    return res
+  })
+  app.post('/api/v1/server/upgrade/cancel', async (req) => {
+    const p = await clientAuth(req, 'full')
+    const res = await serverUpgrader.cancelStage()
+    await hub.auth.audit(p, 'server.upgrade.cancel', 'server', null, {
+      ok: res.ok,
+      canceled: res.canceled,
+    })
+    return res
+  })
+
   app.get('/api/v1/update/manifest', async (req, reply) => {
     rest.hit(req.ip)
     const p = await clientAuth(req)
     await maybeRecordClientVersion(p, req)
     const refresh = (req.query as Record<string, string | undefined> | undefined)?.['refresh'] === '1'
     try {
-      const { manifest, cached, fetchedAt } = await updateManifestProxy.getManifest({ refresh })
+      const { manifest, cached, fetchedAt, trust } = await updateManifestProxy.getManifest({ refresh })
       reply.header('x-aa-manifest-cached', cached ? '1' : '0')
       reply.header('x-aa-manifest-fetched-at', String(fetchedAt))
+      reply.header('x-aa-manifest-trust', trust)
       return manifest
     } catch (err) {
       throw new ProtocolError('E_CONNECTOR_UNAVAILABLE', err instanceof Error ? err.message : 'Unable to fetch update manifest')
@@ -398,7 +475,7 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
     reply.header('access-control-allow-origin', '*')
     reply.header('access-control-allow-methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS')
     reply.header('access-control-allow-headers', 'authorization,content-type,accept,last-event-id,range,if-none-match,x-attachment-name,x-attachment-kind,x-session-id,x-asset-path,x-doc-path,x-asset-name,x-watcher-token,x-aa-app-version')
-    reply.header('access-control-expose-headers', 'content-disposition,content-length,content-range,etag,x-content-sha256,x-file-size,x-file-mtime,x-file-path,x-aa-manifest-cached,x-aa-manifest-fetched-at')
+    reply.header('access-control-expose-headers', 'content-disposition,content-length,content-range,etag,x-content-sha256,x-file-size,x-file-mtime,x-file-path,x-aa-manifest-cached,x-aa-manifest-fetched-at,x-aa-manifest-trust')
     reply.header('access-control-max-age', '600')
   })
   // Explicit OPTIONS routes: Fastify runs request hooks only after a route matches, so the wildcard hook above
@@ -2147,7 +2224,9 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
       'access-control-expose-headers': initialCursor !== undefined ? 'x-sse-cursor, x-sse-stream-id' : 'x-sse-stream-id',
     })
     raw.write(': ok\n\n')
-    const maxBacklog = 4_000_000
+    const maxBacklog = Math.max(262_144, cfg.AA_STREAM_MAX_BACKLOG)
+    const maxQueuedFrames = 2_000
+    const maxQueuedBytes = Math.max(4_194_304, maxBacklog * 4)
     const coalesceMs = cfg.AA_COALESCE_MS
     let closed = false
     let buffering = true
@@ -2155,7 +2234,18 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
     let offRevoke: (() => void) | undefined
     let abortDrain: (() => void) | undefined
     const held: Array<{ wire: StreamMsg; replayId?: number }> = []
+    let heldBytes = 0
     const livePending: Array<{ wire: StreamMsg; replayId?: number }> = []
+    let livePendingBytes = 0
+    const approxWireBytes = (w: StreamMsg): number => {
+      if (w.type === 'event') {
+        const e = w.event as unknown as Record<string, unknown>
+        if (typeof e['text'] === 'string') return e['text'].length * 2 + 128
+        if (typeof e['output'] === 'string') return e['output'].length * 2 + 128
+        try { return JSON.stringify(e).length } catch { return 512 }
+      }
+      return 256
+    }
     let coalesceTimer: ReturnType<typeof setTimeout> | undefined
     const onGone = (): void => cleanup('client_gone')
     const onErr = (): void => cleanup('client_error')
@@ -2164,7 +2254,9 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
       closed = true
       buffering = false
       held.length = 0
+      heldBytes = 0
       livePending.length = 0
+      livePendingBytes = 0
       if (coalesceTimer !== undefined) { clearTimeout(coalesceTimer); coalesceTimer = undefined }
       if (reason === 'slow_consumer') hub.fanout.stats.slowConsumers++
       clientStreams.delete(cleanup)
@@ -2235,6 +2327,7 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
     const flushLivePending = (): void => {
       if (closed || livePending.length === 0) return
       const batch = livePending.splice(0, livePending.length)
+      livePendingBytes = 0
       // Preserve 1:1 durable `seq` fidelity per SessionEvent (never collapse multiple DB seqs into one synthetic
       // `coalescedFromSeq` event on the global mux, which breaks seq-based gap healing / snapshot merging on clients),
       // while still batching SSE wire frames into a single `raw.write()` syscall per `coalesceMs` window.
@@ -2272,13 +2365,15 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
         return
       }
       livePending.push({ wire, ...(replayId !== undefined ? { replayId } : {}) })
-      if (livePending.length > 5_000) cleanup('slow_consumer')
+      livePendingBytes += approxWireBytes(wire)
+      if (livePending.length > maxQueuedFrames || livePendingBytes > maxQueuedBytes) cleanup('slow_consumer')
     }
     detach = hub.fanout.attachAll((sessionId, msg, replayId) => {
       if (closed) return
       const wire = msg.type === 'reset' && !msg.sessionId && sessionId ? { ...msg, sessionId } : msg
       if (buffering) {
-        if (held.length >= 5_000) { cleanup('slow_consumer'); return }
+        heldBytes += approxWireBytes(wire)
+        if (held.length >= maxQueuedFrames || heldBytes > maxQueuedBytes) { cleanup('slow_consumer'); return }
         held.push({ wire, ...(replayId !== undefined ? { replayId } : {}) })
         return
       }

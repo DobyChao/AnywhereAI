@@ -132,11 +132,11 @@ try {
 
   const opsDest = join(stage, 'ops')
   mkdirSync(opsDest, { recursive: true })
-  for (const f of ['provision-monitor.mjs', 'upgrade-server.sh', 'anywhereai-core.service', 'anywhereai-chief.service', 'nginx-anywhereai.conf']) {
+  for (const f of ['provision-monitor.mjs', 'upgrade-server.sh', 'server-upgrader-daemon.mjs', 'anywhereai-core.service', 'anywhereai-chief.service', 'anywhereai-upgrader.service', 'nginx-anywhereai.conf']) {
     const src = join(platform, 'ops', f)
     if (existsSync(src)) {
       cpSync(src, join(opsDest, f))
-      if (f.endsWith('.sh')) chmodSync(join(opsDest, f), 0o755)
+      if (f.endsWith('.sh') || f === 'server-upgrader-daemon.mjs') chmodSync(join(opsDest, f), 0o755)
     }
   }
 
