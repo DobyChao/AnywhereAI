@@ -19,7 +19,7 @@ import type { AcpAgentSpec, AcpDialectHooks, AcpPermissionModes } from './acp-di
 
 export const AGENT_PROFILES_FILENAME = 'agent-profiles.json'
 
-export const RESERVED_PROFILE_IDS = new Set(['dsh', 'ds-bot', 'chief', 'super'])
+export const RESERVED_PROFILE_IDS = new Set(['dsh', 'ds-bot', 'chief', 'super', 'zcode'])
 export const STRUCTURED_EXTENDABLE_IDS = new Set(['claude', 'codex'])
 
 const PROFILE_ID_RE = /^[a-z0-9][a-z0-9_-]{1,39}$/

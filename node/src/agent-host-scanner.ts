@@ -34,6 +34,7 @@ import {
 } from './adapters/registry.ts'
 import type { ProviderOwnershipJournal } from './runtime/ownership-journal.ts'
 import type { AgentAdapter } from './adapters/types.ts'
+import { findZCode, scanZCodeAgent } from './adapters/zcode.ts'
 
 const RESERVED_BUILTIN_IDS = new Set(['dsh', 'ds-bot', 'chief', 'ag_chief'])
 
@@ -220,6 +221,7 @@ export async function scanHostCliAgents(opts: HostCliScanOptions = {}): Promise<
   const profiles = opts.profiles ?? loadSafeHostAgentProfiles(home, opts.aaHomeDir)
   const includeMissing = opts.includeMissing !== false
 
+  const zcode = scanZCodeAgent({ selected: selectedSet.has('zcode'), searchPath: basePath, extraSearchDirs: searchDirs, env: extraEnv })
   const structuredBase = await Promise.all(
     (['claude', 'codex'] as const).map(async (id): Promise<ScannedDeviceAgent> => {
       const name = id === 'claude' ? 'Claude Code' : 'Codex'
@@ -358,7 +360,7 @@ export async function scanHostCliAgents(opts: HostCliScanOptions = {}): Promise<
       ...(a.installHint ? { installHint: a.installHint } : {}),
     }))
 
-  const all = [...structuredBase, ...extraStructured, ...acpCards]
+  const all = [...structuredBase, await zcode, ...extraStructured, ...acpCards]
   return includeMissing ? all : all.filter((a) => a.installed)
 }
 
@@ -408,6 +410,9 @@ export function buildDynamicCliAgent(
   } else if (cleanId === 'codex') {
     displayName = 'Codex'
     resolvedBin = findExecutable('codex', mergedPath, searchDirs)
+  } else if (cleanId === 'zcode') {
+    displayName = 'ZCode CLI'
+    resolvedBin = findZCode('zcode', mergedPath, searchDirs)
   } else {
     const sp = resolveStructuredProfile(cleanId, profiles)
     if (sp) {

@@ -74,6 +74,10 @@ export function buildResumeTerminalCommand(input: TerminalHandoffInput): Termina
   let label = ''
 
   switch (agent) {
+    case 'zcode':
+      cliCmd = ref ? `zcode --resume ${shellQuote(ref)}` : 'zcode'
+      label = ref ? 'Resume in ZCode CLI' : 'Open ZCode CLI'
+      break
     case 'claude':
     case 'claude-acp':
       cliCmd = ref ? `claude --resume ${shellQuote(ref)}` : 'claude'
@@ -202,6 +206,8 @@ export function buildLoginTerminalCommand(
 
   const resolve = (id: string): TerminalLoginSpec | null => {
     switch (id) {
+      case 'zcode':
+        return { agent: id, command: 'zcode login', mode: 'browser_oauth' }
       case 'claude':
       case 'claude-acp':
       case 'claude-code':

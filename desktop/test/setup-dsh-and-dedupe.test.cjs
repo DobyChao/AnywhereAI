@@ -42,6 +42,31 @@ function makeFakeManager(initialState = "stopped") {
   };
 }
 
+test("desktop discovers ZCode CLI and enables it as a structured device agent", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "aa-zcode-setup-"));
+  const oldPath = process.env.PATH;
+  const manager = makeFakeManager();
+  const rt = createSetupRuntime({
+    app: makeFakeApp(root, root), safeStorage: makeSafeStorage(),
+    webIndex: path.join(root, "index.html"), getManager: () => manager,
+  });
+  t.after(async () => {
+    process.env.PATH = oldPath;
+    await rt.shutdown();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const win = process.platform === "win32";
+  const cli = path.join(root, win ? "zcode.cjs" : "zcode");
+  fs.writeFileSync(cli, "#!/usr/bin/env node\nconsole.log('zcode --prompt --json --mode --resume')\n", { mode: 0o755 });
+  if (win) fs.writeFileSync(path.join(root, "zcode.cmd"), '@node "%~dp0\\zcode.cjs" %*\r\n');
+  process.env.PATH = [root, path.dirname(process.execPath), oldPath].join(path.delimiter);
+  const card = (await rt.scanAgents()).find(a => a.id === "zcode");
+  assert.equal(card?.installed, true);
+  assert.equal(card.transport, undefined);
+  await rt.enableAgents({ ids: ["zcode"] });
+  assert.equal(rt.configuredAgents().find(a => a.id === "zcode")?.adapter.kind, "zcode");
+});
+
 test("scanAgents, configureModel, enableAgents, and remote adapters never expose or register bundled dsh as a standalone device CLI", async (t) => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "aa-setup-no-dsh-"));
   const userDataDir = path.join(tmpDir, "userdata");

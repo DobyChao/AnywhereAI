@@ -2832,6 +2832,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager,
       await mod.refreshSearchDirs().catch(() => undefined);
     }
     if (signal?.aborted || disposed) return [];
+    const zcode = mod.scanZCodeAgent?.({ selected: (data.agentIds ?? []).includes('zcode') });
     const cli = await Promise.all(
       ["claude", "codex"].map(async (id) => {
         const bin = installedAgent(mod, id);
@@ -2945,6 +2946,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager,
     // as a selectable local CLI/device agent.
     return [
       ...cli,
+      ...(zcode ? [await zcode] : []),
       ...extraStructuredCards,
       ...acpCards,
     ];
@@ -3428,6 +3430,10 @@ function createSetupRuntime({ app, safeStorage, webIndex, getWebDir, getManager,
     const agentProfiles = safeAgentProfiles(mod);
     for (const id of selectedIds) {
       // Generic ACP dialect agents (22+ built-in dialects, profile overrides/extensions, and custom ACP agents).
+      if (id === 'zcode') {
+        result.push({ id, name: 'ZCode CLI', adapter: mod.createRegisteredAdapter(id) });
+        continue;
+      }
       const acpSpec = typeof mod.getAcpAgentSpec === 'function' ? mod.getAcpAgentSpec(id, customSpecs, agentProfiles) : undefined;
       if (acpSpec && typeof mod.createDialectAcpAdapter === 'function') {
         const adapter = mod.createDialectAcpAdapter(id, { customSpecs, profiles: agentProfiles });

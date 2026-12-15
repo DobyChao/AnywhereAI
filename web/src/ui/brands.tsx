@@ -173,7 +173,7 @@ export function brandOfAgent(agent: { id?: string; name?: string; kind?: string;
     if (/opencode/.test(s)) return 'opencode'
     if (/copilot/.test(s)) return 'copilot'
     if (/\bgrok\b/.test(s)) return 'grok'
-    if (/\bglm\b|glm-cli|zhipu/.test(s)) return 'zhipu'
+    if (/\bglm\b|glm-cli|zhipu|\bzcode\b/.test(s)) return 'zhipu'
     if (/\bkiro\b/.test(s)) return 'kiro'
     if (/\bkilo\b|kilocode/.test(s)) return 'kilo'
     if (/\bgoose\b/.test(s)) return 'goose'

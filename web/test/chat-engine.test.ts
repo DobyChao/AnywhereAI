@@ -207,6 +207,7 @@ test('terminalHandoff: builds shell-safe resume commands for Claude, Codex, Anti
   const codex = buildResumeTerminalCommand({ agentId: 'dev_1:codex', engineRef: 'thr_123', cwd: '/repo' })
   assert.ok(codex)
   assert.equal(codex.command, `cd '/repo' && codex resume 'thr_123'`)
+  assert.equal(buildResumeTerminalCommand({ agentId: 'dev_1:zcode', engineRef: 'sess_abc' })?.command, "zcode --resume 'sess_abc'")
 
   const agyA = buildResumeTerminalCommand({ agentId: 'dev_1:antigravity', engineRef: 'conv-aaa-111', cwd: '/work/proj-a' })
   const agyB = buildResumeTerminalCommand({ agentId: 'dev_1:antigravity', engineRef: 'conv-bbb-222', cwd: '/work/proj-b' })

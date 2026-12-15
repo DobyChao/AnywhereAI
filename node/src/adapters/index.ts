@@ -1,6 +1,7 @@
 export * from './types.ts'
 export * from './emitter.ts'
 export * from './env.ts'
+export { scanZCodeAgent, createZCodeAdapter } from './zcode.ts'
 export * from './jsonrpc.ts'
 export { createClaudeAdapter } from './claude.ts'
 export { ClaudeSdkSession, NEVER_AUTO_APPROVE_TOOLS, cloneClaudeTranscriptAsync, rewriteClaudeTranscriptForFork } from './claude-sdk.ts'

@@ -26,6 +26,7 @@ import {
 import { createDialectAcpAdapter } from './acp.ts'
 import { createClaudeAdapter } from './claude.ts'
 import { createCodexAdapter } from './codex.ts'
+import { createZCodeAdapter } from './zcode.ts'
 import type { ProviderOwnershipJournal } from '../runtime/ownership-journal.ts'
 import type { AgentAdapter, AgentAdapterMetadata, PermissionTier, RemoteSpawnTransport } from './types.ts'
 
@@ -48,7 +49,7 @@ export interface ScannedAcpAgent {
   interop?: AcpInteropInfo
 }
 
-export const BUILTIN_STRUCTURED_AGENT_IDS = ['claude', 'codex', 'dsh'] as const
+export const BUILTIN_STRUCTURED_AGENT_IDS = ['claude', 'codex', 'zcode', 'dsh'] as const
 export const BUILTIN_ACP_AGENT_IDS: readonly string[] = ACP_LAUNCH_SPECS.map((s) => s.id)
 export const ALL_KNOWN_AGENT_IDS: readonly string[] = [...BUILTIN_STRUCTURED_AGENT_IDS, ...BUILTIN_ACP_AGENT_IDS]
 export const KNOWN_PROFILE_BASE_IDS: ReadonlySet<string> = new Set(['claude', 'codex', ...BUILTIN_ACP_AGENT_IDS])
@@ -60,6 +61,7 @@ export function isKnownAgentId(
 ): boolean {
   return id === 'claude'
     || id === 'codex'
+    || id === 'zcode'
     || id === 'dsh'
     || resolveStructuredProfile(id, profiles) !== undefined
     || getAcpAgentSpec(id, customSpecs, profiles) !== undefined
@@ -272,6 +274,10 @@ export function createRegisteredAdapter(
     extraSearchDirs?: readonly string[]
   } = {},
 ): AgentAdapter {
+  if (id === 'zcode') {
+    if (opts.remote) throw new Error('ZCode requires a local CLI on the device node')
+    return createZCodeAdapter({ command: opts.command ?? 'zcode', ...(opts.env ? { env: opts.env } : {}) })
+  }
   const structuredProfile = resolveStructuredProfile(id, opts.profiles)
   if (structuredProfile) {
     const mergedEnv = { ...(structuredProfile.env ?? {}), ...(opts.env ?? {}) }

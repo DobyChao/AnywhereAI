@@ -1476,7 +1476,7 @@ const BY_ID = new Map<string, AcpAgentSpec>(ACP_LAUNCH_SPECS.map((s) => [s.id, s
 
 export { isBundledDshRuntimePath }
 
-const RESERVED_CUSTOM_IDS = new Set(['dsh', 'ds-bot', 'claude', 'codex', 'chief', 'super'])
+const RESERVED_CUSTOM_IDS = new Set(['dsh', 'ds-bot', 'claude', 'codex', 'zcode', 'chief', 'super'])
 const CUSTOM_ID_RE = /^[a-z0-9][a-z0-9_-]{1,39}$/
 
 export function validateCustomAcpAgent(raw: unknown): CustomAcpAgentConfig {
