@@ -1238,8 +1238,8 @@ test('materializeBotExecutorSandbox stages Antigravity headless OAuth token into
       memoryMcpPath: '/api/v1/bots/chief/mcp',
       expectedTools: ['session_list'],
       expectedMemoryTools: ['memory_read'],
-      isolated: true,
-      strictMcp: true,
+      isolated: true as const,
+      strictMcp: true as const,
       ...overrides,
     })
 
@@ -1630,6 +1630,9 @@ test('DeviceNode persists botIsolationRequired & botId across restart and reject
     assert.equal(a2.openCalls[0]?.hasBotRuntime, true)
     assert.equal(a2.openCalls[0]?.botId, 'bot_persist_1')
     assert.equal(a2.openCalls[0]?.engineRef, 'agy-conv-persist-1')
+
+    await hub.call('node.session.configure', { sessionId: a2.openCalls[0]!.sessionId, model: 'gemini-4-hydrogen', effort: 'high' })
+    assert.equal(existsSync(join(stateDir, 'agent-prefs.json')), false, 'isolated Bot must not change shared CLI defaults')
 
     await hub.call('node.session.send', {
       sessionId: 'S_BOT_PERSIST',

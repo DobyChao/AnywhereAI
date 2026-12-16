@@ -57,8 +57,10 @@ export async function createBotViaRegistry(input: {
 export async function updateBotRegistry(
   botId: string,
   patch: BotUpdatePatch,
-): Promise<{ bot: BotRegistryRecordView }> {
-  return hubClient.patch(`/api/v1/bots/${encodeURIComponent(botId)}`, patch, { timeoutMs: 20_000 })
+): Promise<{ bot: BotRegistryRecordView; deferred?: boolean }> {
+  // Cold Bot model changes can require both a session reopen and a configure RPC.
+  const timeoutMs = patch.model !== undefined || patch.effort !== undefined ? 65_000 : 20_000
+  return hubClient.patch(`/api/v1/bots/${encodeURIComponent(botId)}`, patch, { timeoutMs })
 }
 
 export async function listBotHosting(): Promise<{

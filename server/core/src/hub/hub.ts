@@ -2246,7 +2246,7 @@ export class Hub {
       if (patch.effort !== undefined) {
         prefPatch.effort = patch.effort === null ? null : (saved.effort ?? patch.effort)
       }
-      await this.persistAgentPreferences(deviceId, s.agent_id, prefPatch)
+      await this.persistAgentPreferences(deviceId, s.agent_id, prefPatch, s.bot_id)
     }
     if (patch.model !== undefined || patch.effort !== undefined) {
       this.catalogs.delete(`${deviceId}\u0000${s.agent_id}`)
@@ -2359,7 +2359,9 @@ export class Hub {
       }
       if (!s.device_id) throw new ProtocolError('E_DEVICE_OFFLINE', 'session has no device')
       const isBusy = s.state !== 'idle' || s.turn_active === true || (Array.isArray(s.pending_requests) && s.pending_requests.length > 0)
-      if (isBusy) {
+      // An offline Bot can accept settings for the next link, but cannot acknowledge them yet.
+      const offlineBot = patch.whenIdle === true && s.bot_id && !this.isOnline(s.device_id)
+      if (isBusy || offlineBot) {
         if (patch.whenIdle !== true) {
           throw new ProtocolError(
             'E_CONFLICT',
@@ -2442,7 +2444,7 @@ export class Hub {
     return hits[0]!
   }
 
-  private async persistAgentPreferences(deviceId: string, agentId: string, patch: AgentPreferencePatch): Promise<AgentPreference | null> {
+  private async persistAgentPreferences(deviceId: string, agentId: string, patch: AgentPreferencePatch, botId?: string | null): Promise<AgentPreference | null> {
     if (
       patch.permissionMode === undefined &&
       patch.modeId === undefined &&
@@ -2451,19 +2453,21 @@ export class Hub {
     ) {
       return null
     }
-    const saved = await this.agentPreferences.upsert(deviceId, agentId, patch)
+    // Several isolated Bots and ordinary sessions can share the same executor.
+    const preferenceId = botId ?? agentId
+    const saved = await this.agentPreferences.upsert(deviceId, preferenceId, patch)
     if (this.botRegistry && (patch.model !== undefined || patch.effort !== undefined)) {
       const sets: string[] = ['updated_at = $2']
-      const vals: unknown[] = [agentId, saved.updatedAt]
+      const vals: unknown[] = [preferenceId, saved.updatedAt]
       let idx = 3
       if (patch.model !== undefined) { sets.push(`model = $${idx++}`); vals.push(patch.model) }
       if (patch.effort !== undefined) { sets.push(`effort = $${idx++}`); vals.push(patch.effort) }
       await this.db.query(
         `UPDATE bots SET ${sets.join(', ')} WHERE status <> 'deleted' AND id = $1`,
         vals,
-      ).catch(() => undefined)
+      )
     }
-    this.fanout.publishGlobal({ type: 'agent_preferences_updated', deviceId, agentId, at: saved.updatedAt })
+    this.fanout.publishGlobal({ type: 'agent_preferences_updated', deviceId, agentId: preferenceId, at: saved.updatedAt })
     return saved
   }
 
@@ -2777,7 +2781,7 @@ export class Hub {
       } else if (cmdLower === 'effort' && argTrim && !/\s/.test(argTrim)) {
         prefPatch.effort = argTrim.toLowerCase() === 'default' ? null : argTrim.toLowerCase()
       }
-      await this.persistAgentPreferences(s.device_id, s.agent_id, prefPatch)
+      await this.persistAgentPreferences(s.device_id, s.agent_id, prefPatch, s.bot_id)
     }
     return res
   }
@@ -5560,7 +5564,46 @@ export class Hub {
       status?: string | undefined
     },
   ): Promise<void> {
-    // 1. Update cached `devices.node_hello` declarations on any non-revoked device advertising this Bot
+    // Locate primary session (if any) and sync title / model / effort / injection cache
+    let primarySessionId = bot.primarySessionId ?? null
+    if (!primarySessionId) {
+      const found = (await this.db.query<{ id: string }>(
+        `SELECT id FROM sessions
+          WHERE (bot_id = $1 OR (bot_id IS NULL AND (agent_id = $1 OR agent_id = $2)))
+            AND kind = 'normal' AND worker = false AND state <> 'archived'
+          ORDER BY created_at ASC, id ASC LIMIT 1`,
+        [bot.id, bot.executorKind === 'dsh-builtin' ? bot.hostAgentId ?? null : null],
+      )).rows[0]
+      primarySessionId = found?.id ?? null
+    }
+
+    if (patch.name !== undefined && primarySessionId) {
+      await this.store.patchTitle(primarySessionId, bot.name.slice(0, 80)).catch(() => undefined)
+    }
+
+    if (patch.name !== undefined || patch.role !== undefined || patch.instructions !== undefined) {
+      if (primarySessionId) this.clearSessionInjectionState(primarySessionId)
+    }
+
+    if (patch.model !== undefined || patch.effort !== undefined) {
+      const changes = {
+        ...(patch.model !== undefined ? { model: bot.model ?? null } : {}),
+        ...(patch.effort !== undefined ? { effort: bot.effort ?? null } : {}),
+      }
+      const session = primarySessionId ? await this.store.getRow(primarySessionId) : undefined
+      if (session && session.state !== 'archived' && session.device_id && bot.executorKind !== 'external-mcp') {
+        // Share the chat picker's serialized hydration, device acknowledgement and deferred flush.
+        await this.patchSession(session.id, { ...changes, whenIdle: true })
+      } else if (bot.hostDeviceId) {
+        await this.persistAgentPreferences(bot.hostDeviceId, bot.hostAgentId ?? bot.id, changes, bot.id)
+      }
+      if (bot.hostDeviceId) {
+        this.catalogs.delete(`${bot.hostDeviceId}\u0000${bot.id}`)
+        if (bot.hostAgentId) this.catalogs.delete(`${bot.hostDeviceId}\u0000${bot.hostAgentId}`)
+      }
+    }
+
+    // Update cached `devices.node_hello` declarations on any non-revoked device advertising this Bot
     if (patch.name !== undefined || patch.role !== undefined || patch.model !== undefined) {
       const devRows = (await this.db.query<{ id: string; node_hello: NodeHello | null }>(
         `SELECT id, node_hello FROM devices WHERE revoked_at IS NULL AND node_hello IS NOT NULL`,
@@ -5594,55 +5637,6 @@ export class Hub {
         })
         if (changed) {
           await this.saveNodeHello(row.id, { ...hello, agents: nextAgents, revision: Math.max(hello.revision + 1, 1) }, { force: true }).catch(() => undefined)
-        }
-      }
-    }
-
-    // 2. Locate primary session (if any) and sync title / model / effort / injection cache
-    let primarySessionId = bot.primarySessionId ?? null
-    if (!primarySessionId) {
-      const found = (await this.db.query<{ id: string }>(
-        `SELECT id FROM sessions
-          WHERE (bot_id = $1 OR agent_id = $1 OR ($2::text IS NOT NULL AND agent_id = $2))
-            AND kind = 'normal' AND worker = false AND state <> 'archived'
-          ORDER BY created_at ASC, id ASC LIMIT 1`,
-        [bot.id, bot.hostAgentId ?? null],
-      )).rows[0]
-      primarySessionId = found?.id ?? null
-    }
-
-    if (patch.name !== undefined && primarySessionId) {
-      await this.store.patchTitle(primarySessionId, bot.name.slice(0, 80)).catch(() => undefined)
-    }
-
-    if (patch.name !== undefined || patch.role !== undefined || patch.instructions !== undefined) {
-      if (primarySessionId) this.clearSessionInjectionState(primarySessionId)
-    }
-
-    if (patch.model !== undefined || patch.effort !== undefined) {
-      const prefDeviceId = bot.hostDeviceId ?? null
-      const prefAgentId = bot.hostAgentId ?? bot.id
-      if (prefDeviceId) {
-        const prefPatch: AgentPreferencePatch = {
-          ...(patch.model !== undefined ? { model: bot.model ?? null } : {}),
-          ...(patch.effort !== undefined ? { effort: bot.effort ?? null } : {}),
-        }
-        await this.persistAgentPreferences(prefDeviceId, prefAgentId, prefPatch).catch(() => undefined)
-        this.catalogs.delete(`${prefDeviceId}\u0000${prefAgentId}`)
-        if (prefAgentId !== bot.id) this.catalogs.delete(`${prefDeviceId}\u0000${bot.id}`)
-      }
-      if (primarySessionId) {
-        await this.store.applyConfigure(primarySessionId, {
-          ...(patch.model !== undefined ? { model: bot.model ?? null } : {}),
-          ...(patch.effort !== undefined ? { effort: bot.effort ?? null } : {}),
-        }).catch(() => undefined)
-        const sRow = await this.store.getRow(primarySessionId).catch(() => undefined)
-        if (sRow?.device_id && sRow.state === 'idle' && this.isOnline(sRow.device_id)) {
-          await this.callDevice(sRow.device_id, 'node.session.configure', {
-            sessionId: primarySessionId,
-            ...(patch.model !== undefined ? { model: bot.model ?? null } : {}),
-            ...(patch.effort !== undefined ? { effort: bot.effort ?? null } : {}),
-          }).catch(() => undefined)
         }
       }
     }

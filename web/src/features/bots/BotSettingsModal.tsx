@@ -448,6 +448,7 @@ export function BotSettingsModal({
     e?.preventDefault()
     if (!agent || !botId || savingModel) return false
     setSavingModel(true)
+    let deferred = false
     try {
       const cleanModel = modelDraft.trim() || null
       const cleanEffort = effortDraft.trim() || null
@@ -470,9 +471,9 @@ export function BotSettingsModal({
           && (!cleanModeId || !switched.permissionModeId || switched.permissionModeId === cleanModeId),
         )
         const needPermPatch = permChanged && !switchedPermMatches
-        const finalBot = (!modelOrEffortChanged && !needPermPatch && switched)
-          ? switched
-          : (await updateBotRegistry(botId, {
+        const result = (!modelOrEffortChanged && !needPermPatch && switched)
+          ? { bot: switched, deferred: false }
+          : await updateBotRegistry(botId, {
               model: cleanModel,
               effort: cleanEffort,
               ...(needPermPatch
@@ -481,7 +482,9 @@ export function BotSettingsModal({
                     ...(cleanModeId ? { permissionModeId: cleanModeId } : {}),
                   }
                 : {}),
-            })).bot
+            })
+        deferred = result.deferred === true
+        const finalBot = result.bot
         const nextPerm = normalizeBotPermissionMode(finalBot.permissionMode ?? permissionDraft)
         const nextModeId = (finalBot.permissionModeId ?? (needPermPatch ? cleanModeId : savedPermissionModeId) ?? '').trim()
         setRecord(finalBot)
@@ -514,7 +517,9 @@ export function BotSettingsModal({
         setPermissionTouched(false)
         await onUpdated?.()
       }
-      if (!opts?.silentToast) {
+      if (deferred) {
+        toast(t('botSettings.modelQueued'))
+      } else if (!opts?.silentToast) {
         toast(permChanged ? t('botSettings.runtimeSaved') : t('botSettings.modelSaved'), { tone: 'ok' })
       }
       if (opts?.closeOnSuccess) {

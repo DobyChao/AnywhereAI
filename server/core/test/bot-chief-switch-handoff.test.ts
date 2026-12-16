@@ -407,9 +407,13 @@ test('Cold-start Chief switch auto-creates primary session, SSH Relay devices ar
     assert.equal(createdSess?.bot_id, 'chief')
 
     // 3. After switching to Claude, explicitly setting Claude model & effort propagates to `node.session.open`!
-    await env.http('PATCH', '/api/v1/bots/chief', {
+    mac.device.handlers.set('node.session.configure', (p: any) => ({
+      session: { id: p.sessionId, agentId: 'claude', title: 'Anywhere', state: 'idle', startedBy: 'you', writes: true, model: p.model, effort: p.effort },
+    }))
+    const patched = await env.http('PATCH', '/api/v1/bots/chief', {
       body: { model: 'claude-opus-4-6', effort: 'max' },
     })
+    assert.equal(patched.status, 200, JSON.stringify(patched.body))
     mac.opens.length = 0
     await env.core.hub.ensureDeviceSession(coldSw.body.sessionId, { forceOpen: true })
     assert.equal(mac.opens.length, 1)
@@ -537,7 +541,7 @@ test('Hub proactively re-hydrates botRuntime via node.session.open after DeviceN
       body: { inputId: randomUUID(), text: 'first turn on link 1', when: 'now' },
     })
     assert.equal(m1.status, 202, JSON.stringify(m1.body))
-    await waitFor(() => link1.sends.length === 1, 5000, 'link1 send 1')
+    await waitFor(() => link1?.sends.length === 1, 5000)
     assert.equal(link1.opens.length, 1, 'initial turn opens session once with botRuntime')
     assert.equal(link1.opens[0]?.botRuntime?.botId, 'chief')
 
@@ -546,7 +550,7 @@ test('Hub proactively re-hydrates botRuntime via node.session.open after DeviceN
       body: { inputId: randomUUID(), text: 'second turn on link 1', when: 'now' },
     })
     assert.equal(m2.status, 202, JSON.stringify(m2.body))
-    await waitFor(() => link1.sends.length === 2, 5000, 'link1 send 2')
+    await waitFor(() => link1?.sends.length === 2, 5000)
     assert.equal(link1.opens.length, 1, 'same link must NOT redundantly re-open hydrated Bot session')
 
     // 2. Simulate DeviceNode restart: close link1 and reconnect link2 whose node.session.list STILL lists sessionId
@@ -559,7 +563,7 @@ test('Hub proactively re-hydrates botRuntime via node.session.open after DeviceN
       body: { inputId: randomUUID(), text: 'turn after device restart', when: 'now' },
     })
     assert.equal(m3.status, 202, JSON.stringify(m3.body))
-    await waitFor(() => link2.sends.length === 1, 5000, 'link2 send after restart')
+    await waitFor(() => link2?.sends.length === 1, 5000)
     assert.equal(link2.opens.length, 1, 'Hub MUST proactively call node.session.open with botRuntime on new link BEFORE node.session.send')
     assert.equal(link2.opens[0]?.botRuntime?.botId, 'chief')
     assert.equal(link2.opens[0]?.mode, 'resume', 'reopen preserves resume mode and engineRef')
@@ -574,7 +578,7 @@ test('Hub proactively re-hydrates botRuntime via node.session.open after DeviceN
       body: { inputId: randomUUID(), text: 'turn after executor-auth update', when: 'now' },
     })
     assert.equal(m4.status, 202, JSON.stringify(m4.body))
-    await waitFor(() => link2.sends.length === 2, 5000, 'link2 send after auth update')
+    await waitFor(() => link2?.sends.length === 2, 5000)
     assert.equal(link2.opens.length, 2, 'executor-auth update clears hydration cache and forces reopen with new credentials')
     assert.equal(link2.opens[1]?.botRuntime?.providerAuth?.apiKey, 'sk-ant-updated-bot-key')
   } finally {
@@ -615,11 +619,7 @@ test('Chief & custom bots default to full permissionMode, PATCH persists & syncs
       executorKind: 'dsh-builtin',
       title: 'Chief',
     })
-    await env.core.botRegistry.updateBot('chief', {
-      hostDeviceId: srv.deviceId,
-      hostAgentId: 'chief',
-      primarySessionId: createdPrimary.id,
-    })
+    await env.core.botRegistry.bindPrimarySession('chief', createdPrimary.id, srv.deviceId, 'chief')
 
     // 2. PATCH /api/v1/bots/chief -> 'write' persists, updates session, exports to DSH host, and pushes node.session.configure
     const patchWrite = await env.http('PATCH', '/api/v1/bots/chief', {
@@ -825,6 +825,71 @@ test('Rebound Chief (server/acp antigravity) is never hijacked by legacy POST /a
     assert.ok(listedRow, 'primary session appears in list')
     assert.equal(listedRow.commands, undefined, 'GET /api/v1/sessions list omits heavy commands catalog')
   } finally {
+    await env.close()
+  }
+})
+
+test('isolated Bot model changes hydrate before configure, defer while busy and propagate rejection', async () => {
+  const env = await makeEnv({})
+  const pair = await env.pairDevice('acp-test')
+  const device = new TestDevice(env, pair.token, 'acp-test')
+  device.meta = { capabilities: ['local-bot-host', 'bot-runtime-isolation'] }
+  device.agents = [decl('antigravity', 'cli', 'Antigravity', {
+    state: 'ready',
+    engine: { runtime: 'acp:antigravity' },
+    capabilities: { fork: 'none', ask: ['digest'], steer: false, queue: { supported: true, durable: false }, withdraw: false, discover: false, transport: 'acp', mcpServers: true },
+  })]
+  const calls: string[] = []
+  const meta = (id: string) => ({ id, agentId: 'antigravity', title: 'Chief', state: 'idle', startedBy: 'you', writes: true })
+  device.handlers.set('node.session.open', (p: any) => {
+    calls.push('open:' + p.botRuntime?.botId)
+    return { session: meta(p.sessionId), engineRef: 'test-ref' }
+  })
+  device.handlers.set('node.session.configure', (p: any) => {
+    calls.push('configure:' + p.model + ':' + p.effort)
+    if (p.model === 'rejected') throw Object.assign(new Error('unsupported model'), { code: 'E_VALIDATION' })
+    return { session: { ...meta(p.sessionId), model: p.model, effort: p.effort } }
+  })
+  try {
+    await device.connect()
+    const sw = await env.http('POST', '/api/v1/bots/chief/switch-mode', {
+      body: { executionMode: 'local', executorKind: 'acp', targetDeviceId: pair.deviceId, targetAgentId: 'antigravity' },
+    })
+    assert.equal(sw.status, 200, JSON.stringify(sw.body))
+    const sid = sw.body.sessionId as string
+    const patch = (body: object) => env.http('PATCH', '/api/v1/bots/chief', { body })
+    env.hub.clearHydratedBotSessionsForBot('chief')
+    calls.length = 0
+    const first = await patch({ model: 'gemini-4-hydrogen', effort: 'high' })
+    assert.equal(first.status, 200, JSON.stringify(first.body))
+    assert.deepEqual(calls, ['open:chief', 'configure:gemini-4-hydrogen:high'])
+
+    await device.append(sid, [ev(sid, 'turn_started', 101)])
+    await waitFor(async () => (await env.store.require(sid)).state === 'running')
+    const queued = await patch({ model: 'next' })
+    assert.equal(queued.status, 200)
+    assert.equal(queued.body.deferred, true)
+    assert.deepEqual(queued.body.pendingConfig, { model: 'next' })
+    assert.equal((await patch({ effort: 'low' })).status, 200)
+    assert.deepEqual(env.hub.getPendingSessionConfig(sid), { model: 'next', effort: 'low' })
+    assert.equal((await env.store.require(sid)).model, 'gemini-4-hydrogen')
+    assert.equal(calls.length, 2)
+    await device.append(sid, [ev(sid, 'turn_ended', 102)])
+    await waitFor(async () => (await env.store.require(sid)).model === 'next')
+    assert.equal(calls.at(-1), 'configure:next:low')
+
+    const chat = await env.http('PATCH', '/api/v1/sessions/' + sid, { body: { model: 'from-chat', effort: 'medium' } })
+    assert.equal(chat.status, 200)
+    const bot = await env.core.botRegistry.getBot('chief')
+    assert.equal(bot?.model, 'from-chat')
+    assert.equal(bot?.effort, 'medium')
+    assert.equal(await env.hub.agentPreferences.get(pair.deviceId, 'antigravity'), null)
+    const rejected = await patch({ model: 'rejected' })
+    assert.equal(rejected.body.error?.code, 'E_VALIDATION', JSON.stringify(rejected.body))
+    assert.equal((await env.store.require(sid)).model, 'from-chat')
+    assert.equal((await env.core.botRegistry.getBot('chief'))?.model, 'from-chat')
+  } finally {
+    await device.close()
     await env.close()
   }
 })

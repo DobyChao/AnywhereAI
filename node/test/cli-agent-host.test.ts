@@ -200,7 +200,8 @@ test('DeviceNode cliAgentHost advertises capability, hot-enables/disables withou
 
     // 1. Hello advertises `cli-agent-host` and starts with only `chief`
     const hello1 = node1.buildHello()
-    assert.ok(hello1.meta?.capabilities?.includes('cli-agent-host'))
+    assert.ok(Array.isArray(hello1.meta?.capabilities))
+    assert.ok(hello1.meta.capabilities.includes('cli-agent-host'))
     assert.deepEqual(hello1.agents.map((a) => a.id), ['chief'])
 
     // 2. Scan returns installed antigravity + missing gemini + cliHomeDir

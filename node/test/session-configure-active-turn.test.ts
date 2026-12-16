@@ -6,6 +6,7 @@
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
 import { mkdtempSync, mkdirSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -16,7 +17,7 @@ import { resolveLocations } from '../src/locations/resolve.ts'
 import { fileTokenStore } from '../src/link/token-store.ts'
 import { FakeHub, waitFor } from './helpers/fake-hub.ts'
 
-async function setup() {
+async function setup(configure?: AgentAdapter['configure']) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'aa-cfg-active-')))
   const homeDir = join(root, 'home'); mkdirSync(homeDir)
   const workspace = join(root, 'workspace'); mkdirSync(workspace)
@@ -27,10 +28,11 @@ async function setup() {
 
   const adapter: AgentAdapter = {
     kind: 'fake',
+    ...(configure ? { configure } : {}),
     detect: async () => ({ found: true, signedIn: 'yes' }),
     listModels: async () => [],
     catalog: async (): Promise<CatalogInfo> => ({
-      models: [{ id: 'm1', efforts: ['low', 'high'], defaultEffort: 'low' }, { id: 'm2' }],
+      models: [{ id: 'm1', name: 'M1', efforts: ['low', 'high'], defaultEffort: 'low' }, { id: 'm2', name: 'M2' }],
       model: 'm1',
       source: 'runtime',
       canSwitch: true,
@@ -160,6 +162,26 @@ test('node.session.configure throws E_CONFLICT with reason=turn_active and exact
       hub.call('node.session.configure', { sessionId: 'ACT-1', model: 'm1' }),
       (e: any) => e?.code === 'E_CONFLICT' && e?.details?.reason === 'session_archived',
     )
+  } finally {
+    await node.stop()
+    await hub.close()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('configure reports unsupported model or effort to the Hub without committing rejected metadata', async () => {
+  const { root, workspace, hub, node } = await setup(async ({ model }) => {
+    throw Object.assign(new Error('rejected'), { code: model === 'bad' ? 'E_MODEL_UNSUPPORTED' : 'E_EFFORT_UNSUPPORTED' })
+  })
+  try {
+    const sessionId = randomUUID()
+    await hub.call('node.session.open', { sessionId, agentId: 'a1', mode: 'new', cwd: workspace, writes: false, model: 'm1', effort: 'low' })
+    for (const [patch, reason] of [[{ model: 'bad' }, 'E_MODEL_UNSUPPORTED'], [{ effort: 'bad' }, 'E_EFFORT_UNSUPPORTED']] as const) {
+      await assert.rejects(hub.call('node.session.configure', { sessionId, ...patch }),
+        (e: any) => e.code === 'E_VALIDATION' && e.details?.reason === reason)
+    }
+    assert.equal(node.sessionMeta(sessionId)?.model, 'm1')
+    assert.equal(node.sessionMeta(sessionId)?.effort, 'low')
   } finally {
     await node.stop()
     await hub.close()

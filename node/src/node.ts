@@ -4679,6 +4679,14 @@ export class DeviceNode {
         let cfgRes: ConfigureSessionResult | undefined
         try {
           cfgRes = (await r.agent.adapter.configure!(cfgOpts)) as ConfigureSessionResult | undefined
+        } catch (err) {
+          // Preserve adapter rejections across RPC without adding new protocol error codes.
+          const reason = err instanceof Error && 'code' in err ? err.code : undefined
+          if (reason === 'E_MODEL_UNSUPPORTED' || reason === 'E_EFFORT_UNSUPPORTED') {
+            throw new ProtocolError('E_VALIDATION', reason === 'E_MODEL_UNSUPPORTED'
+              ? 'The agent rejected the requested model' : 'The agent rejected the requested effort', { reason })
+          }
+          throw err
         } finally {
           this.activeModeWatchers.delete(r.meta.id)
         }
@@ -4713,7 +4721,7 @@ export class DeviceNode {
             if (modes !== undefined) nextMeta.availableModes = modes
           }
           r.meta = nextMeta
-          this.recordApplied(r.meta.agentId, { ...(p.model !== undefined ? { model: p.model } : {}), ...(p.effort !== undefined ? { effort: p.effort } : {}) })
+          if (!r.botRuntime) this.recordApplied(r.meta.agentId, { ...(p.model !== undefined ? { model: p.model } : {}), ...(p.effort !== undefined ? { effort: p.effort } : {}) })
           this.persist()
           if (!watcher.sawModeChanged && (resolvedPlanMode !== prevPlanMode || resolvedModeId !== prevModeId || permChanged)) {
             this.nodeEvent(r, {
@@ -4759,7 +4767,7 @@ export class DeviceNode {
         this.activeModeWatchers.delete(r.meta.id)
       }
       if (!writes) this.leases.releaseBySession(r.meta.id)
-      this.recordApplied(r.meta.agentId, { ...(p.model !== undefined ? { model: p.model } : {}), ...(p.effort !== undefined ? { effort: p.effort } : {}) })
+      if (!r.botRuntime) this.recordApplied(r.meta.agentId, { ...(p.model !== undefined ? { model: p.model } : {}), ...(p.effort !== undefined ? { effort: p.effort } : {}) })
       if (p.permissionMode !== undefined || nextCwd !== oldCwd) this.rememberWorkspace(nextCwd, reopenPermission)
       this.persist()
       if (!watcher.sawModeChanged && (r.meta.planMode !== prevPlanMode || r.meta.modeId !== prevModeId || reopenPermission !== oldPermission)) {
@@ -5151,7 +5159,8 @@ export class DeviceNode {
           this.discoveryBaseline.markImported(p.agentId, r.meta.engineRef, r.meta.lastAt)
         }
       }
-      if (p.model !== undefined || p.effort !== undefined) {
+      // A Bot model belongs to the isolated session, never the shared CLI defaults.
+      if (!r.botRuntime && (p.model !== undefined || p.effort !== undefined)) {
         this.recordApplied(p.agentId, { ...(p.model !== undefined ? { model: p.model } : {}), ...(p.effort !== undefined ? { effort: p.effort } : {}) })
       }
       this.persist()

@@ -489,7 +489,10 @@ export async function registerBotRoutes(app: FastifyInstance, d: BotRoutesDeps):
     const b = parse(BotRegistryPatchBody, req.body ?? {})
     const updated = await registry.updateBot(agentId, b)
     await hub.auth.audit(p, 'bot.registry.update', 'bot', agentId, { fields: Object.keys(b) })
-    return { bot: updated }
+    const pending = updated.primarySessionId && (b.model !== undefined || b.effort !== undefined)
+      ? hub.getPendingSessionConfig(updated.primarySessionId)
+      : undefined
+    return { bot: updated, ...(pending ? { deferred: true, pendingConfig: pending } : {}) }
   })
 
   // ── 4. Capability Parity Inspection / Dry-Run ─────────────────────────────────────────────────────

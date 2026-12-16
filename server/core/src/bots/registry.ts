@@ -1031,9 +1031,20 @@ export class BotRegistryService {
     )
     const updated = rowToRecord(res.rows[0]!)
     // Propagate authoritative metadata changes to node_hello, primary session, preferences, injection state, and live runtime
-    await this.hub.syncBotRuntimeAfterUpdate?.(updated, patch).catch((err: unknown) => {
+    try {
+      await this.hub.syncBotRuntimeAfterUpdate?.(updated, patch)
+    } catch (err) {
       this.log.warn({ botId: updated.id, err: err instanceof Error ? err.message : String(err) }, 'syncBotRuntimeAfterUpdate failed')
-    })
+      if (patch.model !== undefined || patch.effort !== undefined) {
+        // Don't retain a rejected default on reopen or overwrite a concurrent edit.
+        await this.db.query(
+          `UPDATE bots SET model = $2, effort = $3
+             WHERE id = $1 AND version = $4 AND model IS NOT DISTINCT FROM $5 AND effort IS NOT DISTINCT FROM $6`,
+          [id, existing.model ?? null, existing.effort ?? null, updated.version, updated.model ?? null, updated.effort ?? null],
+        )
+        throw err
+      }
+    }
     // Mirror name / role / reporting relationship into Vault `bots/org.md` when updated via server API
     if ((patch.name !== undefined || patch.role !== undefined || patch.reportsTo !== undefined) && this.hub.botOrg && id !== CHIEF_BOT_ID) {
       const orgKind = botKindToOrgKind(updated.kind)
