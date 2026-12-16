@@ -11,9 +11,9 @@ import { useStore } from '../../lib/store'
 import { isApiError } from '../../lib/api/client'
 import { errText } from '../live/errors'
 import {
-  collectBreakerIssues,
   fallbackBotToDefault,
   isBotCircuitOpen,
+  parseCircuitBreakerDiagnostics,
   type BotRegistryRecordView,
 } from '../../lib/api/botExecutors'
 import './bot-executors.css'
@@ -36,7 +36,15 @@ export function BotCircuitBreakerBanner({
   if (!bot || !isBotCircuitOpen(bot)) return null
 
   const breaker = bot.circuitBreaker
-  const issues = collectBreakerIssues(breaker)
+  const diag = parseCircuitBreakerDiagnostics({ breaker })
+  const missingToolCount = diag.missingTools.length + diag.missingMemoryTools.length
+  const headline = diag.cause === 'token_revoked'
+    ? t('settings.botExec.breaker.tokenRevokedHeadline')
+    : diag.cause === 'mcp_error'
+      ? t('settings.botExec.breaker.mcpErrorHeadline')
+      : diag.cause === 'missing_tools'
+        ? t('settings.botExec.breaker.missingToolsHeadline', { n: missingToolCount })
+        : (diag.plainReason || t('settings.botExec.breaker.defaultReason'))
 
   const handleFallback = async () => {
     if (busy) return
@@ -75,16 +83,80 @@ export function BotCircuitBreakerBanner({
         )}
       </div>
 
-      <div className="bot-breaker-body">
-        {breaker?.reason || t('settings.botExec.breaker.defaultReason')}
+      <div className="bot-breaker-body" data-testid="bot-circuit-breaker-headline">
+        {headline}
       </div>
 
-      {issues.length > 0 && (
-        <ul className="bot-breaker-issues" data-testid="bot-circuit-breaker-issues">
-          {issues.map((item) => (
-            <li key={item}>{item}</li>
-          ))}
-        </ul>
+      {diag.hasDetails && (
+        <details className="bot-breaker-details" data-testid="bot-circuit-breaker-details">
+          <summary>{t('settings.botExec.breaker.detailsToggle')}</summary>
+          <div className="bot-breaker-details-body" data-testid="bot-circuit-breaker-issues">
+            {diag.mcpServerErrors.length > 0 && (
+              <div className="bot-breaker-detail-sec">
+                <span className="bot-breaker-detail-label">{t('settings.botExec.breaker.mcpErrorsLabel')}</span>
+                <ul className="bot-breaker-issues">
+                  {diag.mcpServerErrors.map((errItem) => (
+                    <li key={errItem}>{errItem}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+            {diag.missingTools.length > 0 && (
+              <div className="bot-breaker-detail-sec">
+                <span className="bot-breaker-detail-label">
+                  {t('settings.botExec.breaker.missingToolsLabel', { n: diag.missingTools.length })}
+                </span>
+                <div className="bot-breaker-chip-list">
+                  {diag.missingTools.map((toolName) => (
+                    <code key={toolName} className="bot-breaker-chip">{toolName}</code>
+                  ))}
+                </div>
+              </div>
+            )}
+            {diag.missingMemoryTools.length > 0 && (
+              <div className="bot-breaker-detail-sec">
+                <span className="bot-breaker-detail-label">
+                  {t('settings.botExec.breaker.missingMemToolsLabel', { n: diag.missingMemoryTools.length })}
+                </span>
+                <div className="bot-breaker-chip-list">
+                  {diag.missingMemoryTools.map((toolName) => (
+                    <code key={toolName} className="bot-breaker-chip">{toolName}</code>
+                  ))}
+                </div>
+              </div>
+            )}
+            {diag.unauthorizedExtraTools.length > 0 && (
+              <div className="bot-breaker-detail-sec">
+                <span className="bot-breaker-detail-label">
+                  {t('settings.botExec.breaker.extraToolsLabel', { n: diag.unauthorizedExtraTools.length })}
+                </span>
+                <div className="bot-breaker-chip-list">
+                  {diag.unauthorizedExtraTools.map((toolName) => (
+                    <code key={toolName} className="bot-breaker-chip">{toolName}</code>
+                  ))}
+                </div>
+              </div>
+            )}
+            {diag.missingSections.length > 0 && (
+              <div className="bot-breaker-detail-sec">
+                <span className="bot-breaker-detail-label">
+                  {t('settings.botExec.breaker.missingSectionsLabel', { n: diag.missingSections.length })}
+                </span>
+                <div className="bot-breaker-chip-list">
+                  {diag.missingSections.map((secName) => (
+                    <code key={secName} className="bot-breaker-chip">{secName}</code>
+                  ))}
+                </div>
+              </div>
+            )}
+            {diag.rawDetail && (
+              <div className="bot-breaker-detail-sec">
+                <span className="bot-breaker-detail-label">{t('settings.botExec.breaker.rawLabel')}</span>
+                <pre className="bot-breaker-raw">{diag.rawDetail}</pre>
+              </div>
+            )}
+          </div>
+        </details>
       )}
 
       <div className="bot-breaker-actions">

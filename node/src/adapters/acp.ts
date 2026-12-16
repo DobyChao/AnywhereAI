@@ -63,6 +63,7 @@ import {
   rewindAcpForkedSession,
   supportsAcpStoreRewind,
 } from './acp-fork-rewind.ts'
+import { encodeAcpElicitationAnswers, parseAcpElicitationForm } from './acp-elicitation.ts'
 import { parseSpawnFailureLine, spawnSupervisedProcess, type SupervisedProcess } from '../runtime/supervisor.ts'
 import type { OwnershipHandle, ProviderOwnershipJournal } from '../runtime/ownership-journal.ts'
 import { finalizeImportedEvents, normalizeImportedCwd, sanitizeImportedEvent } from '../discovery/transcript-import.ts'
@@ -90,7 +91,7 @@ import type {
   LiveCapabilitySnapshot,
 } from './types.ts'
 import { stripLocalAttachments } from '../attachments.ts'
-import { evaluateBotToolPermission, extractAcpMcpCallTarget, extractNonMcpNativeTools, probeLiveMcpServerTools, resolveBotWorkingDir, type ResolvedBotRuntime } from '../bot-executor-isolation.ts'
+import { evaluateBotToolPermission, extractAcpMcpCallTarget, extractNonMcpNativeTools, probeLiveMcpServerTools, resolveBotSafeRuntimeDirs, resolveBotWorkingDir, type ResolvedBotRuntime } from '../bot-executor-isolation.ts'
 
 export function buildAcpPromptBlocks(
   text: string,
@@ -4119,8 +4120,9 @@ class AcpHost {
       //  - Strictly allow authorized MCP servers (`anywhere`, `anywhere-memory`, bound `ext_<slug>`) and block unapproved personal MCPs.
       //  - Allow native executor tools (`read_file`, `write_file`, `edit_file`, `run_command`, `search_web`, `schedule`, etc.)
       //    on non-sensitive paths, while blocking sensitive host credential/config/rc/system paths.
-      if (s.botRuntime && !isQuestion) {
-        const toolName = permToolName
+      const isHeadlessWorkerBot = s.botRuntime?.botKind === 'monitor' || s.botRuntime?.botKind === 'reporter'
+      if (s.botRuntime && (!isQuestion || isHeadlessWorkerBot)) {
+        const toolName = isQuestion ? 'AskUserQuestion' : permToolName
         const callInput = call['rawInput'] !== undefined ? call['rawInput'] : call['args']
         const permissionKindForBot = typeof call['kind'] === 'string' ? call['kind'] : ''
         const decision = evaluateBotToolPermission(toolName, callInput, {
@@ -4129,6 +4131,8 @@ class AcpHost {
           hostHomeDir: s.botRuntime.hostHomeDir,
           botHomeDir: s.botRuntime.homeDir,
           botWorkspaceDir: s.botRuntime.workspaceDir,
+          botExtraAllowedDirs: resolveBotSafeRuntimeDirs(s.botRuntime),
+          botKind: s.botRuntime.botKind,
           engine: s.botRuntime.executorEngine,
           permissionMode: s.planMode ? 'read' : s.mode,
           permissionModeId: s.planMode ? 'plan' : (s.modeId ?? s.botRuntime.permissionModeId),
@@ -4198,24 +4202,42 @@ class AcpHost {
           resolve: (input) => {
             ctx.signal.removeEventListener('abort', onAbort)
             if (!input) { resolve({ outcome: { outcome: 'cancelled' } }); return }
-            const chosenId = input.optionId ?? options.find((o) => o.kind === input.decision)?.id
+            const answerId = isQuestion && input.answers
+              ? Object.values(input.answers).find((v) => typeof v === 'string' && v.trim() !== '')
+              : undefined
+            const chosenId = input.optionId
+              ?? (answerId && options.some((o) => o.id === answerId) ? answerId : undefined)
+              ?? options.find((o) => o.kind === input.decision)?.id
             resolve(chosenId ? { outcome: { outcome: 'selected', optionId: chosenId } } : { outcome: { outcome: 'cancelled' } })
           },
         })
+        const actionText = clampChars(String(call['title'] ?? 'The agent asks for permission'), 2_000)
+        const questionOpts = isQuestion
+          ? (() => {
+              const filtered = options.filter((o) => o.id !== '__ask_question_skip__')
+              return (filtered.length > 0 ? filtered : options).map((o) => ({
+                id: o.id.slice(0, 200),
+                label: clampChars(o.name, 2_000),
+              }))
+            })()
+          : undefined
         s.emitter.emit({
           kind: 'app_request',
           requestId,
           type: method,
           requestKind: isQuestion ? 'question' : 'approval',
-          action: clampChars(String(call['title'] ?? 'The agent asks for permission'), 2_000),
+          action: actionText,
           ...(typeof call['toolCallId'] === 'string' && call['toolCallId'] !== '' ? { callId: call['toolCallId'].slice(0, 200) } : {}),
           options,
           optionsSource: 'native',
+          ...(isQuestion && questionOpts && questionOpts.length > 0
+            ? { questions: [{ id: 'q1', text: actionText, options: questionOpts, allowOther: false }] }
+            : {}),
         })
       })
     }
 
-    // Structured ACP user question / elicitation form (OpenCode 2, Grok, OMP, etc.) — NEVER auto-approved
+    // Structured ACP user question / elicitation form (Antigravity, OpenCode, Devin, etc.) — NEVER auto-approved
     if (method === 'elicitation/create' || method === 'session/request_form') {
       const s = reqSid
         ? this.byAcpId(reqSid)
@@ -4223,26 +4245,7 @@ class AcpHost {
       if (!s) return Promise.resolve({ action: 'decline' })
       if (ctx.signal.aborted) return Promise.resolve({ action: 'cancel' })
       const requestId = `acp-form-${randomUUID().slice(0, 8)}`
-      const message = typeof p?.['message'] === 'string' ? p['message'] : 'The agent asks a question'
-      const schema = isRec(p?.['requestedSchema']) ? p!['requestedSchema'] : undefined
-      const props = isRec(schema?.['properties']) ? schema!['properties'] : {}
-      const questions = Object.entries(props).slice(0, 50).map(([key, def], idx) => {
-        const d = isRec(def) ? def : {}
-        const enumOpts = Array.isArray(d['enum'])
-          ? d['enum'].slice(0, 100).map((v, oIdx) => {
-              const sVal = String(v)
-              return { id: (sVal || `opt_${oIdx + 1}`).slice(0, 200), label: clampChars(sVal, 2_000) }
-            })
-          : []
-        const rawText = typeof d['description'] === 'string' ? d['description'] : typeof d['title'] === 'string' ? d['title'] : key
-        return {
-          id: (key || `q_${idx + 1}`).slice(0, 200),
-          text: clampChars(rawText, 10_000),
-          options: enumOpts,
-          allowOther: enumOpts.length === 0,
-        }
-      })
-      const finalQuestions = questions.length > 0 ? questions : [{ id: 'answer', text: clampChars(message, 10_000), options: [], allowOther: true }]
+      const parsed = parseAcpElicitationForm(p)
       return new Promise((resolve) => {
         const onAbort = (): void => {
           if (!s.pending.delete(requestId)) return
@@ -4255,7 +4258,7 @@ class AcpHost {
             ctx.signal.removeEventListener('abort', onAbort)
             if (input === null) { resolve({ action: 'cancel' }); return }
             if (!input.answers) { resolve({ action: 'decline' }); return }
-            resolve({ action: 'accept', content: input.answers })
+            resolve({ action: 'accept', content: encodeAcpElicitationAnswers(parsed, input.answers) })
           },
         })
         s.emitter.emit({
@@ -4263,8 +4266,9 @@ class AcpHost {
           requestId,
           type: method,
           requestKind: 'question',
-          action: clampChars(message, 2_000),
-          questions: finalQuestions,
+          action: parsed.action,
+          ...(parsed.callId ? { callId: parsed.callId } : {}),
+          questions: parsed.questions,
         })
       })
     }
@@ -4578,9 +4582,9 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
         nativeExec: specNative?.nativeExec ?? true,
         nativeWeb: specNative?.nativeWeb ?? (isAgy || probedHasWeb),
         nativeBrowser: (specNative?.nativeBrowser ?? false) || probedHasBrowser,
-        nativeSchedule: (specNative?.nativeSchedule ?? isAgy) || probedHasSchedule,
+        nativeSchedule: (specNative?.nativeSchedule ?? false) || probedHasSchedule,
         nativeReminder: (specNative?.nativeReminder ?? false) || probedHasReminder,
-        nativeMonitor: (specNative?.nativeMonitor ?? isAgy) || probedHasMonitor,
+        nativeMonitor: (specNative?.nativeMonitor ?? false) || probedHasMonitor,
         ...(probedNativeTools.length > 0 ? { probedNativeTools } : {}),
       }
       return mergeAgentCapabilities(base, activeSpec?.capabilityOverrides)

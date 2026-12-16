@@ -882,8 +882,8 @@ rl.on('line', async (line) => {
       memoryMcpPath: '/api/v1/bots/bot_claude_native/mcp',
       expectedTools: ['session_list'],
       expectedMemoryTools: ['memory_read'],
-      isolated: true,
-      strictMcp: true,
+      isolated: true as const,
+      strictMcp: true as const,
       providerAuth: { apiKey: 'sk-ant-test' },
     },
     parentEnv: { PATH: process.env['PATH'] ?? '/usr/bin:/bin', HOME: fakeHostHome },
@@ -1022,8 +1022,8 @@ rl.on('line', async (line) => {
       memoryMcpPath: '/api/v1/bots/bot_codex_native/mcp',
       expectedTools: ['session_list'],
       expectedMemoryTools: ['memory_read'],
-      isolated: true,
-      strictMcp: true,
+      isolated: true as const,
+      strictMcp: true as const,
       providerAuth: { apiKey: 'sk-openai-test' },
     },
     parentEnv: { PATH: process.env['PATH'] ?? '/usr/bin:/bin', HOME: fakeHostHome },
@@ -1238,8 +1238,8 @@ test('materializeBotExecutorSandbox stages Antigravity headless OAuth token into
       memoryMcpPath: '/api/v1/bots/chief/mcp',
       expectedTools: ['session_list'],
       expectedMemoryTools: ['memory_read'],
-      isolated: true,
-      strictMcp: true,
+      isolated: true as const,
+      strictMcp: true as const,
       ...overrides,
     })
 
@@ -1461,16 +1461,27 @@ test('Bot workspaceDir under ~/.anywhereai or /var/lib/anywhereai-chief is exemp
       assert.equal(res.category, 'sensitive_path_blocked')
     }
 
-    // 4. Linux server `/var/lib/anywhereai-chief/.../workspace` exemption & boundary check
+    // 4. Linux server `/var/lib/anywhereai-chief/.../workspace` & Antigravity `aa-bot-<id>/{mcp,brain}` exemption & boundary check
     const linuxWs = '/var/lib/anywhereai-chief/node/bot-executors/chief/antigravity/workspace'
+    const linuxBotAppDir = '/var/lib/anywhereai-chief/home/.gemini/aa-bot-session-test-1'
     const linuxOpts = {
       allowedMcpServerNames: ['anywhere', 'anywhere-memory'],
       cwd: linuxWs,
       hostHomeDir: '/var/lib/anywhereai-chief/home',
       botWorkspaceDir: linuxWs,
+      botExtraAllowedDirs: [`${linuxBotAppDir}/mcp`, `${linuxBotAppDir}/brain`],
     }
     assert.equal(checkBotSensitiveHostPath(`${linuxWs}/report.md`, linuxOpts).ok, true)
     assert.equal(checkBotCommandSensitivePaths(`cat ${linuxWs}/report.md`, linuxOpts).ok, true)
+    assert.equal(checkBotSensitiveHostPath(`${linuxBotAppDir}/mcp/anywhere/agent_send.json`, linuxOpts).ok, true)
+    assert.equal(checkBotSensitiveHostPath(`${linuxBotAppDir}/brain/conv-1/.system_generated/steps/49/output.txt`, linuxOpts).ok, true)
+    assert.equal(checkBotCommandSensitivePaths(`cat ${linuxBotAppDir}/brain/conv-1/.system_generated/steps/49/output.txt`, linuxOpts).ok, true)
+    // Sibling OAuth token, other bots' appDataDir, personal antigravity dir, and traversal escapes remain strictly blocked!
+    assert.equal(checkBotSensitiveHostPath(`${linuxBotAppDir}/antigravity-oauth-token`, linuxOpts).ok, false)
+    assert.equal(checkBotSensitiveHostPath(`${linuxBotAppDir}/mcp/../antigravity-oauth-token`, linuxOpts).ok, false)
+    assert.equal(checkBotCommandSensitivePaths(`cat ${linuxBotAppDir}/antigravity-oauth-token`, linuxOpts).ok, false)
+    assert.equal(checkBotSensitiveHostPath('/var/lib/anywhereai-chief/home/.gemini/aa-bot-other/mcp/anywhere/agent_send.json', linuxOpts).ok, false)
+    assert.equal(checkBotSensitiveHostPath('/var/lib/anywhereai-chief/home/.gemini/antigravity/antigravity-oauth-token', linuxOpts).ok, false)
     assert.equal(checkBotSensitiveHostPath('/var/lib/anywhereai-chief/node/device-token.json', linuxOpts).ok, false)
     assert.equal(checkBotSensitiveHostPath(`${linuxWs}/../config/mcp-config.json`, linuxOpts).ok, false)
     assert.equal(checkBotCommandSensitivePaths(`cat ${linuxWs}/../config/mcp-config.json`, linuxOpts).ok, false)
@@ -2157,6 +2168,229 @@ test('DeviceNode skips redundant second MCP HTTP probe when inspectCapabilities 
     assert.equal(extraFetchCalls, 0, 'DeviceNode must not duplicate HTTP MCP probe when inspectCapabilities already probed live')
     assert.deepEqual(res.injectionAck?.mountedTools, ['session_list'])
     assert.deepEqual(res.injectionAck?.mountedMemoryTools, ['memory_read'])
+  } finally {
+    globalThis.fetch = originalFetch
+    await node.stop().catch(() => undefined)
+    await hub.close().catch(() => undefined)
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('Bug 1 & Bug 3: headless monitor/reporter bot permissions never hang on ask, DeviceNode allows worker:true with botRuntime, and send awaits in-flight open token update', async () => {
+  const stepTimeout = <T,>(p: Promise<T>, label: string, ms = 2500): Promise<T> =>
+    Promise.race([
+      p,
+      new Promise<never>((_, rej) => setTimeout(() => rej(new Error(`step timeout: ${label}`)), ms).unref()),
+    ])
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'aa-bot-worker-')))
+  const homeDir = join(root, 'home')
+  const stateDir = join(root, 'state')
+  const workspaceDir = join(root, 'bot-ws')
+  mkdirSync(homeDir, { recursive: true })
+  mkdirSync(stateDir, { recursive: true })
+  mkdirSync(workspaceDir, { recursive: true })
+
+  // 1) Headless monitor & reporter tool permission policy: allow MCP tools, strictly DENY (never ask) shell/writes/questions/out-of-sandbox reads
+  for (const botKind of ['monitor', 'reporter'] as const) {
+    const opts = {
+      botKind,
+      allowedMcpServerNames: ['anywhere', 'anywhere-memory'],
+      permissionMode: botKind === 'monitor' ? ('read' as const) : ('write' as const),
+      workspaceDir,
+      sandboxHome: workspaceDir,
+      hostHome: homeDir,
+      stateDir,
+    }
+    assert.equal(evaluateBotToolPermission('mcp__anywhere__source_window_get', {}, opts).action, 'allow')
+    assert.equal(evaluateBotToolPermission('mcp__anywhere-memory__doc_read', {}, opts).action, 'allow')
+    assert.equal(evaluateBotToolPermission('Bash', { command: 'ls' }, opts).action, 'deny')
+    assert.equal(evaluateBotToolPermission('AskUserQuestion', { question: 'confirm?' }, opts).action, 'deny')
+    assert.equal(evaluateBotToolPermission('Write', { file_path: join(workspaceDir, 'out.md') }, opts).action, 'deny')
+    assert.equal(evaluateBotToolPermission('Read', { file_path: join(homeDir, 'secret.txt') }, opts).action, 'deny')
+  }
+
+  // 2) DeviceNode accepts worker:true when botRuntime is present, rejects worker:true without botRuntime,
+  //    and serializes node.session.send behind an in-flight node.session.open token rotation.
+  const hub = await FakeHub.start()
+  const sid = 'ses_worker_cli_1'
+  let openDelayResolve: (() => void) | null = null
+  let openCount = 0
+  let probedTokenSeen = ''
+  const originalFetch = globalThis.fetch
+
+  let emit: ((e: SessionEventDraft) => void) | undefined
+  let seq = 0
+  let state: 'idle' | 'running' | 'closed' = 'idle'
+  const session: AdapterSession = {
+    sessionId: sid,
+    engineRef: () => 'eng-worker-cli',
+    whenEngineRef: () => Promise.resolve('eng-worker-cli'),
+    state: () => state,
+    canSteer: () => false,
+    activeTasks: () => 0,
+    pendingRequests: () => 0,
+    onEvent: (fn) => { emit = fn; return () => { emit = undefined } },
+    inspectCapabilities: async () => ({
+      isolated: true,
+      liveVerified: true,
+      liveMcpProbed: false,
+      mountedTools: ['source_window_get'],
+      mountedMemoryTools: ['doc_read'],
+      mcpServerStatuses: [
+        { name: 'anywhere', status: 'connected', toolCount: 1 },
+        { name: 'anywhere-memory', status: 'connected', toolCount: 1 },
+      ],
+    }),
+    prompt: async (id, text) => {
+      state = 'running'
+      emit?.({ sessionId: sid, agentPath: [], kind: 'user_message', input: text, inputId: id, evidence: 'acknowledged', receivedAt: Date.now(), source: { streamId: 'st', seq: ++seq, index: 0 } })
+      emit?.({ sessionId: sid, agentPath: [], kind: 'text_delta', text: 'done', receivedAt: Date.now(), source: { streamId: 'st', seq: ++seq, index: 0 } })
+      state = 'idle'
+      emit?.({ sessionId: sid, agentPath: [], kind: 'turn_ended', outcome: { kind: 'completed' }, receivedAt: Date.now(), source: { streamId: 'st', seq: ++seq, index: 0 } })
+    },
+    cancel: async () => { state = 'idle' },
+    answer: async () => false,
+    close: async () => { state = 'closed' },
+  }
+  const adapter: AgentAdapter = {
+    kind: 'claude',
+    detect: async () => ({ found: true, signedIn: 'yes' }),
+    listModels: async () => [],
+    capabilities: () => ({
+      fork: 'none',
+      ask: [],
+      steer: false,
+      queue: { supported: true, durable: false },
+      withdraw: false,
+      discover: false,
+      mcpServers: true,
+    }),
+    open: async () => {
+      openCount++
+      if (openCount === 2) {
+        await new Promise<void>((r) => { openDelayResolve = r })
+      }
+      state = 'idle'
+      return session
+    },
+    dispose: async () => {},
+  }
+
+  const node = new DeviceNode({
+    hubUrl: hub.url,
+    homeDir,
+    stateDir,
+    locations: resolveLocations({ homeDir, userDataDir: join(root, 'shell'), args: { home: join(root, 'data'), vault: join(root, 'vault'), workspace: workspaceDir } }),
+    store: fileTokenStore(join(stateDir, 'token')),
+    device: { name: 'mac-worker', platform: 'macos', os: { name: 'darwin' }, app: { name: 'AnywhereAI', version: '0.1.6' } },
+    agents: [{ id: 'claude', name: 'Claude Code', adapter }],
+  })
+  try {
+    hub.pairCodes.add('worker-pair')
+    await stepTimeout(node.link.pair('worker-pair'), 'pair')
+    await stepTimeout(node.start(), 'node.start')
+    await waitFor(() => node.link.state() === 'online', 3_000, 'node online')
+
+    // worker:true WITHOUT botRuntime must still be rejected on non-DSH CLI agent
+    let badWorkerErr: any
+    try {
+      await stepTimeout(
+        hub.call('node.session.open', {
+          sessionId: 'ses_bad_worker',
+          agentId: 'claude',
+          mode: 'new',
+          writes: false,
+          worker: true,
+          cwd: workspaceDir,
+        }),
+        'reject worker without botRuntime',
+      )
+    } catch (e) {
+      badWorkerErr = e
+    }
+    assert.ok(badWorkerErr, 'expected worker:true without botRuntime to be rejected')
+    assert.match(String(badWorkerErr?.message ?? badWorkerErr), /worker sessions are only available to a server-bot agent/i)
+
+    // Mock MCP HTTP probe AFTER pairing & WS online so pairing uses real FakeHub HTTP
+    globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+      const hdrs = (init?.headers ?? {}) as Record<string, string>
+      const auth = hdrs['Authorization'] ?? hdrs['authorization'] ?? ''
+      probedTokenSeen = auth
+      return new Response(
+        JSON.stringify({ jsonrpc: '2.0', id: 1, result: { tools: [{ name: 'source_window_get' }, { name: 'doc_read' }] } }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      )
+    }) as typeof fetch
+
+    // worker:true WITH botRuntime succeeds on CLI agent
+    await stepTimeout(hub.call('node.session.open', {
+      sessionId: sid,
+      agentId: 'claude',
+      mode: 'new',
+      writes: false,
+      worker: true,
+      cwd: workspaceDir,
+      botRuntime: {
+        botId: 'ag_monitor',
+        botKind: 'monitor',
+        executorEngine: 'claude',
+        botToken: 'aa_tok_old',
+        mcpPath: '/api/v1/mcp',
+        memoryMcpPath: '/api/v1/bots/ag_monitor/mcp',
+        expectedTools: ['source_window_get'],
+        expectedMemoryTools: ['doc_read'],
+        isolated: true,
+        strictMcp: true,
+        permissionMode: 'read',
+      },
+    }), 'first worker open')
+
+    // Fire a concurrent re-open rotating botToken to `aa_tok_rotated` and an immediate send;
+    // send MUST wait for the in-flight open so pre-turn MCP probe uses `aa_tok_rotated`!
+    const reopenPromise = hub.call('node.session.open', {
+      sessionId: sid,
+      agentId: 'claude',
+      mode: 'new',
+      writes: false,
+      worker: true,
+      cwd: workspaceDir,
+      botRuntime: {
+        botId: 'ag_monitor',
+        botKind: 'monitor',
+        executorEngine: 'claude',
+        botToken: 'aa_tok_rotated',
+        mcpPath: '/api/v1/mcp',
+        memoryMcpPath: '/api/v1/bots/ag_monitor/mcp',
+        expectedTools: ['source_window_get'],
+        expectedMemoryTools: ['doc_read'],
+        isolated: true,
+        strictMcp: true,
+        permissionMode: 'read',
+      },
+    })
+    await waitFor(() => openDelayResolve !== null, 2_000, 'second open started')
+    const sendPromise = hub.call('node.session.send', {
+      sessionId: sid,
+      inputId: '00000000-0000-4000-8000-0000000000f2',
+      text: 'extract window',
+      when: 'now',
+      contextEnvelope: {
+        botId: 'ag_monitor',
+        receiptId: 'rcpt-mon-1',
+        contractHash: 'h1',
+        bundleHash: 'b1',
+        sections: [{ kind: 'contract', sourceKind: 'anywhere-contract', text: 'contract' }],
+        expectedTools: ['source_window_get'],
+        expectedMemoryTools: ['doc_read'],
+      },
+    })
+    // Release open after brief tick — send must have waited and probed with `aa_tok_rotated`
+    await new Promise((r) => setTimeout(r, 40))
+    assert.equal(probedTokenSeen, '', 'send must wait for in-flight open before probing MCP')
+    openDelayResolve!()
+    await stepTimeout(reopenPromise, 'reopenPromise')
+    await stepTimeout(sendPromise, 'sendPromise')
+    assert.equal(probedTokenSeen, 'Bearer aa_tok_rotated', 'MCP probe must use rotated token from awaited open')
   } finally {
     globalThis.fetch = originalFetch
     await node.stop().catch(() => undefined)

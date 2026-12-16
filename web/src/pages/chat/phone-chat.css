@@ -393,7 +393,7 @@
 :root[data-theme="dark"] .ph-seg-btn.is-active { background: var(--surface-3); color: var(--text); box-shadow: none; }
 
 .ph-section-h { margin: 12px 18px 4px; font-size: 12px; font-weight: 500; color: var(--ph-gray); }
-.ph-proj-err { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 4px 16px; padding: 8px 12px; border-radius: 10px; background: var(--surface-2); border: 1px solid var(--line); font-size: 13px; color: var(--danger); }
+.ph-proj-err { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin: 4px 16px; padding: 8px 12px; border-radius: 10px; background: var(--surface-2); border: 1px solid var(--line); font-size: 13px; color: var(--danger); min-width: 0; max-width: calc(100% - 32px); box-sizing: border-box; overflow-wrap: anywhere; word-break: break-word; }
 .ph-proj-skel { display: flex; flex-direction: column; gap: 8px; padding: 8px 16px; }
 
 .ph-project-row {
@@ -800,6 +800,9 @@
   display: flex;
   flex-direction: column;
   min-height: 0;
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: hidden;
   background: var(--ph-canvas);
 }
 .app-phone .ph-direct-shell > .chat-conv,
@@ -807,14 +810,20 @@
 .app-phone .ph-direct-shell > .ph-direct-empty {
   flex: 1;
   min-height: 0;
+  min-width: 0;
+  max-width: 100%;
 }
 .app-phone .ph-direct-shell .chat-conv {
   display: flex;
   flex-direction: column;
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: hidden;
   background: var(--ph-canvas);
 }
 .app-phone .ph-direct-shell .chat-scroll {
   padding: 12px 14px 16px !important;
+  overflow-x: hidden;
 }
 .app-phone .ph-direct-shell .chat-bottom-dock {
   background: transparent !important;

@@ -1123,9 +1123,17 @@ export function createUpgraderDaemon(opts = {}) {
   }
 }
 
+function canonicalPath(p) {
+  try {
+    return fs.realpathSync(p)
+  } catch {
+    return path.resolve(p)
+  }
+}
+
 const isDirectRun =
   process.argv[1] &&
-  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))
+  canonicalPath(process.argv[1]) === canonicalPath(fileURLToPath(import.meta.url))
 
 if (isDirectRun) {
   const daemon = createUpgraderDaemon({ allowSelfRestart: true })

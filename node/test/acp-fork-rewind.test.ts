@@ -181,6 +181,7 @@ test('rewindAntigravityLocalDb truncates steps, executor_metadata, gen_metadata,
         dialectId: 'antigravity',
         forkRef: 'orphan-1',
         homeDir: home,
+        env: {},
         antigravityAppDataDir: 'antigravity-test',
       })
       assert.equal(existsSync(join(appDir, 'conversations', 'orphan-1.db')), false)

@@ -627,7 +627,7 @@ describe('Wave 3 Audit Closure Suite', () => {
       )).rows[0]
       assert.ok(Number(intrusionMetric?.n ?? 0) >= 1, '🟡#1: human_session_intrusion_blocked metric must be recorded')
 
-      // B-R8: ToolRouter.call blocks adaptively omitted platform tool with clear native-tool guidance
+      // Durable schedule/watcher/reminder remain callable via ToolRouter even on Antigravity with legacy persisted nativeSchedule=true
       await env.db.query(
         `UPDATE bots
             SET executor_kind = 'acp',
@@ -636,10 +636,8 @@ describe('Wave 3 Audit Closure Suite', () => {
           WHERE id = $1`,
         [botAgentId],
       )
-      const omittedCall = await mcpCall(env, botTok, 'schedule', { action: 'list' })
-      assert.equal(omittedCall.ok, false)
-      assert.equal(omittedCall.code, 'E_FORBIDDEN')
-      assert.equal(omittedCall.details?.reason, 'adaptive_native_tool_preferred')
+      const durableScheduleCall = await mcpCall(env, botTok, 'schedule', { action: 'list' })
+      assert.equal(durableScheduleCall.ok, true, JSON.stringify(durableScheduleCall))
 
       // 🟡#11: diffSnapshot enforces UTF-8 <= 200KB on multibyte CJK payloads
       const hugeCjk = '中文测试内容'.repeat(25_000) // ~450 KB UTF-8

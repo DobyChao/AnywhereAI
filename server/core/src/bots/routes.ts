@@ -125,6 +125,7 @@ const BotRegistryPatchBody = z.object({
   color: z.string().max(40).nullable().optional(),
   model: z.string().max(200).nullable().optional(),
   effort: z.string().max(100).nullable().optional(),
+  followChiefConfig: z.boolean().optional(),
   permissionMode: BotPermissionModeSchema.optional(),
   permissionModeId: z.string().min(1).max(80).nullable().optional(),
   reportsTo: Id.nullable().optional(),
@@ -472,13 +473,13 @@ export async function registerBotRoutes(app: FastifyInstance, d: BotRoutesDeps):
   app.get('/api/v1/bots/:agentId', async (req) => {
     await userAuth(req)
     const { agentId } = parse(AgentIdParam, req.params)
-    const bot = await registry.getBot(agentId)
+    const bot = await registry.resolveBotIdOrAlias(agentId)
     if (!bot || bot.status === 'deleted') {
       throw new ProtocolError('E_NOT_FOUND', 'bot not found', { agentId })
     }
     const [switches, receipts] = await Promise.all([
-      registry.listSwitches(agentId, 10),
-      injection.listReceipts(agentId, 10),
+      registry.listSwitches(bot.id, 10),
+      injection.listReceipts(bot.id, 10),
     ])
     return { bot, switches, injectionReceipts: receipts }
   })
@@ -567,6 +568,9 @@ export async function registerBotRoutes(app: FastifyInstance, d: BotRoutesDeps):
     const { agentId } = parse(AgentIdParam, req.params)
     const bot = await resolveBotOrThrow(agentId)
     await registry.clearCircuitBreaker(bot.id)
+    // Evict any cached/hydrated revoked executor token so the next turn re-hydrates a fresh valid token cleanly.
+    await hub.invalidateRevokedExecutorTokenCache(bot.id).catch(() => undefined)
+    hub.clearHydratedBotSessionsForBot(bot.id)
     hub.onBotExecutorRecovered?.(bot.id)
     await hub.auth.audit(p, 'bot.circuit_breaker.reset', 'bot', bot.id, {})
     return { ok: true, bot: (await registry.getBot(bot.id))! }
@@ -761,7 +765,7 @@ export async function registerBotRoutes(app: FastifyInstance, d: BotRoutesDeps):
 
   // ── 7. Diskless Server-Side Bot Memory & Document API (Solves local-disk dependency!) ─────────────
   const resolveBotOrThrow = async (agentId: string): Promise<BotRegistryRecord> => {
-    let bot = await registry.getBot(agentId)
+    let bot = await registry.resolveBotIdOrAlias(agentId)
     if (!bot && agentId === CHIEF_BOT_ID) bot = await registry.ensureChiefRow()
     if (!bot || bot.status === 'deleted') throw new ProtocolError('E_NOT_FOUND', 'bot not found', { agentId })
     return bot

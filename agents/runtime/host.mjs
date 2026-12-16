@@ -740,6 +740,7 @@ if (role === 'agent') {
   await readRuntimeCatalog().catch(()=>undefined)
   const chiefMigratedModel=reconcileBotModelRef({currentModel:chief.model,provider,defaultModel:model,availableModels:liveCatalogModels})
   const chiefBootModel=chiefMigratedModel??chief.model??`${provider}/${model}`
+  const chiefBootBareModel=bareModelOf(provider,chiefBootModel)??model
   if(chief.instructions!==instructions)markInternalBotUpdate(chief)
   await api('update-bot',{id:chief.id,model:chiefBootModel,instructions})
   chief.model=chiefBootModel
@@ -747,7 +748,7 @@ if (role === 'agent') {
   if(role==='chief'&&process.env.AA_MONITOR_BOT!=='0'){
     bootStage='monitor-bot'
     const provisioned=await ensureMonitorBot({
-      api,provider,defaultModel:model,monitorInstructions,workDir:process.cwd(),
+      api,provider,defaultModel:chiefBootBareModel,monitorInstructions,workDir:process.cwd(),
       configuredBotId:monitorAgentId,configuredToken:monitorToken,
       hubUrl:chiefHubUrl,chiefToken:chiefAgentToken,
       onBeforeCreate,onAfterCreate,onCreateFailed,
@@ -767,7 +768,7 @@ if (role === 'agent') {
   if(role==='chief'&&process.env.AA_REPORTER_BOT!=='0'){
     bootStage='reporter-bot'
     const provisioned=await ensureReporterBot({
-      api,provider,defaultModel:process.env.AA_REPORTER_MODEL||model,reporterInstructions,workDir:vault,
+      api,provider,defaultModel:process.env.AA_REPORTER_MODEL||chiefBootBareModel,reporterInstructions,workDir:vault,
       configuredBotId:reporterAgentId,configuredToken:reporterToken,
       hubUrl:chiefHubUrl,chiefToken:chiefAgentToken,
       onBeforeCreate,onAfterCreate,onCreateFailed,
@@ -911,7 +912,9 @@ if (role === 'agent') {
       const customSubordinate=!isChiefBot&&!monitor&&!reporter&&!projectBot
       const regEntry=isChiefBot
         ? regBots.find(b=>b?.id==='chief')
-        : regBots.find(b=>b?.id===bot.id)
+        : (regBots.find(b=>b?.id===bot.id)
+          ?? (monitor ? regBots.find(b=>b?.kind==='monitor') : undefined)
+          ?? (reporter ? regBots.find(b=>b?.kind==='reporter') : undefined))
       const migratedModel=reconcileBotModelRef({currentModel:bot.model,provider,defaultModel:model,availableModels:liveCatalogModels})
       const botForReg=migratedModel!==undefined?{...bot,model:migratedModel}:bot
       if(customSubordinate){
@@ -938,10 +941,22 @@ if (role === 'agent') {
           if(!String(bot.instructions??'').includes(vault))botPatch.instructions=String(bot.instructions??'')+'\n'+targetInstructions
           vaultConfigured.add(bot.id)
         }
-        if(!monitor&&!reporter){
-          const regSync=reconcileBotFromRegistry({bot:botForReg,regEntry,provider,isChief:isChiefBot,baseInstructions:targetInstructions,availableModels:liveCatalogModels})
-          if(regSync.changed)Object.assign(botPatch,regSync.patch)
-        }
+        // Built-in system workers (`monitor` / `reporter`) inherit Chief's model/effort (or their own registry override)
+        // via `reconcileBotFromRegistry`, which strictly limits system-worker reconciliation to `model` and `effort`.
+        const chiefLiveBareModel = bareModelOf(provider, chief?.model) ?? model
+        const workerRegEntry = (monitor || reporter)
+          ? (regEntry && regEntry.followChiefConfig !== true
+              ? regEntry
+              : {
+                  kind: monitor ? 'monitor' : 'reporter',
+                  model: (regEntry?.model && String(regEntry.model).trim()) ? regEntry.model : chiefLiveBareModel,
+                  ...((regEntry?.effort && String(regEntry.effort).trim())
+                    ? { effort: regEntry.effort }
+                    : (chief?.effort ? { effort: chief.effort } : {})),
+                })
+          : regEntry
+        const regSync=reconcileBotFromRegistry({bot:botForReg,regEntry:workerRegEntry,provider,isChief:isChiefBot,baseInstructions:targetInstructions,availableModels:liveCatalogModels})
+        if(regSync.changed)Object.assign(botPatch,regSync.patch)
         await applyBotPatch(bot,botPatch)
         const live=isChiefBot||isAgentLive(bot.sessionId??bot.id)
         if(monitor){

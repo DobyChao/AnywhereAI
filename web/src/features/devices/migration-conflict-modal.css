@@ -101,6 +101,11 @@
   color: var(--warn);
   font-size: 12.5px;
   line-height: 1.5;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .mig-conflict-banner-head {
@@ -125,6 +130,9 @@
   background: var(--surface-card);
   color: var(--text-2);
   border: 1px solid var(--line);
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .mig-strategy-list {

@@ -121,7 +121,10 @@ export interface ResolveNativeCapabilitiesInput {
 
 /**
  * Platform-unique control-plane MCP tools that are ALWAYS retained regardless of executor native tools:
- * session dispatch/inspect, tickets/inbox cards, projects, Vault memory, devices, and sources.
+ * session dispatch/inspect, tickets/inbox cards, projects, Vault memory, devices, sources, and
+ * Hub-persisted scheduling/monitoring/reminders (`schedule`, `watcher`, `reminder` — backed by DB &
+ * `ProactiveScheduler`, surviving cancel/idle-reclaim/restart/executor-switch, never replaceable by
+ * ephemeral in-process session timers such as Antigravity `schedule` or CLI `cron`).
  */
 export const PLATFORM_CONTROL_PLANE_TOOLS: ReadonlySet<string> = new Set([
   'chief_board',
@@ -157,19 +160,22 @@ export const PLATFORM_CONTROL_PLANE_TOOLS: ReadonlySet<string> = new Set([
   'candidate_write',
   'window_skip',
   'pack',
+  'schedule',
+  'watcher',
+  'reminder',
   ...BOT_MEMORY_ALL_TOOLS,
   ...EXTERNAL_BOT_LIFECYCLE_TOOLS,
 ])
 
 /**
- * Overlapping platform MCP tools that are adaptively omitted when an executor natively provides the same capability.
- * Per user directive ("bot 离线就是不用做响应了"), no offline server-hosted fallback duplication is injected.
+ * Overlapping platform MCP tools that may be adaptively omitted when an executor natively provides
+ * a fully equivalent durable capability.
+ * NOTE: `schedule`, `watcher`, and `reminder` are intentionally NOT in this map — executor-native
+ * timers/crons (e.g. Antigravity `schedule`) live only inside one ephemeral session process and are
+ * wiped on cancel, idle reclaim, restart, or executor switch, so Hub-persisted platform MCP tools
+ * must always remain available.
  */
-export const ADAPTIVE_OVERLAP_TOOL_CAPABILITY_MAP: Readonly<Record<string, keyof Omit<ResolvedNativeCapabilities, 'probedNativeTools'>>> = {
-  schedule: 'nativeSchedule',
-  watcher: 'nativeMonitor',
-  reminder: 'nativeReminder',
-}
+export const ADAPTIVE_OVERLAP_TOOL_CAPABILITY_MAP: Readonly<Record<string, keyof Omit<ResolvedNativeCapabilities, 'probedNativeTools'>>> = {}
 
 const NATIVE_FS_TOOL_NAMES = new Set([
   'read', 'write', 'edit', 'multi_edit', 'multiedit', 'read_file', 'write_file', 'edit_file',
@@ -251,7 +257,7 @@ export function inferNativeCapabilitiesFromTools(tools?: readonly string[] | nul
  * - `dsh-builtin`: native fs/exec/web (Chief/Project/Custom); native browser strictly for Chief & Project Bot (`host.mjs` does not enable browser plugin for Custom/Monitor/Reporter); NO native schedule/reminder/monitor (uses platform MCP).
  * - `claude` CLI: native fs (`Read`/`Write`/`Edit`/`Glob`/`Grep`), exec (`Bash`), web (`WebSearch`/`WebFetch`); NO native browser/schedule/reminder/monitor.
  * - `codex` CLI: native fs (`apply_patch`), exec (`shell`), web (`web_search`); NO native browser/schedule/reminder/monitor.
- * - `antigravity` (ACP `agy`): native fs (`read_file`/`write_file`/`edit_file`), exec (`run_command`), web (`search_web`), schedule & periodic monitoring (`schedule` timers/cron); NO native browser in headless ACP or user push reminder.
+ * - `antigravity` (ACP `agy`): native fs (`read_file`/`write_file`/`edit_file`), exec (`run_command`), web (`search_web`); NO native browser in headless ACP and NO durable cross-restart schedule/monitor/reminder (in-session `schedule` is ephemeral, so Hub-persisted MCP tools are always retained).
  * - Other ACP dialects: conservative fs/exec baseline unless advertised/probed.
  * - `external-mcp` / `custom`: conservative false baseline unless explicitly declared or probed.
  */
@@ -301,9 +307,9 @@ function baselineNativeCapabilities(
         nativeExec: true,
         nativeWeb: true,
         nativeBrowser: false,
-        nativeSchedule: true,
+        nativeSchedule: false,
         nativeReminder: false,
-        nativeMonitor: true,
+        nativeMonitor: false,
       }
     }
     return {
@@ -472,13 +478,10 @@ export function isPlatformToolOmittedByNativeCapabilities(
 
 /**
  * Adaptively filter platform MCP tools given an executor's resolved native capabilities.
- * - ALWAYS keeps platform-unique control-plane tools (`agent_send`, `agent_ask`, `agent_stop`,
+ * - ALWAYS keeps platform control-plane tools (`agent_send`, `agent_ask`, `agent_stop`,
  *   `session_*`, `project_*`, `chief_board`, `todo_add`, `review_request`, `inbox_request`,
- *   `proposal_create`, `task_cancel`, `device_list`, `device_call`, `anywhere-memory`, etc.).
- * - Adaptively omits overlapping platform tools when natively provided by the executor:
- *   - `nativeSchedule === true` -> omits `schedule`
- *   - `nativeMonitor === true`  -> omits `watcher`
- *   - `nativeReminder === true` -> omits `reminder`
+ *   `proposal_create`, `task_cancel`, `device_list`, `device_call`, `schedule`, `watcher`,
+ *   `reminder`, `anywhere-memory`, etc.).
  * Accepts either tool-name strings (`string[]`) or descriptor objects (`Array<{ name: string }>`).
  */
 export function filterAdaptivePlatformTools<T extends string | { readonly name: string }>(

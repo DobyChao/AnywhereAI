@@ -82,8 +82,9 @@ test('DeviceNode.start() connects online immediately without blocking on slow pr
 
     const initialHello = hub.hellos.at(-1)
     assert.ok(initialHello, 'Hub should receive initial core.hello')
-    assert.equal(initialHello.node.agents[0]?.state, 'ready')
-    assert.equal(initialHello.node.agents[0]?.engine.version, '0.173.0')
+    const initialHelloNode = initialHello.node as { agents?: Array<{ state?: string; engine?: { version?: string } }> }
+    assert.equal(initialHelloNode.agents?.[0]?.state, 'ready')
+    assert.equal(initialHelloNode.agents?.[0]?.engine?.version, '0.173.0')
 
     // Release slow probes and verify background enrichment pushes core.node.update
     releaseSlowProbes()

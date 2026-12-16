@@ -147,6 +147,7 @@ interface BotRow {
   primary_session_id: string | null
   model: string | null
   effort: string | null
+  follow_chief_config: boolean | null
   permission_mode: BotPermissionMode | null
   permission_mode_id: string | null
   declared_capabilities: Partial<ExecutorCapabilityDeclaration> | null
@@ -181,6 +182,7 @@ export interface UpsertBotInput {
   primarySessionId?: string | null | undefined
   model?: string | null | undefined
   effort?: string | null | undefined
+  followChiefConfig?: boolean | undefined
   permissionMode?: BotPermissionMode | undefined
   permissionModeId?: string | null | undefined
   declaredCapabilities?: Partial<ExecutorCapabilityDeclaration> | undefined
@@ -194,6 +196,7 @@ export interface UpdateBotPatch {
   color?: string | null | undefined
   model?: string | null | undefined
   effort?: string | null | undefined
+  followChiefConfig?: boolean | undefined
   permissionMode?: BotPermissionMode | undefined
   permissionModeId?: string | null | undefined
   reportsTo?: string | null | undefined
@@ -222,6 +225,8 @@ export interface HostBotExportItem {
   primarySessionId: string | null
   model: string | null
   effort: string | null
+  followChiefConfig?: boolean
+  inheritedFromChief?: boolean
   permissionMode: BotPermissionMode
   permissionModeId: string | null
   permissionProfile: BotPermissionProfile
@@ -237,7 +242,7 @@ export interface HostBotRegistryExport {
 
 const BOT_COLS = `id, kind, name, role, instructions, color, status, permission_profile, memory_path, profile_path, memory_scope,
   reports_to, project_id, execution_mode, executor_kind, executor_engine, host_device_id, host_agent_id, primary_session_id,
-  model, effort, permission_mode, permission_mode_id, declared_capabilities, capability_status, capability_report, runtime_health, circuit_breaker, executor_auth_meta,
+  model, effort, follow_chief_config, permission_mode, permission_mode_id, declared_capabilities, capability_status, capability_report, runtime_health, circuit_breaker, executor_auth_meta,
   legacy_mirror_source, legacy_mirror_at, version, created_at, updated_at, deleted_at`
 
 function maskSecretHint(secret: string): string {
@@ -354,6 +359,7 @@ function rowToRecord(r: BotRow): BotRegistryRecord {
     primarySessionId: r.primary_session_id,
     model: r.model,
     effort: r.effort,
+    ...(r.kind === 'monitor' || r.kind === 'reporter' ? { followChiefConfig: Boolean(r.follow_chief_config) } : {}),
     permissionMode: r.kind === 'monitor'
       ? 'read'
       : r.kind === 'reporter'
@@ -394,11 +400,14 @@ export class BotRegistryService {
     this.now = deps.now ?? Date.now
   }
 
-  /** Boot reconciliation: ensure Chief exists and mirror existing devices/projects/org into `bots`. */
+  /** Boot reconciliation: ensure Chief & built-in worker bots exist and mirror existing devices/projects/org into `bots`. */
   async start(): Promise<void> {
     await this.ensureChiefRow()
     await this.reconcileFromExistingState().catch((err: unknown) => {
       this.log.warn({ err: err instanceof Error ? err.message : String(err) }, 'initial bot registry reconciliation failed')
+    })
+    await this.ensureBuiltinWorkerBots().catch((err: unknown) => {
+      this.log.warn({ err: err instanceof Error ? err.message : String(err) }, 'built-in worker bot seeding failed')
     })
   }
 
@@ -567,13 +576,185 @@ export class BotRegistryService {
     return rowToRecord(res.rows[0]!)
   }
 
-  async getBot(id: string, q?: Tx): Promise<BotRegistryRecord | undefined> {
+  /** Resolve effective executor & model/effort for built-in worker bots (`monitor` / `reporter`) following Chief. */
+  private resolveEffectiveRecord(rec: BotRegistryRecord, chief?: BotRegistryRecord): BotRegistryRecord {
+    if (rec.kind !== 'monitor' && rec.kind !== 'reporter') return rec
+    const followChief = rec.followChiefConfig === true
+    if (!followChief) {
+      return { ...rec, followChiefConfig: false, inheritedFromChief: false }
+    }
+    if (!chief || chief.status === 'deleted' || chief.executorKind === 'external-mcp') {
+      return { ...rec, followChiefConfig: true, inheritedFromChief: false }
+    }
+    const isDsh = chief.executorKind === 'dsh-builtin'
+    const effectiveHostDeviceId = chief.hostDeviceId ?? rec.hostDeviceId ?? null
+    const effectiveHostAgentId = isDsh ? (rec.hostAgentId || rec.id) : (chief.hostAgentId ?? null)
+    const effectiveExecutorEngine = chief.executorEngine
+      ?? resolveExecutorEngine({ executorKind: chief.executorKind, targetAgentId: effectiveHostAgentId })
+    return {
+      ...rec,
+      executionMode: chief.executionMode,
+      executorKind: chief.executorKind,
+      executorEngine: effectiveExecutorEngine,
+      hostDeviceId: effectiveHostDeviceId,
+      hostAgentId: effectiveHostAgentId,
+      model: chief.model ?? null,
+      effort: chief.effort ?? null,
+      ...(rec.executorAuth?.configured
+        ? {}
+        : chief.executorAuth?.configured
+          ? { executorAuth: chief.executorAuth }
+          : {}),
+      followChiefConfig: true,
+      inheritedFromChief: true,
+    }
+  }
+
+  private async getRawBot(id: string, q?: Tx): Promise<BotRegistryRecord | undefined> {
     const res = q
       ? await q.query<BotRow>(`SELECT ${BOT_COLS} FROM bots WHERE id = $1`, [id])
       : await this.db.query<BotRow>(`SELECT ${BOT_COLS} FROM bots WHERE id = $1`, [id])
     const row = res.rows[0]
-    if (!row) return undefined
-    const rec = rowToRecord(row)
+    return row ? rowToRecord(row) : undefined
+  }
+
+  private async findRawBuiltinWorkerBot(kind: 'monitor' | 'reporter', q?: Tx): Promise<BotRegistryRecord | undefined> {
+    const sql = `SELECT ${BOT_COLS} FROM bots
+      WHERE kind = $1 AND status <> 'deleted'
+      ORDER BY (COALESCE(legacy_mirror_source, '') <> 'builtin_seed') DESC,
+               (follow_chief_config = FALSE) DESC,
+               created_at ASC, id ASC
+      LIMIT 1`
+    const res = q ? await q.query<BotRow>(sql, [kind]) : await this.db.query<BotRow>(sql, [kind])
+    const row = res.rows[0]
+    return row ? rowToRecord(row) : undefined
+  }
+
+  /** Seed mandatory `agent_tool_policies` rows for a built-in worker bot so isolated CLI/ACP MCP probes always succeed. */
+  async ensureBuiltinWorkerToolPolicies(botId: string, kind: 'monitor' | 'reporter', q?: Tx): Promise<void> {
+    const existingRes = q
+      ? await q.query<{ c: string }>(`SELECT COUNT(*)::text AS c FROM agent_tool_policies WHERE agent_id = $1`, [botId])
+      : await this.db.query<{ c: string }>(`SELECT COUNT(*)::text AS c FROM agent_tool_policies WHERE agent_id = $1`, [botId])
+    if (Number(existingRes.rows[0]?.c ?? 0) > 0) return
+    const tools = kind === 'monitor' ? MONITOR_BOT_TOOLS : REPORTER_BOT_TOOLS
+    const now = this.now()
+    for (const tool of tools) {
+      if (q) {
+        await q.query(
+          `INSERT INTO agent_tool_policies(agent_id, tool, allowed, updated_at)
+           VALUES ($1, $2, true, $3)
+           ON CONFLICT (agent_id, tool) DO NOTHING`,
+          [botId, tool, now],
+        )
+      } else {
+        await this.db.query(
+          `INSERT INTO agent_tool_policies(agent_id, tool, allowed, updated_at)
+           VALUES ($1, $2, true, $3)
+           ON CONFLICT (agent_id, tool) DO NOTHING`,
+          [botId, tool, now],
+        )
+      }
+    }
+  }
+
+  /** Ensure canonical `monitor` (信息源Bot) and `reporter` (简报Bot) rows exist and follow Chief by default. */
+  async ensureBuiltinWorkerBots(): Promise<void> {
+    const specs: Array<{ id: string; kind: 'monitor' | 'reporter'; name: string; role: string }> = [
+      { id: 'ag_monitor', kind: 'monitor', name: MONITOR_BOT_NAME, role: '信息源整理 Bot' },
+      { id: 'ag_reporter', kind: 'reporter', name: REPORTER_BOT_NAME, role: '定期简报 Bot' },
+    ]
+    for (const spec of specs) {
+      let existing = await this.findRawBuiltinWorkerBot(spec.kind)
+      if (!existing) {
+        const byId = await this.getRawBot(spec.id)
+        if (byId?.status === 'deleted') continue
+        existing = await this.upsertBot({
+          id: spec.id,
+          kind: spec.kind,
+          name: spec.name,
+          role: spec.role,
+          followChiefConfig: true,
+          legacyMirrorSource: 'builtin_seed',
+        })
+      }
+      if (existing) {
+        await this.ensureBuiltinWorkerToolPolicies(existing.id, spec.kind).catch(() => undefined)
+      }
+    }
+  }
+
+  /** Resolve the active built-in system worker bot (`monitor` or `reporter`), hydrated with Chief config when following Chief. */
+  async findBuiltinWorkerBot(kind: 'monitor' | 'reporter', q?: Tx): Promise<BotRegistryRecord | undefined> {
+    const raw = await this.findRawBuiltinWorkerBot(kind, q)
+    if (!raw) return undefined
+    const chief = raw.followChiefConfig ? await this.getRawBot(CHIEF_BOT_ID, q) : undefined
+    return this.resolveEffectiveRecord(raw, chief)
+  }
+
+  /** Resolve a Bot by exact id, or map canonical `'ag_monitor'`/`'ag_reporter'` to the active built-in worker row. */
+  async resolveBotIdOrAlias(id: string, q?: Tx): Promise<BotRegistryRecord | undefined> {
+    const direct = await this.getBot(id, q)
+    if (direct && direct.status !== 'deleted') return direct
+    if (id === 'ag_monitor') return this.findBuiltinWorkerBot('monitor', q)
+    if (id === 'ag_reporter') return this.findBuiltinWorkerBot('reporter', q)
+    return direct
+  }
+
+  /** Notify built-in worker bots that follow Chief whenever Chief's executor or model/effort changes. */
+  async notifyChiefFollowers(opts: { revokeStaleTokens?: boolean; retireReporterWorkers?: boolean } = {}): Promise<void> {
+    const rows = (await this.db.query<BotRow>(
+      `SELECT ${BOT_COLS} FROM bots
+        WHERE kind IN ('monitor', 'reporter')
+          AND status <> 'deleted'
+          AND follow_chief_config = TRUE`,
+    )).rows
+    if (rows.length === 0) return
+    const chief = await this.getRawBot(CHIEF_BOT_ID)
+    const now = this.now()
+    for (const r of rows) {
+      const eff = this.resolveEffectiveRecord(rowToRecord(r), chief)
+      if (opts.revokeStaleTokens) {
+        await this.hub.revokeExecutorBotToken(eff.id, 'chief_executor_switched').catch(() => undefined)
+      } else {
+        this.hub.clearHydratedBotSessionsForBot(eff.id)
+      }
+      if (opts.retireReporterWorkers && eff.kind === 'reporter') {
+        await this.retireActiveReportWorkerSessions().catch(() => undefined)
+      }
+      this.hub.fanout.publishGlobal({
+        type: 'bot_registry_updated',
+        botId: eff.id,
+        executionMode: eff.executionMode,
+        executorKind: eff.executorKind,
+        ...(eff.executorEngine ? { executorEngine: eff.executorEngine } : {}),
+        hostDeviceId: eff.hostDeviceId ?? null,
+        at: now,
+      })
+    }
+  }
+
+  /** Archive active `report_worker_sessions` so the next periodic report opens on Reporter's newly configured executor/model. */
+  async retireActiveReportWorkerSessions(): Promise<void> {
+    const rows = (await this.db.query<{ scope_key: string; session_id: string }>(
+      `SELECT scope_key, session_id FROM report_worker_sessions WHERE state = 'active'`,
+    ).catch(() => ({ rows: [] as Array<{ scope_key: string; session_id: string }> }))).rows
+    const now = this.now()
+    for (const row of rows) {
+      await this.hub.archiveSession(row.session_id).catch(() => undefined)
+      await this.db.query(
+        `UPDATE report_worker_sessions SET state = 'archived', archived_at = $2, updated_at = $2 WHERE scope_key = $1 AND session_id = $3`,
+        [row.scope_key, now, row.session_id],
+      ).catch(() => undefined)
+    }
+  }
+
+  async getBot(id: string, q?: Tx): Promise<BotRegistryRecord | undefined> {
+    const raw = await this.getRawBot(id, q)
+    if (!raw) return undefined
+    const chief = (raw.kind === 'monitor' || raw.kind === 'reporter') && raw.followChiefConfig
+      ? await this.getRawBot(CHIEF_BOT_ID, q)
+      : undefined
+    const rec = this.resolveEffectiveRecord(raw, chief)
     if (!q && this.hub.externalBots) {
       const conn = await this.hub.externalBots.getConnectorView(rec.id).catch(() => null)
       if (conn) rec.externalConnector = conn
@@ -587,10 +768,6 @@ export class BotRegistryService {
     if (filter.includeDeleted !== true) {
       clauses.push(`status <> 'deleted'`)
     }
-    if (filter.executionMode) {
-      params.push(filter.executionMode)
-      clauses.push(`execution_mode = $${params.length}`)
-    }
     if (filter.kind) {
       params.push(filter.kind)
       clauses.push(`kind = $${params.length}`)
@@ -600,7 +777,15 @@ export class BotRegistryService {
       `SELECT ${BOT_COLS} FROM bots ${where} ORDER BY (id = 'chief') DESC, created_at ASC, id ASC`,
       params,
     )).rows
-    const records = rows.map(rowToRecord)
+    const rawRecords = rows.map(rowToRecord)
+    const needsChief = rawRecords.some((r) => (r.kind === 'monitor' || r.kind === 'reporter') && r.followChiefConfig)
+    const chief = needsChief
+      ? (rawRecords.find((r) => r.id === CHIEF_BOT_ID) ?? await this.getRawBot(CHIEF_BOT_ID))
+      : undefined
+    let records = rawRecords.map((r) => this.resolveEffectiveRecord(r, chief))
+    if (filter.executionMode) {
+      records = records.filter((r) => r.executionMode === filter.executionMode)
+    }
     if (records.length > 0 && this.hub.externalBots) {
       const connMap = await this.hub.externalBots.getConnectorViewsForBots(records.map((r) => r.id)).catch(() => new Map())
       for (const rec of records) {
@@ -731,10 +916,40 @@ export class BotRegistryService {
   async upsertBot(input: UpsertBotInput): Promise<BotRegistryRecord> {
     const id = input.id.trim()
     if (!id) throw new ProtocolError('E_VALIDATION', 'bot id is required')
-    const existing = await this.getBot(id)
+    const existing = await this.getRawBot(id)
+    const isSystemWorker = input.kind === 'monitor' || input.kind === 'reporter'
+    // If DSH provisions a non-canonical monitor/reporter id (e.g. `bot_*`) while only our unattached `builtin_seed`
+    // placeholder row exists, replace the empty placeholder cleanly so there is never a duplicate system worker row.
+    if (isSystemWorker && !existing && input.legacyMirrorSource !== 'builtin_seed') {
+      const seedRow = await this.findRawBuiltinWorkerBot(input.kind as 'monitor' | 'reporter')
+      if (
+        seedRow
+        && seedRow.id !== id
+        && seedRow.legacyMirrorSource === 'builtin_seed'
+        && seedRow.followChiefConfig === true
+        && seedRow.executorKind === 'dsh-builtin'
+        && !seedRow.hostDeviceId
+      ) {
+        const refs = (await this.db.query<{ c: string }>(
+          `SELECT (
+             (SELECT COUNT(*) FROM sessions WHERE bot_id = $1) +
+             (SELECT COUNT(*) FROM bot_execution_switches WHERE bot_id = $1)
+           )::text AS c`,
+          [seedRow.id],
+        ).catch(() => ({ rows: [{ c: '1' }] }))).rows[0]
+        if (Number(refs?.c ?? 1) === 0) {
+          await this.db.query(`DELETE FROM bots WHERE id = $1`, [seedRow.id]).catch(() => undefined)
+        }
+      }
+    }
     const defaultMode = await this.getDefaultExecutionMode()
     const executionMode = input.executionMode ?? existing?.executionMode ?? defaultMode
     const executorKind = input.executorKind ?? existing?.executorKind ?? (input.kind === 'external' ? 'external-mcp' : 'dsh-builtin')
+    const followChiefConfig = isSystemWorker
+      ? (input.followChiefConfig !== undefined
+          ? input.followChiefConfig
+          : (existing ? Boolean(existing.followChiefConfig) : executorKind === 'dsh-builtin'))
+      : false
     const projectId = input.projectId !== undefined ? input.projectId : (existing?.projectId ?? null)
     const perm = await this.computePermissionProfile({ id, kind: input.kind, projectId })
     const memoryPath = id === CHIEF_BOT_ID ? CHIEF_MEMORY_PATH : botMemoryPath(id)
@@ -820,12 +1035,12 @@ export class BotRegistryService {
       `INSERT INTO bots(
          id, kind, name, role, instructions, color, status, permission_profile, memory_path, profile_path, memory_scope,
          reports_to, project_id, execution_mode, executor_kind, executor_engine, host_device_id, host_agent_id, primary_session_id,
-         model, effort, permission_mode, permission_mode_id, declared_capabilities, capability_status, capability_report,
+         model, effort, follow_chief_config, permission_mode, permission_mode_id, declared_capabilities, capability_status, capability_report,
          legacy_mirror_source, legacy_mirror_at, version, created_at, updated_at, deleted_at
        ) VALUES (
          $1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,$10,$11,
          $12,$13,$14,$15,$16,$17,$18,$19,
-         $20,$21,$28,$29,$22::jsonb,$23,$24::jsonb,
+         $20,$21,$30,$28,$29,$22::jsonb,$23,$24::jsonb,
          $25,$26,1,$27,$27,NULL
        )
        ON CONFLICT (id) DO UPDATE SET
@@ -863,8 +1078,18 @@ export class BotRegistryService {
          host_device_id = EXCLUDED.host_device_id,
          host_agent_id = EXCLUDED.host_agent_id,
          primary_session_id = COALESCE(EXCLUDED.primary_session_id, bots.primary_session_id),
-         model = COALESCE(EXCLUDED.model, bots.model),
-         effort = COALESCE(EXCLUDED.effort, bots.effort),
+         model = CASE
+           WHEN bots.follow_chief_config = TRUE AND EXCLUDED.follow_chief_config = TRUE THEN NULL
+           ELSE COALESCE(EXCLUDED.model, bots.model)
+         END,
+         effort = CASE
+           WHEN bots.follow_chief_config = TRUE AND EXCLUDED.follow_chief_config = TRUE THEN NULL
+           ELSE COALESCE(EXCLUDED.effort, bots.effort)
+         END,
+         follow_chief_config = CASE
+           WHEN EXCLUDED.legacy_mirror_source IN ('node_hello', 'provision') THEN bots.follow_chief_config
+           ELSE EXCLUDED.follow_chief_config
+         END,
          permission_mode = CASE
            WHEN EXCLUDED.legacy_mirror_source = 'node_hello' THEN bots.permission_mode
            ELSE EXCLUDED.permission_mode
@@ -914,8 +1139,8 @@ export class BotRegistryService {
         hostDeviceId,
         hostAgentId,
         primarySessionId,
-        input.model !== undefined ? input.model : (existing?.model ?? null),
-        input.effort !== undefined ? input.effort : (existing?.effort ?? null),
+        followChiefConfig ? null : (input.model !== undefined ? input.model : (existing?.model ?? null)),
+        followChiefConfig ? null : (input.effort !== undefined ? input.effort : (existing?.effort ?? null)),
         JSON.stringify(declared),
         parity.status,
         JSON.stringify(parity),
@@ -924,9 +1149,17 @@ export class BotRegistryService {
         t,
         permissionMode,
         permissionModeId,
+        followChiefConfig,
       ],
     )
-    const saved = rowToRecord(res.rows[0]!)
+    const rawSaved = rowToRecord(res.rows[0]!)
+    if (isSystemWorker) {
+      await this.ensureBuiltinWorkerToolPolicies(rawSaved.id, input.kind as 'monitor' | 'reporter').catch(() => undefined)
+    }
+    const saved = this.resolveEffectiveRecord(
+      rawSaved,
+      isSystemWorker && rawSaved.followChiefConfig ? await this.getRawBot(CHIEF_BOT_ID) : undefined,
+    )
     if (saved.primarySessionId) {
       await this.db.query(
         `UPDATE sessions SET bot_id = $2, execution_mode = $3, executor_kind = $4 WHERE id = $1`,
@@ -938,36 +1171,42 @@ export class BotRegistryService {
 
   /** Update server-authoritative metadata on a Bot (human/admin operation; validates org cycle safety). */
   async updateBot(id: string, patch: UpdateBotPatch): Promise<BotRegistryRecord> {
-    let existing = await this.getBot(id)
+    let existing = await this.resolveBotIdOrAlias(id)
     if (!existing && id === CHIEF_BOT_ID) {
       existing = await this.ensureChiefRow()
     }
     if (!existing || existing.status === 'deleted') {
       throw new ProtocolError('E_NOT_FOUND', 'bot not found', { botId: id })
     }
-    if (id === CHIEF_BOT_ID && patch.reportsTo !== undefined && patch.reportsTo !== null) {
+    const targetId = existing.id
+    const rawExisting = (await this.getRawBot(targetId)) ?? existing
+    if (targetId === CHIEF_BOT_ID && patch.reportsTo !== undefined && patch.reportsTo !== null) {
       throw new ProtocolError('E_VALIDATION', 'chief cannot report to another bot')
     }
-    if (id === CHIEF_BOT_ID && patch.status === 'disabled') {
+    if (targetId === CHIEF_BOT_ID && patch.status === 'disabled') {
       throw new ProtocolError('E_CONFLICT', 'the built-in chief cannot be disabled')
     }
-    if ((patch.permissionMode !== undefined || patch.permissionModeId !== undefined) && (existing.kind === 'monitor' || existing.kind === 'reporter')) {
-      throw new ProtocolError('E_FORBIDDEN', 'built-in worker bot permission mode is locked', { botId: id, kind: existing.kind })
+    const isSystemWorker = existing.kind === 'monitor' || existing.kind === 'reporter'
+    if (patch.followChiefConfig !== undefined && !isSystemWorker) {
+      throw new ProtocolError('E_VALIDATION', 'followChiefConfig is only supported for built-in system worker bots', { botId: targetId, kind: existing.kind })
+    }
+    if ((patch.permissionMode !== undefined || patch.permissionModeId !== undefined) && isSystemWorker) {
+      throw new ProtocolError('E_FORBIDDEN', 'built-in worker bot permission mode is locked', { botId: targetId, kind: existing.kind })
     }
     let nextReportsTo = existing.reportsTo
-    if (patch.reportsTo !== undefined && id !== CHIEF_BOT_ID) {
+    if (patch.reportsTo !== undefined && targetId !== CHIEF_BOT_ID) {
       const targetSup = patch.reportsTo === null || patch.reportsTo.trim() === '' ? CHIEF_BOT_ID : patch.reportsTo.trim()
-      if (targetSup === id) throw new ProtocolError('E_VALIDATION', 'bot cannot report to itself')
+      if (targetSup === targetId) throw new ProtocolError('E_VALIDATION', 'bot cannot report to itself')
       const supRow = await this.getBot(targetSup)
       if (!supRow || supRow.status === 'deleted') {
         throw new ProtocolError('E_NOT_FOUND', 'supervisor bot not found', { reportsTo: targetSup })
       }
       // Prevent org hierarchy cycles
       let cursor: string | null = supRow.reportsTo
-      const seen = new Set<string>([id, targetSup])
+      const seen = new Set<string>([targetId, targetSup])
       while (cursor && cursor !== CHIEF_BOT_ID) {
         if (seen.has(cursor)) {
-          throw new ProtocolError('E_VALIDATION', 'org reporting hierarchy cycle detected', { botId: id, reportsTo: targetSup })
+          throw new ProtocolError('E_VALIDATION', 'org reporting hierarchy cycle detected', { botId: targetId, reportsTo: targetSup })
         }
         seen.add(cursor)
         const cur = await this.getBot(cursor)
@@ -989,13 +1228,49 @@ export class BotRegistryService {
           ?? (rawPatchModeId ? resolveTierForNativeMode(permEngine, rawPatchModeId) : undefined)
           ?? existing.permissionMode
           ?? defaultPermissionModeForKind(existing.kind))
-    const nextPermissionModeId: string | null = existing.kind === 'monitor' || existing.kind === 'reporter'
+    const nextPermissionModeId: string | null = isSystemWorker
       ? null
       : rawPatchModeId !== undefined
         ? rawPatchModeId
         : (patch.permissionMode !== undefined
           ? (nativeModeForTier(permEngine, nextPermissionMode) ?? null)
           : (existing.permissionModeId ?? null))
+
+    // Built-in system worker bots (`monitor` / `reporter`): handle follow-Chief toggle & model/effort override cleanly.
+    const explicitModelOrEffortOverride = isSystemWorker && (
+      (patch.model !== undefined && patch.model !== null && patch.model.trim() !== '')
+      || (patch.effort !== undefined && patch.effort !== null && patch.effort.trim() !== '')
+    )
+    let nextFollowChief = isSystemWorker ? Boolean(rawExisting.followChiefConfig) : false
+    let nextExecutionMode = rawExisting.executionMode
+    let nextExecutorKind = rawExisting.executorKind
+    let nextExecutorEngine = rawExisting.executorEngine ?? null
+    let nextHostDeviceId = rawExisting.hostDeviceId ?? null
+    let nextHostAgentId = rawExisting.hostAgentId ?? null
+    let nextModel = patch.model !== undefined ? patch.model : (rawExisting.model ?? null)
+    let nextEffort = patch.effort !== undefined ? patch.effort : (rawExisting.effort ?? null)
+    let clearBreakerOnFollowReset = false
+
+    if (isSystemWorker) {
+      if (patch.followChiefConfig === true) {
+        nextFollowChief = true
+        nextModel = null
+        nextEffort = null
+        clearBreakerOnFollowReset = rawExisting.followChiefConfig !== true
+      } else if (patch.followChiefConfig === false || (rawExisting.followChiefConfig === true && explicitModelOrEffortOverride)) {
+        // Leaving follow-Chief mode snapshots Chief's current effective executor into this bot row
+        // so explicit model/effort overrides stay paired with the matching engine/device.
+        nextFollowChief = false
+        nextExecutionMode = existing.executionMode
+        nextExecutorKind = existing.executorKind
+        nextExecutorEngine = existing.executorEngine ?? null
+        nextHostDeviceId = existing.hostDeviceId ?? null
+        nextHostAgentId = existing.hostAgentId ?? null
+        if (patch.model === undefined) nextModel = existing.model ?? null
+        if (patch.effort === undefined) nextEffort = existing.effort ?? null
+      }
+    }
+
     const t = this.now()
     const res = await this.db.query<BotRow>(
       `UPDATE bots
@@ -1005,6 +1280,14 @@ export class BotRegistryService {
               color = $5,
               model = $6,
               effort = $7,
+              follow_chief_config = $13,
+              execution_mode = $14,
+              executor_kind = $15,
+              executor_engine = $16,
+              host_device_id = $17,
+              host_agent_id = $18,
+              runtime_health = CASE WHEN $19::boolean THEN 'healthy' ELSE runtime_health END,
+              circuit_breaker = CASE WHEN $19::boolean THEN NULL ELSE circuit_breaker END,
               permission_mode = $11,
               permission_mode_id = $12,
               reports_to = $8,
@@ -1015,27 +1298,60 @@ export class BotRegistryService {
         WHERE id = $1
        RETURNING ${BOT_COLS}`,
       [
-        id,
+        targetId,
         nextName,
         patch.role !== undefined ? patch.role : (existing.role ?? null),
         patch.instructions !== undefined ? patch.instructions : (existing.instructions ?? null),
         patch.color !== undefined ? patch.color : (existing.color ?? null),
-        patch.model !== undefined ? patch.model : (existing.model ?? null),
-        patch.effort !== undefined ? patch.effort : (existing.effort ?? null),
+        nextModel,
+        nextEffort,
         nextReportsTo,
         patch.status ?? existing.status,
         t,
         nextPermissionMode,
         nextPermissionModeId,
+        nextFollowChief,
+        nextExecutionMode,
+        nextExecutorKind,
+        nextExecutorEngine,
+        nextHostDeviceId,
+        nextHostAgentId,
+        clearBreakerOnFollowReset,
       ],
     )
-    const updated = rowToRecord(res.rows[0]!)
+    const rawUpdated = rowToRecord(res.rows[0]!)
+    const updated = this.resolveEffectiveRecord(
+      rawUpdated,
+      isSystemWorker && rawUpdated.followChiefConfig ? await this.getRawBot(CHIEF_BOT_ID) : undefined,
+    )
+    if (isSystemWorker) {
+      if (clearBreakerOnFollowReset) {
+        await this.hub.revokeExecutorBotToken(updated.id, 'follow_chief_reset').catch(() => undefined)
+      } else if (patch.model !== undefined || patch.effort !== undefined || patch.followChiefConfig !== undefined) {
+        this.hub.clearHydratedBotSessionsForBot(updated.id)
+      }
+      if (updated.kind === 'reporter' && (patch.model !== undefined || patch.effort !== undefined || patch.followChiefConfig !== undefined)) {
+        await this.retireActiveReportWorkerSessions().catch(() => undefined)
+      }
+      this.hub.fanout.publishGlobal({
+        type: 'bot_registry_updated',
+        botId: updated.id,
+        executionMode: updated.executionMode,
+        executorKind: updated.executorKind,
+        ...(updated.executorEngine ? { executorEngine: updated.executorEngine } : {}),
+        hostDeviceId: updated.hostDeviceId ?? null,
+        at: t,
+      })
+    }
     // Propagate authoritative metadata changes to node_hello, primary session, preferences, injection state, and live runtime
     await this.hub.syncBotRuntimeAfterUpdate?.(updated, patch).catch((err: unknown) => {
       this.log.warn({ botId: updated.id, err: err instanceof Error ? err.message : String(err) }, 'syncBotRuntimeAfterUpdate failed')
     })
+    if (targetId === CHIEF_BOT_ID && (patch.model !== undefined || patch.effort !== undefined)) {
+      await this.notifyChiefFollowers({ revokeStaleTokens: false, retireReporterWorkers: true }).catch(() => undefined)
+    }
     // Mirror name / role / reporting relationship into Vault `bots/org.md` when updated via server API
-    if ((patch.name !== undefined || patch.role !== undefined || patch.reportsTo !== undefined) && this.hub.botOrg && id !== CHIEF_BOT_ID) {
+    if ((patch.name !== undefined || patch.role !== undefined || patch.reportsTo !== undefined) && this.hub.botOrg && targetId !== CHIEF_BOT_ID) {
       const orgKind = botKindToOrgKind(updated.kind)
       if (orgKind) {
         let projectSlug: string | undefined
@@ -1147,7 +1463,7 @@ export class BotRegistryService {
     for (const ag of botAgents) {
       const botId = ag.kind === 'super' ? CHIEF_BOT_ID : ag.id.trim()
       if (!botId) continue
-      const existing = await this.getBot(botId)
+      const existing = await this.getRawBot(botId)
       if (existing?.status === 'deleted') continue
 
       const proj = projByBot.get(botId)
@@ -1167,6 +1483,24 @@ export class BotRegistryService {
             : isReporter
               ? 'reporter'
               : (existing?.kind ?? 'custom')
+
+      // Never create a duplicate `monitor` / `reporter` row if an active row of that kind already exists under
+      // a different id (unless it's only our unattached `builtin_seed` placeholder, which `upsertBot` cleanly replaces).
+      if ((kind === 'monitor' || kind === 'reporter') && !existing) {
+        const existingByKind = await this.findRawBuiltinWorkerBot(kind)
+        if (
+          existingByKind
+          && existingByKind.id !== botId
+          && !(
+            existingByKind.legacyMirrorSource === 'builtin_seed'
+            && existingByKind.followChiefConfig === true
+            && existingByKind.executorKind === 'dsh-builtin'
+            && !existingByKind.hostDeviceId
+          )
+        ) {
+          continue
+        }
+      }
 
       // Do not hijack a bot already explicitly switched to a DIFFERENT online host/execution mode OR
       // switched away from `dsh-builtin` to `acp` / `local-cli` / `external-mcp` on the same device!
@@ -1193,6 +1527,9 @@ export class BotRegistryService {
       }
       const primarySessionId = proj?.bot_session_id ?? activeExistingPrimary ?? sessByAgent.get(ag.id) ?? null
       const preserveServerMeta = existing?.legacyMirrorSource === 'server_api'
+      const followChiefForWorker = (kind === 'monitor' || kind === 'reporter')
+        ? (existing ? Boolean(existing.followChiefConfig) : true)
+        : undefined
       await this.upsertBot({
         id: botId,
         kind,
@@ -1213,10 +1550,13 @@ export class BotRegistryService {
         hostDeviceId: existing?.hostDeviceId ?? deviceId,
         hostAgentId: existing?.hostAgentId ?? ag.id,
         primarySessionId,
-        model: preserveServerMeta
-          ? (existing?.model ?? null)
-          : (existing?.model ?? ag.engine?.model ?? null),
-        effort: existing?.effort ?? null,
+        ...(followChiefForWorker !== undefined ? { followChiefConfig: followChiefForWorker } : {}),
+        model: followChiefForWorker
+          ? null
+          : preserveServerMeta
+            ? (existing?.model ?? null)
+            : (existing?.model ?? ag.engine?.model ?? null),
+        effort: followChiefForWorker ? null : (existing?.effort ?? null),
         legacyMirrorSource: preserveServerMeta ? 'server_api' : 'node_hello',
       })
     }
@@ -1342,6 +1682,8 @@ export class BotRegistryService {
         primarySessionId: b.primarySessionId ?? null,
         model: b.model ?? null,
         effort: b.effort ?? null,
+        ...(b.followChiefConfig !== undefined ? { followChiefConfig: b.followChiefConfig } : {}),
+        ...(b.inheritedFromChief !== undefined ? { inheritedFromChief: b.inheritedFromChief } : {}),
         permissionMode: b.permissionMode ?? defaultPermissionModeForKind(b.kind),
         permissionModeId: b.permissionModeId ?? null,
         permissionProfile: b.permissionProfile,
@@ -1490,11 +1832,17 @@ export class BotRegistryService {
 
   /** Internal Hub-only decryption of a Bot's isolated provider credentials (for `node.session.open.botRuntime`). */
   async getDecryptedExecutorAuth(botId: string): Promise<DecryptedBotExecutorAuth | undefined> {
-    const row = (await this.db.query<{ executor_auth_enc: string | null }>(
-      `SELECT executor_auth_enc FROM bots WHERE id = $1 AND status <> 'deleted'`,
+    const row = (await this.db.query<{ executor_auth_enc: string | null; kind: BotKind; follow_chief_config: boolean | null }>(
+      `SELECT executor_auth_enc, kind, follow_chief_config FROM bots WHERE id = $1 AND status <> 'deleted'`,
       [botId],
     )).rows[0]
-    if (!row?.executor_auth_enc) return undefined
+    if (!row) return undefined
+    if (!row.executor_auth_enc) {
+      if ((row.kind === 'monitor' || row.kind === 'reporter') && row.follow_chief_config === true && botId !== CHIEF_BOT_ID) {
+        return this.getDecryptedExecutorAuth(CHIEF_BOT_ID)
+      }
+      return undefined
+    }
     try {
       const parsed = this.vault.decryptJson(row.executor_auth_enc) as unknown as DecryptedBotExecutorAuth
       if (!parsed || typeof parsed !== 'object') return undefined
@@ -1579,18 +1927,29 @@ export class BotRegistryService {
     enabledAcpExecutors: readonly string[]
     externalBotAllowedRoles: readonly string[]
     fallbackServerAvailable: boolean
+    chiefSummary?: {
+      executionMode: BotExecutionMode
+      executorKind: BotExecutorKind
+      executorEngine?: BotExecutorEngine | undefined
+      deviceId: string | null
+      deviceName: string | null
+      agentId: string | null
+      model: string | null
+      effort: string | null
+    }
     candidates: BotExecutorCandidate[]
   }> {
-    let bot = await this.getBot(botId)
+    let bot = await this.resolveBotIdOrAlias(botId)
     if (!bot && botId === 'chief') bot = await this.ensureChiefRow()
     if (!bot || bot.status === 'deleted') {
       throw new ProtocolError('E_NOT_FOUND', 'bot not found', { botId })
     }
-    const [defaultExecutionMode, devRows] = await Promise.all([
+    const [defaultExecutionMode, devRows, chiefRecord] = await Promise.all([
       this.getDefaultExecutionMode(),
       this.db.query<{ id: string; name: string; platform: string; node_hello: NodeHello | null }>(
         `SELECT id, name, platform, node_hello FROM devices WHERE revoked_at IS NULL ORDER BY created_at ASC, id ASC`,
       ),
+      bot.kind === 'monitor' || bot.kind === 'reporter' ? this.getRawBot(CHIEF_BOT_ID) : Promise.resolve(undefined),
     ])
 
     const candidates: BotExecutorCandidate[] = []
@@ -1842,6 +2201,21 @@ export class BotRegistryService {
       isCurrent: bot.executorKind === 'external-mcp',
     })
 
+    const chiefSummary = chiefRecord
+      ? {
+          executionMode: chiefRecord.executionMode,
+          executorKind: chiefRecord.executorKind,
+          executorEngine: chiefRecord.executorEngine,
+          deviceId: chiefRecord.hostDeviceId ?? null,
+          deviceName: chiefRecord.hostDeviceId
+            ? (devRows.rows.find((d) => d.id === chiefRecord.hostDeviceId)?.name ?? null)
+            : null,
+          agentId: chiefRecord.hostAgentId ?? null,
+          model: chiefRecord.model ?? null,
+          effort: chiefRecord.effort ?? null,
+        }
+      : undefined
+
     return {
       bot,
       defaultExecutionMode,
@@ -1849,6 +2223,7 @@ export class BotRegistryService {
       enabledAcpExecutors: ENABLED_ACP_BOT_EXECUTORS,
       externalBotAllowedRoles: EXTERNAL_BOT_ALLOWED_ROLES,
       fallbackServerAvailable,
+      ...(chiefSummary ? { chiefSummary } : {}),
       candidates,
     }
   }

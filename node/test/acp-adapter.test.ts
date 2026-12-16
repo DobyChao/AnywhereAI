@@ -465,13 +465,13 @@ rl.on('line', async (line) => {
     const newCall = rpcCalls.find((c) => c.method === 'session/new')
     assert.equal(realpathSync(newCall?.params?.cwd ?? ''), realpathSync(projectDir), 'session/new uses bound projectDir')
 
-    // Verify Antigravity ACP adapter advertises truthful native capabilities (including nativeSchedule & nativeMonitor)
+    // Verify Antigravity ACP adapter advertises truthful native capabilities (does not misadvertise ephemeral session timers as durable monitor/schedule baseline)
     const caps = a.capabilities()
     assert.equal(caps.nativeFs, true)
     assert.equal(caps.nativeExec, true)
     assert.equal(caps.nativeWeb, true)
-    assert.equal(caps.nativeSchedule, true)
-    assert.equal(caps.nativeMonitor, true)
+    assert.equal(caps.nativeSchedule, true, 'fake ACP server advertised schedule tool in session/new')
+    assert.equal(caps.nativeMonitor, false)
     assert.equal(caps.nativeReminder, false)
 
     // 1. Authorized lazy `call_mcp_tool` (`anywhere-memory/doc_list`) is auto-approved & canonicalized!

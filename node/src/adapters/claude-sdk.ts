@@ -996,13 +996,15 @@ export class ClaudeSdkSession implements AdapterSession {
       return { behavior: 'deny', message: 'Turn cancelled', interrupt: false, toolUseID: ctx.toolUseID }
     }
 
-    if (this.botRuntime && !mustAsk) {
+    const isHeadlessWorkerBot = this.botRuntime?.botKind === 'monitor' || this.botRuntime?.botKind === 'reporter'
+    if (this.botRuntime && (!mustAsk || isHeadlessWorkerBot)) {
       const decision = evaluateBotToolPermission(toolName, input, {
         allowedMcpServerNames: this.botRuntime.allowedMcpServerNames,
         cwd: this.cwd,
         hostHomeDir: this.botRuntime.hostHomeDir,
         botHomeDir: this.botRuntime.homeDir,
         botWorkspaceDir: this.botRuntime.workspaceDir,
+        botKind: this.botRuntime.botKind,
         engine: 'claude',
         permissionMode: this.planMode ? 'read' : this.mode,
         permissionModeId: this.planMode ? 'plan' : this.modeId,

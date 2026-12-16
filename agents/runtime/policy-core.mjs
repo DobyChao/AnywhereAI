@@ -38,20 +38,15 @@ function listHasToolName(list, name) {
 }
 
 /**
- * Adaptive platform MCP tool filter: omits overlapping scheduling/monitoring/reminder MCP tools
- * when the Bot's runtime executor natively provides them (or when explicitly listed in
- * `excludedMcpTools` / `omittedAdaptiveTools`, accepting either `mcp__anywhere__*` or bare names).
+ * Adaptive platform MCP tool filter: honors explicit `excludedMcpTools` / `omittedAdaptiveTools`
+ * (accepting either `mcp__anywhere__*` or bare names).
+ * NOTE: Hub-persisted `schedule`, `watcher`, and `reminder` are durable control-plane tools and are
+ * never auto-excluded based on ephemeral executor-native timer/cron flags (`nativeSchedule`/`nativeMonitor`/`nativeReminder`).
  */
 export function isAdaptivelyExcludedMcpTool(name, opts) {
   if (!opts || typeof name !== 'string') return false
   if (listHasToolName(opts.excludedMcpTools, name) || listHasToolName(opts.omittedAdaptiveTools, name)) {
     return true
-  }
-  const caps = opts.nativeCapabilities
-  if (caps && typeof caps === 'object') {
-    if (caps.nativeSchedule === true && name === 'mcp__anywhere__schedule') return true
-    if (caps.nativeMonitor === true && name === 'mcp__anywhere__watcher') return true
-    if (caps.nativeReminder === true && name === 'mcp__anywhere__reminder') return true
   }
   return false
 }

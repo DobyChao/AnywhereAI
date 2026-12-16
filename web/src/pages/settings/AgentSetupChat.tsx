@@ -648,6 +648,7 @@ export function AgentSetupChat({ go, onOpenAssistant, onConfigureModel, onConnec
       {/* Inline 30s Quick API modal & Conversational Bootstrap Setup Agent modal */}
       <QuickApiModal
         open={quickApiOpen}
+        onBack={() => setQuickApiOpen(false)}
         onClose={() => setQuickApiOpen(false)}
         onReadyApi={() => {
           setModelConfigured(true)
@@ -668,6 +669,7 @@ export function AgentSetupChat({ go, onOpenAssistant, onConfigureModel, onConnec
         engine={setupEngine}
         cliId={setupCliId}
         errorContext={setupErrorContext}
+        onBack={() => { setSetupAgentOpen(false); setSetupErrorContext(undefined) }}
         onClose={() => { setSetupAgentOpen(false); setSetupErrorContext(undefined) }}
         onConnected={async (nextHub) => {
           try {

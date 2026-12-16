@@ -1,11 +1,20 @@
 /** Settings → Daily journal & periodic report history: Core-owned schedule + recent report worker sessions drawer entrypoint. */
-import { useCallback, useEffect, useState } from 'react'
-import { Cloud, FileText } from 'lucide-react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import { Cloud, FileText, SlidersHorizontal } from 'lucide-react'
 import { RefreshCw } from '../../ui/icons'
 import type { PageProps } from '../../App'
+import type { Agent } from '../../data/types'
 import { getHub, HubClient, isApiError } from '../../lib/api'
 import { useLiveMode } from '../../lib/api/hub'
+import {
+  executorEngineDisplayName,
+  getBotRegistryDetail,
+  isBotCircuitOpen,
+  type BotRegistryRecordView,
+} from '../../lib/api/botExecutors'
 import { fetchRecentReports, openWorkerDrawer, retryReportHandoff, type RecentReportItem, type ReportHandoffStatus } from '../../lib/api/reports'
+import { useLiveAgents } from '../../features/live/useLive'
+import { isReporterAgent } from '../../features/chat/botUi'
 import { useLang, useT } from '../../lib/i18n'
 import { relTime } from '../../lib/format'
 import { useStore } from '../../lib/store'
@@ -13,6 +22,8 @@ import { Button, Card, Pill, SectionHeader, Switch, TimeField, cx } from '../../
 import { DAILY_TIME_PRESETS } from './lookControls'
 import { Advanced } from './shared'
 import { BuiltinBotRulesCard } from '../../features/bots/BuiltinBotRules'
+import { BotCircuitBreakerBanner } from '../../features/bots/BotCircuitBreakerBanner'
+import { BotSettingsModal } from '../../features/bots/BotSettingsModal'
 
 interface Settings { enabled: boolean; localTime: string; timezone: string; lastRunDate: string | null }
 
@@ -35,6 +46,16 @@ export function DailyDigestSettings({ go }: { go?: PageProps['go'] }) {
   const [recent, setRecent] = useState<RecentReportItem[]>([])
   const [loadingRecent, setLoadingRecent] = useState(false)
   const [retryingId, setRetryingId] = useState<string | null>(null)
+  const liveAgents = useLiveAgents()
+  const [reporterReg, setReporterReg] = useState<BotRegistryRecordView | null>(null)
+  const [reporterConfigOpen, setReporterConfigOpen] = useState(false)
+
+  const loadReporterReg = useCallback(() => {
+    if (!live || !getHub()) return
+    void getBotRegistryDetail('ag_reporter')
+      .then((res) => setReporterReg(res.bot))
+      .catch(() => setReporterReg(null))
+  }, [live])
 
   const load = useCallback(() => {
     if (!live || !getHub()) return
@@ -53,7 +74,32 @@ export function DailyDigestSettings({ go }: { go?: PageProps['go'] }) {
       .finally(() => setLoadingRecent(false))
   }, [live])
 
-  useEffect(() => { load(); loadRecent() }, [load, loadRecent])
+  useEffect(() => { load(); loadRecent(); loadReporterReg() }, [load, loadRecent, loadReporterReg])
+
+  const reporterAgent = useMemo<Agent | null>(() => {
+    const found = liveAgents.data.find((a) => isReporterAgent(a))
+    if (found) return found
+    if (!reporterReg) return null
+    return {
+      id: reporterReg.id,
+      botId: reporterReg.id,
+      name: reporterReg.name,
+      role: reporterReg.role ?? '',
+      kind: 'server-bot',
+      deviceId: reporterReg.hostDeviceId ?? null,
+      state: 'idle',
+      model: reporterReg.model ?? '',
+      tokensToday: 0,
+      docScope: { read: '*', write: 'journal/*' },
+      executionMode: reporterReg.executionMode,
+      executorKind: reporterReg.executorKind,
+      executorEngine: reporterReg.executorEngine,
+      hostDeviceId: reporterReg.hostDeviceId ?? null,
+      hostAgentId: reporterReg.hostAgentId ?? null,
+      followChiefConfig: reporterReg.followChiefConfig,
+      inheritedFromChief: reporterReg.inheritedFromChief,
+    }
+  }, [liveAgents.data, reporterReg])
 
   const localTz = () => Intl.DateTimeFormat().resolvedOptions().timeZone
 
@@ -145,6 +191,68 @@ export function DailyDigestSettings({ go }: { go?: PageProps['go'] }) {
               </div>
               <p className="settings-hint">{t('settings.daily.resultHint', { date: new Date().toLocaleDateString('en-CA') })}</p>
 
+              {(reporterReg || reporterAgent) && (
+                <div className="stack gap-2" style={{ marginTop: 4 }}>
+                  <div className="settings-row">
+                    <div className="settings-row-text">
+                      <span className="row gap-2 wrap" style={{ alignItems: 'center' }}>
+                        <span className="settings-row-label">{t('settings.daily.reporterExecutorTitle')}</span>
+                        {(reporterReg?.followChiefConfig ?? reporterAgent?.followChiefConfig) && (
+                          <Pill>{t('settings.botExec.followChief.badge')}</Pill>
+                        )}
+                      </span>
+                      <span className="settings-meta-chips">
+                        {(reporterAgent?.deviceName || reporterReg?.executionMode) && (
+                          <span className="settings-meta-chip">
+                            {reporterAgent?.deviceName
+                              || (reporterReg?.executionMode === 'local'
+                                ? t('settings.botExec.mode.localShort')
+                                : t('settings.botExec.mode.serverShort'))}
+                          </span>
+                        )}
+                        {(reporterReg?.executorKind ?? reporterAgent?.executorKind) && (
+                          <span className="settings-meta-chip">
+                            {(reporterReg?.executorKind ?? reporterAgent?.executorKind) === 'dsh-builtin'
+                              ? t('botExecPicker.builtinEngine')
+                              : executorEngineDisplayName(
+                                  reporterReg?.executorEngine ?? reporterAgent?.executorEngine,
+                                  reporterReg?.executorKind ?? reporterAgent?.executorKind,
+                                )}
+                          </span>
+                        )}
+                        {(reporterReg?.model || reporterAgent?.preferences?.model) && (
+                          <span className="settings-meta-chip">
+                            {reporterReg?.model || reporterAgent?.preferences?.model}
+                          </span>
+                        )}
+                      </span>
+                    </div>
+                    <div className="settings-row-ctl">
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        icon={SlidersHorizontal}
+                        data-testid="daily-digest-configure-reporter-btn"
+                        onClick={() => setReporterConfigOpen(true)}
+                      >
+                        {t('settings.daily.configureBot')}
+                      </Button>
+                    </div>
+                  </div>
+                  {reporterReg && isBotCircuitOpen(reporterReg) && (
+                    <BotCircuitBreakerBanner
+                      bot={reporterReg}
+                      compact
+                      onFallbackDone={(updated) => {
+                        setReporterReg(updated)
+                        void liveAgents.refresh()
+                      }}
+                      onOpenExecutors={() => setReporterConfigOpen(true)}
+                    />
+                  )}
+                </div>
+              )}
+
               <Advanced title={t('settings.daily.history.title')}>
                 <div className="stack gap-3">
                   <div className="row between gap-2">
@@ -217,6 +325,19 @@ export function DailyDigestSettings({ go }: { go?: PageProps['go'] }) {
           )}
         </Card>
         <BuiltinBotRulesCard bots={['reporter']} />
+        <BotSettingsModal
+          open={reporterConfigOpen}
+          agent={reporterAgent}
+          initialTab="runtime"
+          live={live}
+          allAgents={liveAgents.data}
+          onClose={() => setReporterConfigOpen(false)}
+          onUpdated={async (updated) => {
+            if (updated) setReporterReg(updated)
+            else loadReporterReg()
+            await liveAgents.refresh().catch(() => undefined)
+          }}
+        />
         </>
       )}
     </div>

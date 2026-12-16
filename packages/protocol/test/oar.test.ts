@@ -2,7 +2,7 @@ import { test, describe } from 'node:test'
 import assert from 'node:assert/strict'
 import { readdirSync } from 'node:fs'
 import { join } from 'node:path'
-import { fromOar, fromOarRecord, appRequestKind, describeAppAnswer, type OarEvent, type OarRecord, type FromOarContext, type AppRequestInfo } from '../src/oar.ts'
+import { fromOar, fromOarRecord, appRequestKind, describeAppRequest, describeAppAnswer, type OarEvent, type OarRecord, type FromOarContext, type AppRequestInfo } from '../src/oar.ts'
 import { SessionEventDraftSchema, sealEvent, type SessionEventDraft } from '../src/events.ts'
 import { toAgentEvents } from '../src/web-bridge.ts'
 import { AgentEventSchema, type AgentEvent } from '../src/agent-event.ts'
@@ -182,6 +182,31 @@ describe('app_request: classification, real options, questions, answers, cancel'
     const i = a.findIndex((e) => e.t === 'request.cancel')
     assert.ok(i > 0)
     assert.deepEqual(a[i + 1] && (a[i + 1] as AgentEvent).t === 'state' ? (a[i + 1] as { state: string }).state : null, 'running')
+  })
+  test('ACP elicitation/create parses oneOf, items.anyOf, and merges companion _other fields', () => {
+    const d = describeAppRequest('elicitation/create', {
+      toolCallId: 'call_ask_1',
+      message: 'The agent has 2 questions.',
+      requestedSchema: {
+        type: 'object',
+        properties: {
+          q1: { type: 'string', title: 'Pick fruit?', oneOf: [{ const: '1', title: 'Apple' }, { const: '2', title: 'Banana' }] },
+          q1_other: { type: 'string', title: 'Other', description: 'Optional free-form answer to: Pick fruit?' },
+          q2: { type: 'array', title: 'Pick colors?', items: { anyOf: [{ const: '1', title: 'Red' }, { const: '2', title: 'Blue' }] } },
+          q2_other: { type: 'string', title: 'Other', description: 'Optional free-form answer to: Pick colors?' },
+        },
+      },
+    })
+    assert.equal(d.callId, 'call_ask_1')
+    assert.equal(d.questions?.length, 2)
+    assert.equal(d.questions?.[0]?.id, 'q1')
+    assert.equal(d.questions?.[0]?.text, 'Pick fruit?')
+    assert.equal(d.questions?.[0]?.allowOther, true)
+    assert.deepEqual(d.questions?.[0]?.options, [{ id: '1', label: 'Apple' }, { id: '2', label: 'Banana' }])
+    assert.equal(d.questions?.[1]?.id, 'q2')
+    assert.equal(d.questions?.[1]?.multi, true)
+    assert.equal(d.questions?.[1]?.allowOther, true)
+    assert.deepEqual(d.questions?.[1]?.options, [{ id: '1', label: 'Red' }, { id: '2', label: 'Blue' }])
   })
 })
 

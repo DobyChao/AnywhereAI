@@ -199,3 +199,71 @@ test('chat collapsed PendingDecisions stays inside .chat-bottom-dock and fade se
   assert.ok(negMargin <= 32, `fade seam negative margin should stay compact (<=32px), got -${negMargin}px`)
   assert.ok(padTop >= negMargin, `padding-top (${padTop}px) should clear the negative margin (${negMargin}px)`)
 })
+
+test('question presentation recognizes ask_question and leading (Recommended) option badges', async () => {
+  const mod = await loadInlineTsx<{
+    isQuestionTool: (name: string) => boolean
+    recommendedOption: (label: string) => { label: string; recommended: boolean }
+    renderElicitationCard: () => string
+  }>(`
+    import React from 'react'
+    import { renderToStaticMarkup } from 'react-dom/server'
+    import { I18nProvider } from './src/lib/i18n'
+    import { DecisionPanel } from './src/features/chat/decisionCards'
+    export { isQuestionTool, recommendedOption } from './src/features/chat/questionPresentation'
+    export function renderElicitationCard() {
+      const node = {
+        k: 'question' as const,
+        id: 'acp-form-test',
+        at: 1000,
+        turn: 1,
+        questions: [
+          {
+            id: 'q1',
+            text: '“全量测试”的任务范围与每题 repeat 次数？',
+            allowOther: true,
+            options: [
+              { id: '1', label: '(Recommended) test_normal + test_challenge × 3' },
+              { id: '2', label: '仅 test_normal × 3' },
+            ],
+          },
+          {
+            id: 'q2',
+            text: '迁移实验目标？',
+            multi: true,
+            allowOther: true,
+            options: [
+              { id: '1', label: '(Recommended) 跨家族 Executor' },
+              { id: '2', label: '同家族小模型 Executor' },
+            ],
+          },
+        ],
+      }
+      return renderToStaticMarkup(
+        <I18nProvider lang="zh">
+          <DecisionPanel
+            item={{ kind: 'question', id: node.id, at: node.at, node }}
+            surface="chat"
+            count={1}
+            handlers={{ answer: () => {}, declineQuestion: () => {} }}
+          />
+        </I18nProvider>
+      )
+    }
+  `)
+
+  assert.equal(mod.isQuestionTool('Run ask_question'), true)
+  assert.equal(mod.isQuestionTool('ask_question'), true)
+  assert.equal(mod.isQuestionTool('read_file'), false)
+  assert.deepEqual(mod.recommendedOption('(Recommended) Apple'), { label: 'Apple', recommended: true })
+  assert.deepEqual(mod.recommendedOption('（推荐）全量测试'), { label: '全量测试', recommended: true })
+  assert.deepEqual(mod.recommendedOption('Apple (Recommended)'), { label: 'Apple', recommended: true })
+  assert.deepEqual(mod.recommendedOption('(Recommended)'), { label: '(Recommended)', recommended: false })
+
+  const html = mod.renderElicitationCard()
+  assert.match(html, /test_normal \+ test_challenge × 3/)
+  assert.match(html, /仅 test_normal × 3/)
+  assert.match(html, /cx-choice-badge[^>]*>推荐</)
+  assert.match(html, /其他…/)
+  assert.match(html, /1 \/ 2/)
+})

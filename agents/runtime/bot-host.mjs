@@ -506,23 +506,21 @@ export function reconcileBotFromRegistry({
   if (!bot || typeof bot !== 'object' || !regEntry || typeof regEntry !== 'object') {
     return { changed: false, patch: {} }
   }
-  if (regEntry.kind === 'monitor' || regEntry.kind === 'reporter') {
-    return { changed: false, patch: {} }
-  }
+  const isSystemWorker = regEntry.kind === 'monitor' || regEntry.kind === 'reporter'
   const patch = {}
   const regName = typeof regEntry.name === 'string' ? regEntry.name.trim().slice(0, DSH_BOT_NAME_MAX_LEN).trim() : ''
   const curName = String(bot.name ?? '').trim().slice(0, DSH_BOT_NAME_MAX_LEN).trim()
-  if (!isChief && regName !== '' && regName !== curName) {
+  if (!isChief && !isSystemWorker && regName !== '' && regName !== curName) {
     patch.name = regName
   }
   const rawRegRole = typeof regEntry.role === 'string' ? regEntry.role.trim() : ''
   const regRole = rawRegRole.slice(0, DSH_BOT_ROLE_MAX_LEN).trim()
   const curRole = String(bot.role ?? bot.brief ?? '').trim().slice(0, DSH_BOT_ROLE_MAX_LEN).trim()
-  if (regRole !== '' && regRole !== DEFAULT_BOT_ROLE && regRole !== curRole) {
+  if (!isSystemWorker && regRole !== '' && regRole !== DEFAULT_BOT_ROLE && regRole !== curRole) {
     patch.role = regRole
   }
   const regColor = typeof regEntry.color === 'string' ? regEntry.color.trim() : ''
-  if (regColor !== '' && DSH_VALID_COLOR_RE.test(regColor) && regColor !== String(bot.color ?? '').trim()) {
+  if (!isSystemWorker && regColor !== '' && DSH_VALID_COLOR_RE.test(regColor) && regColor !== String(bot.color ?? '').trim()) {
     patch.color = regColor
   }
   const regModel = typeof regEntry.model === 'string' ? regEntry.model.trim() : ''
@@ -559,7 +557,7 @@ export function reconcileBotFromRegistry({
       }
     }
   }
-  const regInstructions = typeof regEntry.instructions === 'string' ? regEntry.instructions.trim() : ''
+  const regInstructions = !isSystemWorker && typeof regEntry.instructions === 'string' ? regEntry.instructions.trim() : ''
   if (regInstructions !== '') {
     const roleLine = !isChief && rawRegRole !== '' ? `职责：${rawRegRole}` : undefined
     const hasRoleLine = roleLine !== undefined && regInstructions.includes(roleLine)

@@ -141,6 +141,8 @@ export interface BotCircuitBreakerState {
   receiptId?: string
   missingTools?: string[]
   missingMemoryTools?: string[]
+  unauthorizedExtraTools?: string[]
+  missingSections?: string[]
   mcpServerErrors?: string[]
   fallbackAvailable?: boolean
 }
@@ -164,6 +166,8 @@ export interface BotRegistryRecordView {
   color?: string | null
   model?: string | null
   effort?: string | null
+  followChiefConfig?: boolean
+  inheritedFromChief?: boolean
   permissionMode?: BotPermissionMode
   permissionModeId?: string | null
   reportsTo?: string | null
@@ -193,6 +197,7 @@ export interface BotUpdatePatch {
   color?: string | null
   model?: string | null
   effort?: string | null
+  followChiefConfig?: boolean
   permissionMode?: BotPermissionMode
   permissionModeId?: string | null
   reportsTo?: string | null
@@ -253,6 +258,17 @@ export interface BotExecutorCandidateView {
   isCurrent: boolean
 }
 
+export interface BotExecutorsChiefSummaryView {
+  executionMode: BotExecutionMode
+  executorKind: BotExecutorKind
+  executorEngine?: BotExecutorEngine
+  deviceId: string | null
+  deviceName: string | null
+  agentId: string | null
+  model: string | null
+  effort: string | null
+}
+
 export interface BotExecutorsResponse {
   bot: BotRegistryRecordView
   defaultExecutionMode: BotExecutionMode
@@ -260,6 +276,7 @@ export interface BotExecutorsResponse {
   enabledAcpExecutors?: readonly ('antigravity')[]
   externalBotAllowedRoles?: readonly string[]
   fallbackServerAvailable: boolean
+  chiefSummary?: BotExecutorsChiefSummaryView
   candidates: BotExecutorCandidateView[]
 }
 
@@ -435,4 +452,136 @@ export function collectBreakerIssues(breaker: BotCircuitBreakerState | null | un
     items.push(`MCP 连接异常: ${breaker.mcpServerErrors.join('; ')}`)
   }
   return items
+}
+
+export interface ParsedCircuitBreakerDiagnostics {
+  /** High-level cause bucket for crisp, localized primary headlines. */
+  cause: 'token_revoked' | 'mcp_error' | 'missing_tools' | 'generic'
+  missingTools: string[]
+  missingMemoryTools: string[]
+  unauthorizedExtraTools: string[]
+  missingSections: string[]
+  mcpServerErrors: string[]
+  /** Concise non-structured reason fallback when no drift tokens were present. */
+  plainReason: string | null
+  /** Full raw diagnostic string (drift/MCP details) for expandable disclosure. */
+  rawDetail: string | null
+  /** Whether expandable technical diagnostics exist. */
+  hasDetails: boolean
+}
+
+function splitCleanCsv(raw: string): string[] {
+  return raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+}
+
+function uniqueStrings(list: readonly string[]): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const item of list) {
+    const clean = item.trim()
+    if (!clean || seen.has(clean)) continue
+    seen.add(clean)
+    out.push(clean)
+  }
+  return out
+}
+
+/**
+ * Parse structured `BotCircuitBreakerState` and/or raw circuit-breaker drift strings
+ * (such as `执行器能力缺失已触发熔断：drift detected: missing_tools:a,b,c; mcp_server_errors:...`)
+ * into clean, wrappable, collapsible UI diagnostics so unbroken comma lists never overflow viewports.
+ */
+export function parseCircuitBreakerDiagnostics(input: {
+  breaker?: BotCircuitBreakerState | null
+  reason?: string | null
+}): ParsedCircuitBreakerDiagnostics {
+  const breaker = input.breaker ?? null
+  const rawInput = (input.reason ?? breaker?.reason ?? '').trim()
+
+  // Strip the Chinese wrapper prefix/suffix emitted in timeline notice events so the drift body parses cleanly.
+  let inner = rawInput
+  const prefixMatch = /^执行器能力缺失已触发熔断[:：]\s*/.exec(inner)
+  if (prefixMatch) {
+    inner = inner.slice(prefixMatch[0].length)
+  }
+  inner = inner.replace(/[。.]?\s*已停止本次执行以防降级为普通聊天[^]*$/, '').trim()
+
+  const missingTools: string[] = [...(breaker?.missingTools ?? [])]
+  const missingMemoryTools: string[] = [...(breaker?.missingMemoryTools ?? [])]
+  const unauthorizedExtraTools: string[] = [...(breaker?.unauthorizedExtraTools ?? [])]
+  const missingSections: string[] = [...(breaker?.missingSections ?? [])]
+  const mcpServerErrors: string[] = [...(breaker?.mcpServerErrors ?? [])]
+
+  const driftMatch = /drift detected:\s*(.+)$/i.exec(inner)
+  const driftBody = driftMatch ? driftMatch[1]!.trim() : inner
+  const hasDriftTokens = /(?:missing_tools|missing_memory_tools|unauthorized_extra_tools|missing_sections|mcp_server_errors):/i.test(driftBody)
+
+  if (hasDriftTokens) {
+    const segments = driftBody.split(/;\s*/)
+    let activeSection: 'missing_tools' | 'missing_memory_tools' | 'unauthorized_extra_tools' | 'missing_sections' | 'mcp_server_errors' | null = null
+    for (const seg of segments) {
+      const s = seg.trim()
+      if (!s) continue
+      if (s.startsWith('missing_tools:')) {
+        activeSection = 'missing_tools'
+        missingTools.push(...splitCleanCsv(s.slice('missing_tools:'.length)))
+      } else if (s.startsWith('missing_memory_tools:')) {
+        activeSection = 'missing_memory_tools'
+        missingMemoryTools.push(...splitCleanCsv(s.slice('missing_memory_tools:'.length)))
+      } else if (s.startsWith('unauthorized_extra_tools:')) {
+        activeSection = 'unauthorized_extra_tools'
+        unauthorizedExtraTools.push(...splitCleanCsv(s.slice('unauthorized_extra_tools:'.length)))
+      } else if (s.startsWith('missing_sections:')) {
+        activeSection = 'missing_sections'
+        missingSections.push(...splitCleanCsv(s.slice('missing_sections:'.length)))
+      } else if (s.startsWith('mcp_server_errors:')) {
+        activeSection = 'mcp_server_errors'
+        const val = s.slice('mcp_server_errors:'.length).trim()
+        if (val) mcpServerErrors.push(val)
+      } else if (activeSection === 'mcp_server_errors') {
+        mcpServerErrors.push(s)
+      }
+    }
+  }
+
+  const uMissingTools = uniqueStrings(missingTools)
+  const uMissingMem = uniqueStrings(missingMemoryTools)
+  const uExtraTools = uniqueStrings(unauthorizedExtraTools)
+  const uMissingSections = uniqueStrings(missingSections)
+  const uMcpErrors = uniqueStrings(mcpServerErrors)
+
+  const combinedErrText = [inner, ...uMcpErrors].join(' ')
+  const hasTokenRevoked = /E_TOKEN_REVOKED|token was revoked|HTTP 401/i.test(combinedErrText)
+  const cause: ParsedCircuitBreakerDiagnostics['cause'] = hasTokenRevoked
+    ? 'token_revoked'
+    : uMcpErrors.length > 0
+      ? 'mcp_error'
+      : (uMissingTools.length + uMissingMem.length) > 0
+        ? 'missing_tools'
+        : 'generic'
+
+  const hasStructured =
+    uMissingTools.length > 0
+    || uMissingMem.length > 0
+    || uExtraTools.length > 0
+    || uMissingSections.length > 0
+    || uMcpErrors.length > 0
+
+  const plainReason = !hasDriftTokens && inner ? inner : null
+  const rawDetail = hasStructured || inner.length > 140 ? (inner || rawInput || null) : null
+
+  return {
+    cause,
+    missingTools: uMissingTools,
+    missingMemoryTools: uMissingMem,
+    unauthorizedExtraTools: uExtraTools,
+    missingSections: uMissingSections,
+    mcpServerErrors: uMcpErrors,
+    plainReason,
+    rawDetail,
+    hasDetails: hasStructured || Boolean(rawDetail && plainReason === null),
+  }
 }

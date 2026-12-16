@@ -60,11 +60,36 @@ function tryJson(raw: string | undefined): Record<string, unknown> | undefined {
 
 const str = (v: unknown): string | undefined => (typeof v === 'string' && v.trim() ? v.trim() : undefined)
 
+function isRec(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v)
+}
+
+/**
+ * Unwrap ACP/Antigravity lazy MCP dispatcher envelopes (`{ ServerName, ToolName, Arguments: {...} }`)
+ * so `agent_send` / `project_dispatch` / `agent_ask` receipt fields resolve accurately.
+ */
+function unwrapReceiptArgs(rawArgs: Record<string, unknown> | undefined): Record<string, unknown> | undefined {
+  if (!rawArgs) return undefined
+  const nested = rawArgs['Arguments'] ?? rawArgs['arguments']
+  if (isRec(nested)) return nested
+  if (typeof nested === 'string') {
+    const parsed = tryJson(nested)
+    if (parsed) return parsed
+  }
+  return rawArgs
+}
+
 export function canonicalAnywhereToolName(
   n: Pick<ToolNode, 'name' | 'rawTool' | 'server' | 'input' | 'kind' | 'locations'>,
 ): string | undefined {
+  const rawArgs = toolArgsOf(n as ToolNode).args
+  if (rawArgs) {
+    const srv = str(rawArgs['ServerName']) ?? str(rawArgs['serverName']) ?? str(rawArgs['server_name'])
+    const toolName = str(rawArgs['ToolName']) ?? str(rawArgs['toolName']) ?? str(rawArgs['tool_name'])
+    if (srv === 'anywhere' && toolName) return toolName
+  }
   const sem = toolSemantic(n as ToolNode)
-  if (sem.category === 'mcp' && sem.mcp?.server === 'anywhere' && sem.mcp.tool) {
+  if (sem.category === 'mcp' && sem.mcp?.server === 'anywhere' && sem.mcp.tool && sem.mcp.tool !== 'call_mcp_tool') {
     return sem.mcp.tool
   }
   for (const cand of [n.rawTool, n.name]) {
@@ -81,7 +106,7 @@ export function parseProjectToolReceipt(
 ): ParsedProjectToolReceipt | null {
   const tool = canonicalAnywhereToolName(n)
   if (!tool) return null
-  const inArgs = toolArgsOf(n as ToolNode).args
+  const inArgs = unwrapReceiptArgs(toolArgsOf(n as ToolNode).args)
   const outObj = tryJson(n.output)
 
   if (tool === 'project_dispatch' && opts.isAnywhereSession) {

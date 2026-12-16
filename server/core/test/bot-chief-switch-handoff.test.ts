@@ -537,20 +537,20 @@ test('Hub proactively re-hydrates botRuntime via node.session.open after DeviceN
       body: { inputId: randomUUID(), text: 'first turn on link 1', when: 'now' },
     })
     assert.equal(m1.status, 202, JSON.stringify(m1.body))
-    await waitFor(() => link1.sends.length === 1, 5000, 'link1 send 1')
-    assert.equal(link1.opens.length, 1, 'initial turn opens session once with botRuntime')
-    assert.equal(link1.opens[0]?.botRuntime?.botId, 'chief')
+    await waitFor(() => (link1?.sends.length ?? 0) === 1, 5000)
+    assert.equal(link1!.opens.length, 1, 'initial turn opens session once with botRuntime')
+    assert.equal(link1!.opens[0]?.botRuntime?.botId, 'chief')
 
     // A second turn on the SAME link reuses the hydrated session without redundant node.session.open
     const m2 = await env.http('POST', `/api/v1/sessions/${sessionId}/messages`, {
       body: { inputId: randomUUID(), text: 'second turn on link 1', when: 'now' },
     })
     assert.equal(m2.status, 202, JSON.stringify(m2.body))
-    await waitFor(() => link1.sends.length === 2, 5000, 'link1 send 2')
-    assert.equal(link1.opens.length, 1, 'same link must NOT redundantly re-open hydrated Bot session')
+    await waitFor(() => (link1?.sends.length ?? 0) === 2, 5000)
+    assert.equal(link1!.opens.length, 1, 'same link must NOT redundantly re-open hydrated Bot session')
 
     // 2. Simulate DeviceNode restart: close link1 and reconnect link2 whose node.session.list STILL lists sessionId
-    await link1.device.close()
+    await link1!.device.close()
     link1 = undefined
     link2 = await attachRestartableDevice({ listIncludesSessionId: sessionId })
 
@@ -559,11 +559,11 @@ test('Hub proactively re-hydrates botRuntime via node.session.open after DeviceN
       body: { inputId: randomUUID(), text: 'turn after device restart', when: 'now' },
     })
     assert.equal(m3.status, 202, JSON.stringify(m3.body))
-    await waitFor(() => link2.sends.length === 1, 5000, 'link2 send after restart')
-    assert.equal(link2.opens.length, 1, 'Hub MUST proactively call node.session.open with botRuntime on new link BEFORE node.session.send')
-    assert.equal(link2.opens[0]?.botRuntime?.botId, 'chief')
-    assert.equal(link2.opens[0]?.mode, 'resume', 'reopen preserves resume mode and engineRef')
-    assert.equal(link2.opens[0]?.engineRef, `claude_eng_${sessionId}`)
+    await waitFor(() => (link2?.sends.length ?? 0) === 1, 5000)
+    assert.equal(link2!.opens.length, 1, 'Hub MUST proactively call node.session.open with botRuntime on new link BEFORE node.session.send')
+    assert.equal(link2!.opens[0]?.botRuntime?.botId, 'chief')
+    assert.equal(link2!.opens[0]?.mode, 'resume', 'reopen preserves resume mode and engineRef')
+    assert.equal(link2!.opens[0]?.engineRef, `claude_eng_${sessionId}`)
 
     // 3. Updating per-Bot executor auth invalidates hydration cache so next turn pushes fresh credentials via node.session.open
     const putAuth = await env.http('PUT', '/api/v1/bots/chief/executor-auth', {
@@ -574,9 +574,9 @@ test('Hub proactively re-hydrates botRuntime via node.session.open after DeviceN
       body: { inputId: randomUUID(), text: 'turn after executor-auth update', when: 'now' },
     })
     assert.equal(m4.status, 202, JSON.stringify(m4.body))
-    await waitFor(() => link2.sends.length === 2, 5000, 'link2 send after auth update')
-    assert.equal(link2.opens.length, 2, 'executor-auth update clears hydration cache and forces reopen with new credentials')
-    assert.equal(link2.opens[1]?.botRuntime?.providerAuth?.apiKey, 'sk-ant-updated-bot-key')
+    await waitFor(() => (link2?.sends.length ?? 0) === 2, 5000)
+    assert.equal(link2!.opens.length, 2, 'executor-auth update clears hydration cache and forces reopen with new credentials')
+    assert.equal(link2!.opens[1]?.botRuntime?.providerAuth?.apiKey, 'sk-ant-updated-bot-key')
   } finally {
     try { await link1?.device.close() } catch { /* ignore */ }
     try { await link2?.device.close() } catch { /* ignore */ }
@@ -615,11 +615,7 @@ test('Chief & custom bots default to full permissionMode, PATCH persists & syncs
       executorKind: 'dsh-builtin',
       title: 'Chief',
     })
-    await env.core.botRegistry.updateBot('chief', {
-      hostDeviceId: srv.deviceId,
-      hostAgentId: 'chief',
-      primarySessionId: createdPrimary.id,
-    })
+    await env.core.botRegistry.bindPrimarySession('chief', createdPrimary.id, srv.deviceId, 'chief')
 
     // 2. PATCH /api/v1/bots/chief -> 'write' persists, updates session, exports to DSH host, and pushes node.session.configure
     const patchWrite = await env.http('PATCH', '/api/v1/bots/chief', {

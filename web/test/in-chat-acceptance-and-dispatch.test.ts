@@ -208,6 +208,19 @@ describe('wikilinks session links & dispatch / acceptance extractors', () => {
       { sessionId: 'ses_disp_03', agentName: 'dsh' },
     )
 
+    assert.deepEqual(
+      extractDispatchedSessionRef(
+        'call_mcp_tool',
+        {
+          ServerName: 'anywhere',
+          ToolName: 'agent_send',
+          Arguments: { session: 'ses_agy_04', agent: 'dev_mac:antigravity', title: 'Issue #35 fix' },
+        },
+        JSON.stringify({ ok: true }),
+      ),
+      { sessionId: 'ses_agy_04', agentName: 'dev_mac:antigravity', title: 'Issue #35 fix' },
+    )
+
     // Must ignore literal "new" and non-dispatch tools
     assert.equal(extractDispatchedSessionRef('agent_send', { session: 'new' }, ''), null)
     assert.equal(extractDispatchedSessionRef('Read', { file_path: 'a.ts' }, JSON.stringify({ session_id: 'ses_read_99' })), null)
@@ -226,6 +239,19 @@ describe('wikilinks session links & dispatch / acceptance extractors', () => {
     assert.deepEqual(
       extractAcceptanceRef('some_tool', {}, JSON.stringify({ acceptance_id: 'acc_from_out_2', title: 'Ready' })),
       { acceptanceId: 'acc_from_out_2', title: 'Ready' },
+    )
+
+    assert.deepEqual(
+      extractAcceptanceRef(
+        'call_mcp_tool',
+        {
+          ServerName: 'anywhere',
+          ToolName: 'review_request',
+          Arguments: { card: 'acc_agy_9', title: 'PR #36 Review' },
+        },
+        JSON.stringify({ ok: true }),
+      ),
+      { acceptanceId: 'acc_agy_9', title: 'PR #36 Review' },
     )
 
     assert.equal(extractAcceptanceIdFromText('- acceptance_created: acceptanceId=acc_hub_77 · 交付已就绪'), 'acc_hub_77')

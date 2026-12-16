@@ -237,9 +237,9 @@ function folderIdFromSubjectId(subjectId: string): string {
 export const outlookOAuthConnector: CloudConnector = {
   provider: 'outlook_oauth',
 
-  async test(config, secret, fetchFn = fetch): Promise<ConnectorTestResult> {
+  async test(config, secret, fetchFn = fetch, onRefresh): Promise<ConnectorTestResult> {
     try {
-      const { email, subjects } = await discoverOutlookFolders(config, { ...secret }, undefined, fetchFn)
+      const { email, subjects } = await discoverOutlookFolders(config, { ...secret }, undefined, fetchFn, onRefresh)
       return { ok: true, accountLabel: email, subjects }
     } catch (err) {
       const code = err instanceof ProtocolError ? err.code : 'E_CONNECTOR_UNAVAILABLE'

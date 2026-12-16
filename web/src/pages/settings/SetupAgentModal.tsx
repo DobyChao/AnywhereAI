@@ -8,7 +8,7 @@
 import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import QRCode from 'qrcode'
-import { AlertTriangle, CirclePause, Loader2, Maximize2, Minimize2, Send, Smartphone, Square } from 'lucide-react'
+import { AlertTriangle, ArrowLeft, CirclePause, Loader2, Maximize2, Minimize2, Send, Smartphone, Square } from 'lucide-react'
 import { AiMark, Check, Copy, X } from '../../ui/icons'
 import { Button, Pill, cx } from '../../ui'
 import { useT } from '../../lib/i18n'
@@ -139,6 +139,7 @@ export interface SetupAgentModalProps {
   engine: 'api' | 'cli'
   cliId?: 'claude' | 'codex'
   errorContext?: string
+  onBack?: () => void
   onClose: () => void
   onConnected?: (hub: HubConfig, mode: 'remote' | 'local', serverUrl?: string) => void | Promise<void>
 }
@@ -456,7 +457,7 @@ function ConnectedCardInline({
   )
 }
 
-export function SetupAgentModal({ open, mode, engine, cliId = 'claude', errorContext, onClose, onConnected }: SetupAgentModalProps) {
+export function SetupAgentModal({ open, mode, engine, cliId = 'claude', errorContext, onBack, onClose, onConnected }: SetupAgentModalProps) {
   const t = useT()
   const { lang, toast } = useStore()
   const bridge = window.aaSetup
@@ -1096,13 +1097,24 @@ export function SetupAgentModal({ open, mode, engine, cliId = 'claude', errorCon
           }}
         >
           <div className="row gap-2 grow" style={{ alignItems: 'center', minWidth: 0 }}>
+            {onBack && (
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                icon={ArrowLeft}
+                className="setup-modal-back"
+                data-testid="setup-agent-back-btn"
+                disabled={migration.busy}
+                onClick={onBack}
+              >
+                {t('common.back')}
+              </Button>
+            )}
             <span className="agent-setup-hero-mark" aria-hidden><AiMark size={16} strokeWidth={2} /></span>
-            <div className="stack" style={{ minWidth: 0 }}>
-              <div className="row gap-2 wrap" style={{ alignItems: 'center' }}>
-                <strong>{t(titleKey)}</strong>
-                <Pill tone="accent">{engine === 'cli' ? cliId.toUpperCase() : t('setupAgent.badgeInstant')}</Pill>
-              </div>
-              <span className="settings-hint">{t('setupAgent.sub')}</span>
+            <div className="row gap-2 wrap" style={{ alignItems: 'center', minWidth: 0 }}>
+              <strong className="clamp-1">{t(titleKey)}</strong>
+              <Pill tone="accent">{engine === 'cli' ? cliId.toUpperCase() : t('setupAgent.badgeInstant')}</Pill>
             </div>
           </div>
           <div className="row gap-1" style={{ alignItems: 'center', flex: 'none' }}>

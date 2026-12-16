@@ -1986,6 +1986,7 @@ class CodexHost {
         hostHomeDir: activeBotRt.hostHomeDir,
         botHomeDir: activeBotRt.homeDir,
         botWorkspaceDir: activeBotRt.workspaceDir,
+        botKind: activeBotRt.botKind,
         engine: 'codex',
         permissionMode: t.planMode ? 'read' : (tierForNativeMode('codex', t.modeId) ?? activeBotRt.permissionMode),
         permissionModeId: t.planMode ? 'plan' : (t.modeId ?? activeBotRt.permissionModeId),

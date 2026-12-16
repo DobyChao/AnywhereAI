@@ -47,7 +47,7 @@ import {
 } from './fileSessionStore'
 import { errText, fileReadErrorText } from '../live/errors'
 import { classifyFileKind, formatFileBytes, hasSourceToggle, isBinaryViewerKind } from './viewers/fileKind'
-import { fetchSessionFileBytes } from './viewers/fileLoader'
+import { fetchSessionFileBytes, fileApiBase } from './viewers/fileLoader'
 import { RichFilePreview } from './viewers/RichFilePreview'
 import type { BinaryDownloadState } from './viewers/BinaryViewer'
 import { dirnameOfPath, resolveChatFilePath } from '../chat/fileLinks'
@@ -397,12 +397,34 @@ function useFilePreviewController(store: InspectorStore, file: OpenFile | undefi
     file && (file.text || file.blobUrl || file.pdfBytes || file.pdfRange || file.tooLarge || effectiveKind === 'binary'),
   )
 
-  const resolveHtmlTarget = useCallback(() => {
+  const resolvePreviewTarget = useCallback(() => {
     if (!file) return undefined
-    if (file.deviceId) return { kind: 'device' as const, deviceId: file.deviceId }
     const resolved = store.resolveFileTarget?.(file.deviceId)
-    return resolved?.online ? resolved.target : undefined
+    if (resolved) return resolved.online ? resolved.target : undefined
+    return file.deviceId ? ({ kind: 'device' as const, deviceId: file.deviceId }) : undefined
   }, [file?.deviceId, store])
+
+  const resolvedPreviewTarget = file && (effectiveKind === 'html' || effectiveKind === 'markdown')
+    ? resolvePreviewTarget()
+    : undefined
+  const previewTargetKind = typeof resolvedPreviewTarget === 'string' ? 'session' : resolvedPreviewTarget?.kind
+  const previewTargetId = typeof resolvedPreviewTarget === 'string'
+    ? resolvedPreviewTarget
+    : resolvedPreviewTarget?.kind === 'device'
+      ? resolvedPreviewTarget.deviceId
+      : resolvedPreviewTarget?.sessionId
+  const localImageTarget = useMemo(() => {
+    if (!previewTargetKind || !previewTargetId) return undefined
+    return previewTargetKind === 'device'
+      ? ({ kind: 'device' as const, deviceId: previewTargetId })
+      : ({ kind: 'session' as const, sessionId: previewTargetId })
+  }, [previewTargetKind, previewTargetId])
+
+  const localImageScopeKey = useMemo(() => {
+    const scope = store.cacheKey ?? 'demo'
+    const base = localImageTarget ? fileApiBase(localImageTarget) : 'offline'
+    return `${scope}\u0000${base}`
+  }, [store.cacheKey, localImageTarget])
 
   const resolveHtmlLocalImage = useMemo(() => {
     if (!file || effectiveKind !== 'html') return undefined
@@ -411,7 +433,7 @@ function useFilePreviewController(store: InspectorStore, file: OpenFile | undefi
       if (rawSrc.startsWith('/api/v1/attachments/') || rawSrc.startsWith('/api/v1/docs/assets/')) {
         return fetchDocAssetDataUrl(rawSrc)
       }
-      const target = resolveHtmlTarget()
+      const target = resolvePreviewTarget()
       if (target) {
         try {
           const clean = rawSrc.split('#')[0]!.split('?')[0]!.trim()
@@ -427,13 +449,13 @@ function useFilePreviewController(store: InspectorStore, file: OpenFile | undefi
       }
       return fetchDocAssetDataUrl(rawSrc)
     }
-  }, [effectiveKind, file?.path, resolveHtmlTarget])
+  }, [effectiveKind, file?.path, resolvePreviewTarget])
 
   const resolveHtmlLocalText = useMemo(() => {
     if (!file || effectiveKind !== 'html') return undefined
     const defaultBaseDir = dirnameOfPath(file.path)
     return async (rawRef: string, baseDir?: string) => {
-      const target = resolveHtmlTarget()
+      const target = resolvePreviewTarget()
       if (!target) return null
       try {
         const clean = rawRef.split('#')[0]!.split('?')[0]!.trim()
@@ -447,7 +469,7 @@ function useFilePreviewController(store: InspectorStore, file: OpenFile | undefi
         return null
       }
     }
-  }, [effectiveKind, file?.path, resolveHtmlTarget])
+  }, [effectiveKind, file?.path, resolvePreviewTarget])
 
   return {
     fileKey,
@@ -460,6 +482,8 @@ function useFilePreviewController(store: InspectorStore, file: OpenFile | undefi
     toggleViewMode,
     handleDownload,
     hasRenderablePayload,
+    localImageTarget,
+    localImageScopeKey,
     resolveHtmlLocalImage,
     resolveHtmlLocalText,
   }
@@ -612,6 +636,9 @@ export function OrcaFilePreviewPane({ store, file, hideBack = false }: { store: 
                 ...(file.deviceName ? { deviceName: file.deviceName } : {}),
               })}
               onOpenExternalUrl={browserAvailable() ? store.openUrl : undefined}
+              reloadVersion={file.reloadVersion}
+              imageTarget={ctrl.localImageTarget}
+              imageScopeKey={ctrl.localImageScopeKey}
               resolveHtmlLocalImage={ctrl.resolveHtmlLocalImage}
               resolveHtmlLocalText={ctrl.resolveHtmlLocalText}
               onShowSource={ctrl.canToggleSource ? () => { if (ctrl.viewMode !== 'source') ctrl.toggleViewMode() } : undefined}
@@ -1908,6 +1935,9 @@ export function FilesTab({
                         ...(activeFile.deviceName ? { deviceName: activeFile.deviceName } : {}),
                       }, false)}
                       onOpenExternalUrl={browserAvailable() ? store.openUrl : undefined}
+                      reloadVersion={activeFile.reloadVersion}
+                      imageTarget={ctrl.localImageTarget}
+                      imageScopeKey={ctrl.localImageScopeKey}
                       resolveHtmlLocalImage={ctrl.resolveHtmlLocalImage}
                       resolveHtmlLocalText={ctrl.resolveHtmlLocalText}
                       onShowSource={ctrl.canToggleSource ? () => { if (ctrl.viewMode !== 'source') ctrl.toggleViewMode() } : undefined}

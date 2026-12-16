@@ -353,5 +353,49 @@ test('FlatFolder: post-gap orphaned text_delta + turn.end never corrupts an earl
   assert.equal(rAssistants[0]!.turn, 1)
   assert.notEqual(rAssistants[1]!.turn, 1, 'standalone dispatch receipt must not attach to the previous completed turn')
   assert.equal(finalAnswerIds(withReceipt.nodes, withReceipt.turns).get(1), rAssistants[0]!.id)
+
+  // Regression: a subsequent turn.start whose wire turn number (`turn: 2`) equals the synthetic turn slot
+  // previously assigned to a standalone receipt message MUST allocate a fresh turn slot so the receipt
+  // above NEVER flips back to "running / thinking" or loses its standalone visibility.
+  const receiptThenNextTurnRunning = foldEvents([
+    ...events.slice(0, 4), // turn 1 done
+    { t: 'message', id: 'receipt:req_2', role: 'agent', text: '只读核查已完成', executedOn: { deviceId: 'dev_mac', summary: 'antigravity: done' }, at: t4pm + 60_000 },
+    { t: 'user', id: 'u2', text: '你怎么实现的定时任务，用你的工具吗', at: t4pm + 120_000 },
+    { t: 'turn.start', turn: 2, at: t4pm + 120_100 },
+    { t: 'thought.delta', id: 'th2', text: '检查定时任务实现…', at: t4pm + 120_500 },
+  ])
+  const receiptNode = receiptThenNextTurnRunning.nodes.find((n) => n.k === 'assistant' && n.id === 'receipt:req_2')!
+  const thoughtNode = receiptThenNextTurnRunning.nodes.find((n) => n.k === 'thought')!
+  assert.equal(receiptNode.turn, 2)
+  assert.equal(receiptThenNextTurnRunning.turns[receiptNode.turn], undefined, 'receipt slot must stay turnless (never hijacked by next turn.start)')
+  assert.notEqual(thoughtNode.turn, receiptNode.turn, 'next turn.start must allocate a fresh non-colliding turn number')
+  assert.equal(receiptThenNextTurnRunning.turns[thoughtNode.turn]?.endedAt, undefined)
+  assert.equal(receiptThenNextTurnRunning.turns[1]?.endedAt, t4pm + 8_000)
+
+  // Closing that remapped turn with wire `turn.end(turn: 2)` must close the active remapped turn without touching receipt or turn 1
+  const receiptThenNextTurnDone = foldEvents([
+    ...events.slice(0, 4),
+    { t: 'message', id: 'receipt:req_2', role: 'agent', text: '只读核查已完成', executedOn: { deviceId: 'dev_mac', summary: 'antigravity: done' }, at: t4pm + 60_000 },
+    { t: 'user', id: 'u2', text: '你怎么实现的定时任务，用你的工具吗', at: t4pm + 120_000 },
+    { t: 'turn.start', turn: 2, at: t4pm + 120_100 },
+    { t: 'text.delta', id: 'm2', text: '用的是原生 schedule。', at: t4pm + 125_000 },
+    { t: 'turn.end', turn: 2, reason: 'done', at: t4pm + 128_000 },
+  ])
+  const doneReceipt = receiptThenNextTurnDone.nodes.find((n) => n.k === 'assistant' && n.id === 'receipt:req_2')!
+  const doneReply2 = receiptThenNextTurnDone.nodes.find((n) => n.k === 'assistant' && n.text.includes('用的是原生 schedule'))!
+  assert.equal(receiptThenNextTurnDone.turns[doneReceipt.turn], undefined)
+  assert.equal(receiptThenNextTurnDone.turns[doneReply2.turn]?.endedAt, t4pm + 128_000)
+
+  // Engine restart resetting wire turn number back to `turn: 1` must never overwrite completed turn 1
+  const restartResetTurn = foldEvents([
+    ...events.slice(0, 4), // turn 1 done
+    { t: 'user', id: 'u_restart', text: '重启后继续', at: t4pm + 200_000 },
+    { t: 'turn.start', turn: 1, at: t4pm + 200_100 },
+    { t: 'thought.delta', id: 'th_restart', text: '重新检查…', at: t4pm + 200_200 },
+  ])
+  assert.equal(restartResetTurn.turns[1]?.endedAt, t4pm + 8_000, 'completed turn 1 must never flip back to running on turn counter reset')
+  const restartThought = restartResetTurn.nodes.find((n) => n.k === 'thought')!
+  assert.notEqual(restartThought.turn, 1)
+  assert.equal(restartResetTurn.turns[restartThought.turn]?.endedAt, undefined)
 })
 

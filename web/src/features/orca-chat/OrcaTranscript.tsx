@@ -47,6 +47,7 @@ import {
   type Transcript as FoldedTranscript,
 } from '../../lib/agentEvents'
 import { commandFilePath, toolFilePaths, type FileOpenRequest } from '../inspector/model'
+import { parseCircuitBreakerDiagnostics } from '../../lib/api/botExecutorHelpers'
 import type { Session } from '../../data/types'
 import type { PageProps } from '../../App'
 import { cx } from '../../ui'
@@ -616,11 +617,11 @@ const RenderBlock = memo(function RenderBlock(p: RenderBlockProps) {
     case 'compaction':
       return <div className="cx-divider" data-orca-key={b.key} data-orca-gidx={p.groupIndex}><span>{n.status === 'started' ? t('cx.compact.running') : n.status === 'done' ? t('cx.compact.done') : t('cx.compact.failed')}</span></div>
     case 'retry':
-      return <div className="cx-notice" role="status" data-orca-key={b.key} data-orca-gidx={p.groupIndex}><AlertCircle size={14} aria-hidden />{t('cx.retry', { n: n.attempt })}{n.maxAttempts ? ` / ${n.maxAttempts}` : ''}{n.reason ? ` · ${n.reason}` : ''}</div>
+      return <div className="cx-notice" role="status" data-orca-key={b.key} data-orca-gidx={p.groupIndex}><AlertCircle size={14} aria-hidden /><span className="cx-notice-text">{t('cx.retry', { n: n.attempt })}{n.maxAttempts ? ` / ${n.maxAttempts}` : ''}{n.reason ? ` ${n.reason}` : ''}</span></div>
     case 'info':
       return <div className="chat-line faint cx-runtime-info" data-orca-key={b.key} data-orca-gidx={p.groupIndex}>{n.goal ? t('cx.goal', { goal: goalText(n.goal) }) : [n.model, n.effort, n.serviceTier].filter(Boolean).join(' · ')}</div>
     case 'input':
-      return <div className={cx('cx-notice', (n.state === 'dropped' || n.state === 'withdrawn') && 'is-error')} role="status" data-orca-key={b.key} data-orca-gidx={p.groupIndex}><AlertCircle size={14} aria-hidden />{t(`cx.input.${n.state}`)}{n.reason ? ` · ${n.reason}` : ''}</div>
+      return <div className={cx('cx-notice', (n.state === 'dropped' || n.state === 'withdrawn') && 'is-error')} role="status" data-orca-key={b.key} data-orca-gidx={p.groupIndex}><AlertCircle size={14} aria-hidden /><span className="cx-notice-text">{t(`cx.input.${n.state}`)}{n.reason ? ` ${n.reason}` : ''}</span></div>
     case 'session':
       return <div className="cx-divider" data-orca-key={b.key} data-orca-gidx={p.groupIndex}><span>{t(`cx.session.${n.state}`)}</span></div>
     case 'command':
@@ -631,6 +632,82 @@ const RenderBlock = memo(function RenderBlock(p: RenderBlockProps) {
         </div>
       )
     case 'notice': {
+      const isCircuitBreakerNotice = Boolean(
+        n.code === 'E_BOT_CIRCUIT_OPEN'
+        || (n.text && /^执行器能力缺失已触发熔断[:：]/.test(n.text)),
+      )
+      if (isCircuitBreakerNotice) {
+        const diag = parseCircuitBreakerDiagnostics({ reason: n.text })
+        const missingCount = diag.missingTools.length + diag.missingMemoryTools.length
+        const summaryText = diag.cause === 'token_revoked'
+          ? t('settings.botExec.breaker.tokenRevokedHeadline')
+          : diag.cause === 'mcp_error'
+            ? t('settings.botExec.breaker.mcpErrorHeadline')
+            : diag.cause === 'missing_tools'
+              ? t('settings.botExec.breaker.missingToolsHeadline', { n: missingCount })
+              : (diag.plainReason || t('live.err.E_BOT_CIRCUIT_OPEN'))
+        return (
+          <div
+            className="cx-notice is-error is-breaker"
+            role="alert"
+            data-testid="transcript-breaker-notice"
+            data-orca-key={b.key}
+            data-orca-gidx={p.groupIndex}
+          >
+            <AlertCircle size={14} aria-hidden />
+            <div className="cx-notice-body">
+              <span className="cx-notice-text">{summaryText}</span>
+              {diag.hasDetails && (
+                <details className="cx-notice-details" data-testid="transcript-breaker-details">
+                  <summary>{t('settings.botExec.breaker.detailsToggle')}</summary>
+                  <div className="cx-notice-details-body">
+                    {diag.mcpServerErrors.length > 0 && (
+                      <div className="cx-notice-detail-sec">
+                        <span className="cx-notice-detail-label">{t('settings.botExec.breaker.mcpErrorsLabel')}</span>
+                        <ul className="cx-notice-detail-list">
+                          {diag.mcpServerErrors.map((errItem) => (
+                            <li key={errItem}>{errItem}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+                    {diag.missingTools.length > 0 && (
+                      <div className="cx-notice-detail-sec">
+                        <span className="cx-notice-detail-label">
+                          {t('settings.botExec.breaker.missingToolsLabel', { n: diag.missingTools.length })}
+                        </span>
+                        <div className="cx-notice-chip-list">
+                          {diag.missingTools.map((toolName) => (
+                            <code key={toolName} className="cx-notice-chip">{toolName}</code>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                    {diag.missingMemoryTools.length > 0 && (
+                      <div className="cx-notice-detail-sec">
+                        <span className="cx-notice-detail-label">
+                          {t('settings.botExec.breaker.missingMemToolsLabel', { n: diag.missingMemoryTools.length })}
+                        </span>
+                        <div className="cx-notice-chip-list">
+                          {diag.missingMemoryTools.map((toolName) => (
+                            <code key={toolName} className="cx-notice-chip">{toolName}</code>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                    {diag.rawDetail && (
+                      <div className="cx-notice-detail-sec">
+                        <span className="cx-notice-detail-label">{t('settings.botExec.breaker.rawLabel')}</span>
+                        <pre className="cx-notice-raw">{diag.rawDetail}</pre>
+                      </div>
+                    )}
+                  </div>
+                </details>
+              )}
+            </div>
+          </div>
+        )
+      }
       const friendly = friendlyNoticeKey(n.code, n.text)
       const label = n.tone === 'stopped' ? t('cx.notice.stopped')
         : n.tone === 'overflow' ? t('cx.notice.overflow')
@@ -654,7 +731,7 @@ const RenderBlock = memo(function RenderBlock(p: RenderBlockProps) {
       return (
         <div className={cx('cx-notice', n.tone === 'error' && !friendly && 'is-error')} data-orca-key={b.key} data-orca-gidx={p.groupIndex}>
           <AlertCircle size={14} aria-hidden />
-          <span>{displayLabel}</span>
+          <span className="cx-notice-text">{displayLabel}</span>
           {handoffDocPath && (
             <button
               type="button"

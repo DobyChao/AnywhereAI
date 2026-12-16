@@ -14,6 +14,7 @@ import {
   isBotCircuitOpen,
   isExternalBotRoleAllowedInUi,
   normalizeCapabilityItemStatus,
+  parseCircuitBreakerDiagnostics,
   type BotExecutorCandidateView,
 } from '../src/lib/api/botExecutorHelpers.ts'
 import type { Agent, Device, Session } from '../src/data/types.ts'
@@ -493,5 +494,71 @@ test('Switched Chief preserves session binding in phoneKeepers & deriveLiveAgent
     assert.ok(transcriptSrc.includes('transcript-open-handoff-doc'))
   } finally {
     rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('Bug 1 & Bug 3: parseCircuitBreakerDiagnostics parses long unbroken drift/401 string, System Bots UI & overflow CSS guards are wired', () => {
+  const longUserError =
+    '执行器能力缺失已触发熔断：drift detected: missing_tools:agent_list,session_list,session_outline,session_read,session_grep,agent_send,agent_ask,agent_stop,task_cancel,review_request,inbox_request,todo_add,device_list,device_call,proposal_create,reminder,project_board,project_status_update,project_escalate; missing_memory_tools:memory_read,memory_write,doc_list,doc_read,doc_write; mcp_server_errors:anywhere: failed (HTTP 401 E_TOKEN_REVOKED: token was revoked); anywhere-memory: failed (HTTP 401 E_TOKEN_REVOKED: token was revoked)。已停止本次执行以防降级为普通聊天，请点击「一键切回服务端默认执行器」无损恢复。'
+
+  const diag = parseCircuitBreakerDiagnostics({ reason: longUserError })
+  assert.equal(diag.cause, 'token_revoked')
+  assert.equal(diag.missingTools.length, 19)
+  assert.ok(diag.missingTools.includes('agent_list'))
+  assert.ok(diag.missingTools.includes('project_escalate'))
+  assert.deepEqual(diag.missingMemoryTools, ['memory_read', 'memory_write', 'doc_list', 'doc_read', 'doc_write'])
+  assert.equal(diag.mcpServerErrors.length, 2)
+  assert.ok(diag.mcpServerErrors[0]!.includes('E_TOKEN_REVOKED'))
+  assert.equal(diag.hasDetails, true)
+
+  // Structured BotCircuitBreakerState without raw prefix also parses cleanly
+  const diagStruct = parseCircuitBreakerDiagnostics({
+    breaker: {
+      open: true,
+      code: 'E_BOT_CIRCUIT_OPEN',
+      reason: 'drift detected: missing_tools:agent_list,session_list',
+      missingTools: ['agent_list', 'session_list'],
+      missingMemoryTools: ['memory_read'],
+      mcpServerErrors: [],
+    },
+  })
+  assert.equal(diagStruct.cause, 'missing_tools')
+  assert.deepEqual(diagStruct.missingTools, ['agent_list', 'session_list'])
+  assert.deepEqual(diagStruct.missingMemoryTools, ['memory_read'])
+
+  // Bug 1 UI wiring: Follow Chief toggle + visible systemBots + MonitorCard & DailyDigest configure triggers
+  const modalSrc = readFileSync(resolve(here, '..', 'src/features/bots/BotExecutorModal.tsx'), 'utf8')
+  const agentsSrc = readFileSync(resolve(here, '..', 'src/pages/settings/Agents.tsx'), 'utf8')
+  const monitorCardSrc = readFileSync(resolve(here, '..', 'src/features/extraction/MonitorCard.tsx'), 'utf8')
+  const dailyDigestSrc = readFileSync(resolve(here, '..', 'src/pages/settings/DailyDigest.tsx'), 'utf8')
+  assert.ok(modalSrc.includes('bot-exec-follow-chief-card'))
+  assert.ok(modalSrc.includes('bot-exec-follow-chief-summary'))
+  assert.ok(modalSrc.includes('resetBotToFollowChief'))
+  assert.ok(agentsSrc.includes('settings.agents.section.systemBots'))
+  assert.ok(agentsSrc.includes('settings-bot-executor-btn-'))
+  assert.ok(monitorCardSrc.includes('BotSettingsModal'))
+  assert.ok(dailyDigestSrc.includes('BotSettingsModal'))
+
+  // Bug 3 UI & CSS anti-overflow wiring
+  const bannerSrc = readFileSync(resolve(here, '..', 'src/features/bots/BotCircuitBreakerBanner.tsx'), 'utf8')
+  const transcriptSrc = readFileSync(resolve(here, '..', 'src/features/orca-chat/OrcaTranscript.tsx'), 'utf8')
+  assert.ok(bannerSrc.includes('parseCircuitBreakerDiagnostics'))
+  assert.ok(bannerSrc.includes('data-testid="bot-circuit-breaker-details"'))
+  assert.ok(bannerSrc.includes('data-testid="bot-circuit-fallback-btn"'))
+  assert.ok(transcriptSrc.includes('parseCircuitBreakerDiagnostics'))
+  assert.ok(transcriptSrc.includes('cx-notice-details'))
+
+  for (const rel of [
+    'src/features/bots/bot-executors.css',
+    'src/features/chat/chat-ext.css',
+    'src/features/orca-chat/orca-chat.css',
+    'src/styles/ui.css',
+    'src/pages/settings/settings.css',
+    'src/pages/chat/phone-chat.css',
+    'src/components/mcp/mcp.css',
+    'src/pages/sources/sources.css',
+  ]) {
+    const css = readFileSync(resolve(here, '..', rel), 'utf8')
+    assert.ok(css.includes('overflow-wrap: anywhere'), `${rel} must guard long unbroken strings with overflow-wrap: anywhere`)
   }
 })

@@ -1059,6 +1059,8 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
             ...(reg.projectId ? { projectId: reg.projectId } : {}),
             ...(reg.runtimeHealth ? { runtimeHealth: reg.runtimeHealth } : {}),
             ...(reg.circuitBreaker ? { circuitBreaker: reg.circuitBreaker } : {}),
+            ...(reg.followChiefConfig !== undefined ? { followChiefConfig: reg.followChiefConfig } : {}),
+            ...(reg.inheritedFromChief !== undefined ? { inheritedFromChief: reg.inheritedFromChief } : {}),
           } : {}),
           ...(mergedEngine ? { engine: mergedEngine } : {}),
           ...(effCaps ? { capabilities: effCaps } : {}),
@@ -1081,9 +1083,12 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
         })
       }
     }
-    // Include active server-registered non-external Bots whose declaration is not currently in any `node_hello`
+    // Include active server-registered non-external Bots whose declaration is not currently in any `node_hello`,
+    // including built-in system worker bots (`monitor` / `reporter`) once a host device (e.g. Chief's or a custom CLI/ACP host) is bound.
     for (const reg of regBots) {
-      if (seenBotIds.has(reg.id) || reg.kind === 'external' || !reg.primarySessionId) continue
+      const isSystemWorker = reg.kind === 'monitor' || reg.kind === 'reporter'
+      if (seenBotIds.has(reg.id) || reg.kind === 'external') continue
+      if (!reg.primarySessionId && !(isSystemWorker && Boolean(reg.hostDeviceId))) continue
       const isExternal = reg.executorKind === 'external-mcp'
       const effDeviceId = isExternal ? '' : (reg.hostDeviceId ?? '')
       const effDeviceRow = effDeviceId ? devRowById.get(effDeviceId) : undefined
@@ -1134,6 +1139,8 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
         ...(reg.projectId ? { projectId: reg.projectId } : {}),
         ...(reg.runtimeHealth ? { runtimeHealth: reg.runtimeHealth } : {}),
         ...(reg.circuitBreaker ? { circuitBreaker: reg.circuitBreaker } : {}),
+        ...(reg.followChiefConfig !== undefined ? { followChiefConfig: reg.followChiefConfig } : {}),
+        ...(reg.inheritedFromChief !== undefined ? { inheritedFromChief: reg.inheritedFromChief } : {}),
         state: effState,
         engine: { runtime: reg.executorEngine ?? (isExternal ? 'external' : 'dsh'), ...(mergedModel ? { model: mergedModel } : {}) },
         capabilities: effCaps,

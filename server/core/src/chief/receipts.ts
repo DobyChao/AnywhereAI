@@ -8,6 +8,7 @@ import type { EntryEvent } from '../digest/service.ts'
 import type { ChiefEvents } from './events.ts'
 import type { MessageLedger } from './ledger.ts'
 import { KeyedQueue } from '../util/sync.ts'
+import { boundMarkdownText, repairTruncatedMarkdown } from '../digest/markdown-bound.ts'
 import { isCollabFlagEnabled, recordCollabMetric } from './collab-flags.ts'
 import { extractDeclaredDeliverables } from '../projects/context-handoff.ts'
 const deliveries = new WeakMap<Hub, KeyedQueue>()
@@ -372,9 +373,16 @@ export async function completeDispatches(hub: Hub, event: EntryEvent, feed: Chie
   }
   return deliverReceipts(hub, feed)
 }
-export const receiptTextFor = (e: EntryEvent) => {
+export const receiptTextFor = (
+  e: EntryEvent,
+  opts?: { fullReplyText?: string | null | undefined; maxChars?: number | undefined },
+): string => {
   if (e.privacy !== 'normal') return '(private result; inspect on the owning device)'
-  const base = e.replySummary ?? '(no text reply)'
+  const hasFull = typeof opts?.fullReplyText === 'string' && opts.fullReplyText.trim() !== ''
+  const maxBody = opts?.maxChars ?? RECEIPT_BUBBLE_MAX_CHARS
+  const base = hasFull
+    ? boundReceiptReplySummary(opts!.fullReplyText!, maxBody)
+    : (e.replySummary ? repairTruncatedMarkdown(e.replySummary) : '(no text reply)')
   const f = describeFailure(e)
   if (!f) return base
   const files = e.filesTouched && e.filesTouched > 0
@@ -382,9 +390,20 @@ export const receiptTextFor = (e: EntryEvent) => {
     : (f.source === 'model' && (f.failureClass === 'provider' || f.failureClass === 'overloaded'))
       ? ' 此为上游模型/网关瞬态异常，可直接在原会话续发继续执行，无需从头重开任务。'
       : ''
+  const header = `⚠ 执行未完成（${f.label}）${f.reason ? `：${f.reason}` : ''}。${files}`
+  const failCap = opts?.maxChars ?? 2_000
   // The engine's error banner is usually the whole "reply"; do not print the same reason twice.
-  const extra = f.reason && base.includes(f.reason) ? '' : base === '(no text reply)' ? '' : ` 最后输出：${base}`
-  return `⚠ 执行未完成（${f.label}）${f.reason ? `：${f.reason}` : ''}。${files}${extra}`.slice(0, 2_000)
+  if ((f.reason && base.includes(f.reason)) || base === '(no text reply)') {
+    return header.slice(0, failCap)
+  }
+  if (base.includes('\n')) {
+    const prefix = `${header}\n\n最后输出：\n\n`
+    const budget = Math.max(120, failCap - prefix.length)
+    return `${prefix}${boundReceiptReplySummary(base, budget)}`
+  }
+  const prefix = `${header} 最后输出：`
+  const budget = Math.max(80, failCap - prefix.length)
+  return `${prefix}${boundReceiptReplySummary(base, budget)}`
 }
 
 /** Who made a failed/interrupted turn fail. Engine/model-side failures arrive as `failed{failure,reason}` from the
@@ -409,12 +428,14 @@ const HTML_DELIVERABLE_EXT_RE = /\.html?$/i
 const IGNORED_DELIVERABLE_SEGMENT_RE = /(?:^|[\\/])(?:node_modules|\.git|dist|build|coverage|__pycache__|\.venv|test|tests|__tests__)(?:[\\/]|$)|(?:^|[\\/])html-sandbox\.html$/i
 const INLINE_HTML_PATH_RE = /(?:file:\/\/(\/[^\s)"'`<>]+\.html?))|(?:^|[\s("'`(\[])((?:\/|~\/|[A-Za-z]:[\\/])[^\s)"'`<>|*?]+\.html?)(?=$|[\s)"'`.,;:!?\]])/gi
 const RECEIPT_CONCLUSION_RE =
-  /^(?:#{1,4}\s*(?:核心结论|最终结论|结论|总结|汇总|交付清单|交付物|产出文件|Summary|Conclusion|Key\s+Takeaways?|TL;?DR|Deliverables?|Final\s+Result)(?=$|\s|[:：(（])[^\n]*|(?:\*\*|【)?(?:核心结论|最终结论|结论|总结|交付清单|交付物|Summary|Conclusion|Deliverables?|TL;?DR)(?:\*\*|】)?\s*[:：][^\n]*)/i
+  /^(?:#{1,4}\s*(?:\d+[.、)]\s*)?(?:核心结论|最终结论|结论|总结|汇总|交付清单|交付物|产出文件|Summary|Conclusion|Key\s+Takeaways?|TL;?DR|Deliverables?|Final\s+Result)(?=$|\s|[:：(（])[^\n]*|(?:\*\*|【)?(?:核心结论|最终结论|结论|总结|交付清单|交付物|Summary|Conclusion|Deliverables?|TL;?DR)(?:\*\*|】)?\s*[:：][^\n]*)/i
 const DELIVERABLE_SECTION_RE =
-  /^(?:#{1,4}\s*(?:最终)?(?:交付清单|交付物|产出文件|产出物|最终产物|结果文件|Deliverables?|Final\s+Deliverables?|Artifacts?|Output\s+Files?)(?=$|\s|[:：(（])[^\n]*|(?:\*\*|【)?(?:最终)?(?:交付清单|交付物|产出文件|产出物|最终产物|结果文件|Deliverables?|Artifacts?)(?:\*\*|】)?\s*[:：][^\n]*)/i
+  /^(?:#{1,4}\s*(?:\d+[.、)]\s*)?(?:最终)?(?:交付清单|交付物|产出文件|产出物|最终产物|结果文件|Deliverables?|Final\s+Deliverables?|Artifacts?|Output\s+Files?)(?=$|\s|[:：(（])[^\n]*|(?:\*\*|【)?(?:最终)?(?:交付清单|交付物|产出文件|产出物|最终产物|结果文件|Deliverables?|Artifacts?)(?:\*\*|】)?\s*[:：][^\n]*)/i
 const PATH_TOKEN_RE = /(?:file:\/\/(\/[^\s)"'`<>]+))|`([^`\n]+\.[A-Za-z0-9]{1,8})`|(?:\[[^\]]*\]\(([^)\s]+\.[A-Za-z0-9]{1,8})\))|(?:^|[\s(（:：•\-*])((?:\/|~\/|\.\.?\/|[A-Za-z]:[\\/]|[A-Za-z0-9_.-]+\/)[A-Za-z0-9_.\-\u4e00-\u9fa5/\\]+\.[A-Za-z0-9]{1,8})(?=$|[\s)）.,，。;；:：!?！？])/gm
 
 export const RECEIPT_SUMMARY_MAX_CHARS = 3_000
+/** Maximum length of a Markdown-preserving sub-session completion receipt bubble injected into chat timelines. */
+export const RECEIPT_BUBBLE_MAX_CHARS = 6_000
 
 /** Normalize a relative or absolute deliverable path against `cwd` cleanly. */
 export function normalizeDeliverablePath(raw: string, cwd?: string | null): string | undefined {
@@ -503,41 +524,13 @@ export function extractDeclaredDeliverablesFromReply(
   return out
 }
 
-/** Preserve opening context and closing conclusion/deliverables section when bounding receipt replies (3,000 chars). */
+/** Preserve Markdown block structure, opening context, and closing conclusion/deliverables section when bounding receipt replies. */
 export function boundReceiptReplySummary(text: string, maxChars = RECEIPT_SUMMARY_MAX_CHARS): string {
-  if (text.length <= maxChars) return text
-  const normalized = text.replace(/\r\n?/g, '\n')
-  const lines = normalized.split('\n')
-  let conclIdx = -1
-  let fallbackDelivIdx = -1
-  for (let i = 0; i < lines.length; i++) {
-    const trimmed = lines[i]!.trim()
-    if (!RECEIPT_CONCLUSION_RE.test(trimmed)) continue
-    if (DELIVERABLE_SECTION_RE.test(trimmed)) {
-      if (fallbackDelivIdx === -1) fallbackDelivIdx = i
-    } else if (conclIdx === -1) {
-      conclIdx = i
-    }
-  }
-  if (conclIdx === -1) conclIdx = fallbackDelivIdx
-  const sep = '\n…\n'
-  if (conclIdx > 0) {
-    const conclText = lines.slice(conclIdx).join('\n').trim()
-    const beforeText = lines.slice(0, conclIdx).join('\n').trim()
-    if (conclText.length > 0 && beforeText.length > 0) {
-      const avail = Math.max(120, maxChars - sep.length)
-      const conclBudget = Math.min(conclText.length, Math.floor(avail * 0.65))
-      const headBudget = Math.max(80, avail - conclBudget)
-      const headPart = beforeText.slice(0, headBudget).trimEnd()
-      const conclPart = conclText.length <= conclBudget ? conclText : conclText.slice(conclText.length - conclBudget).trimStart()
-      const combined = `${headPart}${sep}${conclPart}`
-      if (combined.length <= maxChars) return combined
-    }
-  }
-  const avail = maxChars - sep.length
-  const headLen = Math.floor(avail * 0.45)
-  const tailLen = avail - headLen
-  return `${normalized.slice(0, headLen)}${sep}${normalized.slice(normalized.length - tailLen)}`
+  return boundMarkdownText(text, maxChars, {
+    conclusionPattern: RECEIPT_CONCLUSION_RE,
+    fallbackSectionPattern: DELIVERABLE_SECTION_RE,
+    tailShare: 0.5,
+  })
 }
 
 /** Extract non-source deliverable paths and interactive `.html` deliverables produced or explicitly linked in a turn. */
@@ -591,8 +584,26 @@ export async function deliverReceipts(hub: Hub, feed: ChiefEvents): Promise<numb
       continue
     }
     const event=row.completion; if (!event) continue
-    const text=receiptTextFor(event)
     const fail=describeFailure(event)
+    let touchedPaths: string[] | undefined = Array.isArray(event.filesTouchedPaths) ? event.filesTouchedPaths : undefined
+    let fullReplyText: string | null = null
+    let sessionCwd: string | null = null
+    if (event.privacy === 'normal') {
+      const [digestRow, sessCwdRow] = await Promise.all([
+        hub.db.query<{ files_touched: { paths?: string[] } | null; reply_text: string | null }>(
+          `SELECT files_touched, reply_text FROM session_digest_entry WHERE session_id = $1 AND turn = $2 LIMIT 1`,
+          [event.sessionId, event.turn],
+        ),
+        hub.db.query<{ cwd: string | null }>(`SELECT cwd FROM sessions WHERE id = $1 LIMIT 1`, [event.sessionId]),
+      ])
+      const dRow = digestRow.rows[0]
+      if ((!touchedPaths || touchedPaths.length === 0) && Array.isArray(dRow?.files_touched?.paths)) {
+        touchedPaths = dRow.files_touched.paths
+      }
+      fullReplyText = dRow?.reply_text ?? null
+      sessionCwd = sessCwdRow.rows[0]?.cwd ?? null
+    }
+    const text = receiptTextFor(event, { fullReplyText, maxChars: RECEIPT_BUBBLE_MAX_CHARS })
     const outcomeLabel=fail ? `${event.outcome} (${fail.source}${fail.failureClass ? `:${fail.failureClass}` : ''})` : event.outcome
     const isProposalDispatch = row.request_id.startsWith('proposal:')
     let dispatchTool: string | undefined
@@ -743,24 +754,6 @@ export async function deliverReceipts(hub: Hub, feed: ChiefEvents): Promise<numb
         [row.project_id, row.request_id, Math.max(0, Number(row.created_at) - 1_000), Number(event.endedAt) + 10_000],
       )).rows[0]
       if (escHit) suppressedDuplicateOfEscalation = true
-    }
-    let touchedPaths: string[] | undefined = Array.isArray(event.filesTouchedPaths) ? event.filesTouchedPaths : undefined
-    let fullReplyText: string | null = null
-    let sessionCwd: string | null = null
-    if (event.privacy === 'normal') {
-      const [digestRow, sessCwdRow] = await Promise.all([
-        hub.db.query<{ files_touched: { paths?: string[] } | null; reply_text: string | null }>(
-          `SELECT files_touched, reply_text FROM session_digest_entry WHERE session_id = $1 AND turn = $2 LIMIT 1`,
-          [event.sessionId, event.turn],
-        ),
-        hub.db.query<{ cwd: string | null }>(`SELECT cwd FROM sessions WHERE id = $1 LIMIT 1`, [event.sessionId]),
-      ])
-      const dRow = digestRow.rows[0]
-      if ((!touchedPaths || touchedPaths.length === 0) && Array.isArray(dRow?.files_touched?.paths)) {
-        touchedPaths = dRow.files_touched.paths
-      }
-      fullReplyText = dRow?.reply_text ?? null
-      sessionCwd = sessCwdRow.rows[0]?.cwd ?? null
     }
     const { deliverableFiles, htmlDeliverables } = event.privacy === 'normal'
       ? extractTurnDeliverablePaths(touchedPaths, fullReplyText ?? text)

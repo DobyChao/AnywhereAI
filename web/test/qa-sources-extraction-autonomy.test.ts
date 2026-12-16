@@ -327,6 +327,14 @@ test('REGRESSION S3 & S4: scope enforcement, manual text import in all-mode, Cla
   const qrSrc = readFileSync(join(sourcesDir, 'ClawbotQrCard.tsx'), 'utf8')
   assert.match(qrSrc, /genRef/, 'ClawbotQrCard must use a generation ref to ignore stale poll/start completions after refresh or unmount')
 
+  // S3b: Existing OAuth sources (e.g. feishu_oauth) must expose OAuthReconnectBox in auth_required, error, and settings views with generation guard
+  assert.ok(sourcesSrc.includes('OAuthReconnectBox'), 'sources/index.tsx must wire OAuthReconnectBox for existing OAuth sources')
+  assert.ok(sourcesSrc.includes('oauthProviderForSource'), 'sources/index.tsx must resolve oauthProviderForSource for OAuth reconnect')
+  const oauthBoxSrc = readFileSync(join(sourcesDir, 'OAuthReconnectBox.tsx'), 'utf8')
+  assert.match(oauthBoxSrc, /genRef/, 'OAuthReconnectBox must guard async polls with a generation ref')
+  assert.ok(oauthBoxSrc.includes('anywhereai:oauth'), 'OAuthReconnectBox must listen for OAuth callback postMessage')
+  assert.ok(oauthBoxSrc.includes('openExternal'), 'OAuthReconnectBox must fall back to openExternal in desktop/mobile shells')
+
   // S4d: TargetEditor syncs default subjectKind when kind prop changes
   const targetEditorSrc = readFileSync(join(sourcesDir, 'TargetEditor.tsx'), 'utf8')
   assert.match(targetEditorSrc, /useEffect/, 'TargetEditor must sync subjectKind when kind prop changes')

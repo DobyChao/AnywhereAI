@@ -30,7 +30,7 @@ async function setup() {
     detect: async () => ({ found: true, signedIn: 'yes' }),
     listModels: async () => [],
     catalog: async (): Promise<CatalogInfo> => ({
-      models: [{ id: 'm1', efforts: ['low', 'high'], defaultEffort: 'low' }, { id: 'm2' }],
+      models: [{ id: 'm1', name: 'M1', efforts: ['low', 'high'], defaultEffort: 'low' }, { id: 'm2', name: 'M2' }],
       model: 'm1',
       source: 'runtime',
       canSwitch: true,

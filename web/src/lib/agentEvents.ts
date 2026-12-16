@@ -339,6 +339,7 @@ class FlatFolder {
   private readonly activeTools = new Set<number>()
   private readonly pendingApprovals = new Set<number>()
   private readonly pendingQuestions = new Set<number>()
+  private readonly usedTurns = new Set<number>()
   private turn = 0
   private maxTurn = 0
   private turnOpen = false
@@ -364,8 +365,10 @@ class FlatFolder {
   }
 
   private nextFreeTurn(): number {
-    this.maxTurn = Math.max(this.maxTurn, this.turn) + 1
-    return this.maxTurn
+    let next = Math.max(this.maxTurn, this.turn) + 1
+    while (this.turns[next] !== undefined || this.usedTurns.has(next)) next++
+    this.maxTurn = next
+    return next
   }
 
   /**
@@ -389,6 +392,9 @@ class FlatFolder {
     const idx = this.nodes.length
     this.nodes.push(n)
     this.index.set(`${n.k}:${n.id}`, idx)
+    if (n.k !== 'hub' && 'turn' in n && typeof (n as { turn?: unknown }).turn === 'number') {
+      this.usedTurns.add((n as { turn: number }).turn)
+    }
     this.lastNodeWasPrompt = n.k === 'user' || n.k === 'hub'
     return idx
   }
@@ -526,18 +532,43 @@ class FlatFolder {
           this.put({ k: 'user', id: ev.id, text: stripPreTurnContext(ev.text), from: ev.from ?? 'you', at: ev.at })
           if (this.turnOpen) this.turnHasPrompt = true
         } else {
-          // A standalone hub/receipt `message` arriving after a completed turn must get its own turn slot so it
-          // never merges into and hides the previous user turn's real answer via `autoFoldBotTurn` + `finalAnswerIds`.
-          const msgTurn = !this.turnOpen && this.turns[this.turn]?.endedAt !== undefined
+          // A standalone hub/receipt `message` (any `executedOn` receipt, or a message arriving after a completed turn)
+          // must get its own isolated turn slot so it never merges into and hides the previous user turn's real answer
+          // via `autoFoldBotTurn` + `finalAnswerIds`, nor attaches to an active turn.
+          const msgTurn = ev.executedOn !== undefined || (!this.turnOpen && this.turns[this.turn]?.endedAt !== undefined)
             ? this.nextFreeTurn()
             : this.turn
           if (msgTurn > this.maxTurn) this.maxTurn = msgTurn
+          this.usedTurns.add(msgTurn)
           this.put({ k: 'assistant', id: ev.id, text: ev.text, streaming: false, at: ev.at, ...(ev.seq !== undefined ? { seq: ev.seq } : {}), agentId: ev.agentId, result: ev.result, card: ev.card, executedOn: ev.executedOn, turn: msgTurn })
         }
         break
-      case 'turn.start':
-        this.turn = ev.turn
-        if (ev.turn > this.maxTurn) this.maxTurn = ev.turn
+      case 'turn.start': {
+        // Seal any previous turn that was left open without a matching `turn.end` (e.g. crash/restart)
+        // so it never stays stuck in "running/thinking" alongside the new turn.
+        if (this.turnOpen && this.turns[this.turn]?.endedAt === undefined) {
+          const prev = this.turns[this.turn]
+          if (prev) {
+            const burst = prev.activeSince !== undefined ? Math.max(0, ev.at - prev.activeSince) : 0
+            const workedMs = prev.workedMs !== undefined ? prev.workedMs + burst : undefined
+            this.turns[this.turn] = {
+              ...prev,
+              endedAt: ev.at,
+              monitoring: false,
+              activeSince: undefined,
+              ...(workedMs !== undefined ? { workedMs } : {}),
+            }
+          }
+          this.closeStreams(ev.at, false)
+        }
+        // Allocate a fresh slot whenever `ev.turn` collides with an existing turn or a standalone receipt `message`
+        // (e.g. `web-bridge` emitting `turn: 2` after a dispatch receipt claimed synthetic `turn: 2`, or an engine
+        // restart resetting its wire turn counter back to `1`). Otherwise the older receipt/turn flips back to "running".
+        const collided = this.turns[ev.turn] !== undefined || this.usedTurns.has(ev.turn)
+        const turnNo = collided ? this.nextFreeTurn() : ev.turn
+        this.turn = turnNo
+        if (turnNo > this.maxTurn) this.maxTurn = turnNo
+        this.usedTurns.add(turnNo)
         this.turnOpen = true
         this.turnHasPrompt = this.lastNodeWasPrompt
         this.turnHasAssistant = false
@@ -554,6 +585,7 @@ class FlatFolder {
         }
         this.turnsDirty = true
         break
+      }
       case 'turn.yield': {
         const tNo = this.turnOpen ? this.turn : this.activeTurnForContent(ev.at)
         this.turn = tNo
@@ -589,9 +621,12 @@ class FlatFolder {
           target = this.orphanTurn
           this.turn = this.orphanTurn
         } else {
-          // Orphaned `turn.end` with no matching `turn.start`: never overwrite an already-closed earlier turn!
-          target = this.turns[ev.turn]?.endedAt === undefined ? ev.turn : this.nextFreeTurn()
+          // Orphaned `turn.end` with no matching `turn.start`: never overwrite an already-closed earlier turn or receipt slot!
+          target = this.turns[ev.turn]?.endedAt === undefined && !this.usedTurns.has(ev.turn)
+            ? ev.turn
+            : this.nextFreeTurn()
           if (target > this.maxTurn) this.maxTurn = target
+          this.usedTurns.add(target)
           this.turn = target
         }
         const prev = this.turns[target] ?? { startedAt: this.orphanStartedAt ?? ev.at }

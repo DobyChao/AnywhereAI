@@ -6,6 +6,7 @@
 import { randomUUID, createHash } from 'node:crypto'
 import { ProtocolError, QUEUE_LIMIT, FEATURES, LeaseTakenDetailsSchema, utf8ByteLength, LIMITS, isSuperAgentEligibleForMcp, isBuiltinMonitorBotName, isBuiltinReporterBotName, nativeModeForTier, tierForNativeMode, toolArgs, toolPaths, deliveryCapabilitiesOf, isUserQueueOrigin, type AgentDeliveryCapabilities, type AskMode, type BotExecutionMode, type BotPermissionMode, type BotRegistryRecord, type BotSwitchModeRequest, type BotSwitchModeResult, type DeliveryMode, type SessionMeta, type SessionQueueState, type DeliverParams, type DeliverResult, type NodeHello, type LiveSessionReport, type SessionStatusReport, type SessionEventDraft, type MethodName, type ParamsOf, type ResultOf, type Presence, type AgentCatalog, type AgentDecl, type ToolDecl, type JsonValue } from '@anywhereai/protocol'
 import { executeBotFallbackToDefault, executeBotModeSwitch, replayPendingRebindQueuesForDevice } from '../bots/switch.ts'
+import { loadActiveBuiltinBotPrompt } from '../bots/builtin-rules.ts'
 import { expectedMemoryToolsForKind } from '../bots/memory-mcp.ts'
 import { resolveBotEffectiveTools } from '../bots/capabilities.ts'
 import { MessageLedger } from '../chief/ledger.ts'
@@ -239,6 +240,8 @@ export interface OpenSessionInput {
   projectId?: string | undefined
   /** Open an EXTRA worker conversation instead of the single-session Bot's permanent one (monitor worker round). */
   worker?: boolean | undefined
+  /** Optional canonical Bot Registry id when opening a background worker session on a CLI/ACP executor (`monitor` / `reporter`). */
+  botId?: string | undefined
   /** Persist explicitly chosen permissionMode / modeId / model / effort as this agent's default for future sessions. */
   persistPreferences?: boolean | undefined
   /** Register metadata & lineage on the device immediately without spawning/resuming the engine process until first input (e.g. fork). */
@@ -794,6 +797,7 @@ export class Hub {
   }
 
   kick(deviceId: string, reason: 'revoked' | 'device_removed'): void {
+    this.evictExecutorTokenCacheForDevice(deviceId)
     if (this.offlineGrace.has(deviceId)) {
       this.finalizeOffline(deviceId, Date.now())
     }
@@ -1136,6 +1140,9 @@ export class Hub {
             [oldId, now],
           )
           revokedOld = (rRev.rowCount ?? 0) > 0
+          if (revokedOld) {
+            this.evictExecutorTokenCacheForDevice(oldId)
+          }
         }
 
         const movedAnything =
@@ -1705,7 +1712,7 @@ export class Hub {
       [s.id],
     )).rows[0]?.next_turn ?? 0
     const knownTurnCount = Math.max(Number(s.turn_count) || 0, Number(digestNextTurn) || 0)
-    const botRecord = !s.worker && s.bot_id && this.botRegistry
+    const botRecord = s.bot_id && this.botRegistry
       ? await this.botRegistry.getBot(s.bot_id).catch(() => undefined)
       : undefined
     const permissionMode = botRecord && botRecord.executorKind !== 'external-mcp'
@@ -1899,10 +1906,34 @@ export class Hub {
         }
       }
     }
-    // A worker session is an EXTRA conversation, so it must never be single-session: it is allowed for `server-bot`
-    // agents (the built-in monitor bot) only, and skips the "one permanent conversation" branch below.
+    // A worker session is an EXTRA conversation: allowed for `server-bot` agents OR an isolated `monitor`/`reporter`
+    // built-in worker Bot bound to a verified CLI/ACP executor (`input.botId` + `botRuntime`).
+    let workerBot: BotRegistryRecord | undefined
     if (input.worker === true && decl.kind !== 'server-bot') {
-      throw new ProtocolError('E_VALIDATION', 'worker sessions are only available to a server-bot agent', { agentId: input.agentId, kind: decl.kind })
+      if (input.botId && this.botRegistry) {
+        const candidate = await this.botRegistry.resolveBotIdOrAlias(input.botId).catch(() => undefined)
+        if (
+          candidate
+          && candidate.status !== 'deleted'
+          && (candidate.kind === 'monitor' || candidate.kind === 'reporter')
+          && (candidate.executorKind === 'local-cli' || candidate.executorKind === 'acp')
+        ) {
+          workerBot = candidate
+        }
+      }
+      if (!workerBot) {
+        throw new ProtocolError('E_VALIDATION', 'worker sessions are only available to a server-bot agent', { agentId: input.agentId, kind: decl.kind })
+      }
+    }
+    const workerBotRuntime = workerBot
+      ? await this.buildBotRuntimeOpenConfig(workerBot.id, input.deviceId)
+      : undefined
+    if (workerBot && !workerBotRuntime) {
+      throw new ProtocolError('E_VALIDATION', 'isolated worker bot runtime could not be built for this executor', {
+        botId: workerBot.id,
+        agentId: input.agentId,
+        executorKind: workerBot.executorKind,
+      })
     }
     if (isSingleSessionKind(decl.kind) && input.worker !== true) {
       // One permanent conversation per single-session agent (chief `super`, every user-created `server-bot`):
@@ -2011,9 +2042,10 @@ export class Hub {
       ...(modeId !== undefined ? { modeId, ...(modeId === 'plan' && input.planMode === undefined ? { planMode: true } : {}) } : {}),
     }
     const writes = permissionMode!=='read'
-    if (writes && !input.cwd) throw new ProtocolError('E_VALIDATION', 'a write session needs a cwd', { reason: 'missing_cwd' })
+    const needsUserWriteLease = writes && !workerBotRuntime
+    if (needsUserWriteLease && !input.cwd) throw new ProtocolError('E_VALIDATION', 'a write session needs a cwd', { reason: 'missing_cwd' })
     const sessionId = input.sessionId ?? newId('ses')
-    if (writes) {
+    if (needsUserWriteLease) {
       try { await this.callDevice(input.deviceId, 'node.lease.acquire', { cwd: input.cwd as string, sessionId }) }
       catch (e) {
         if (e instanceof ProtocolError && e.code === 'E_WRITE_LEASE_TAKEN') {
@@ -2028,19 +2060,21 @@ export class Hub {
     let deviceSessionOpened = false
     let sessionPersisted = false
     try {
+      const openEngineRef = workerBotRuntime && input.mode === 'new' ? undefined : input.engineRef
       const res = await this.callDevice(input.deviceId, 'node.session.open', {
         agentId: input.agentId, mode: input.mode, writes, permissionMode, sessionId, ...(input.noProject === undefined ? {} : {noProject:input.noProject}),
-        ...(input.cwd ? { cwd: input.cwd } : {}), ...(input.title ? { title: input.title } : {}), ...(input.taskId ? { taskId: input.taskId } : {}),
-        ...(input.engineRef ? { engineRef: input.engineRef } : {}), startedBy: input.startedBy ?? 'you',
+        ...(input.cwd && !workerBotRuntime ? { cwd: input.cwd } : {}), ...(input.title ? { title: input.title } : {}), ...(input.taskId ? { taskId: input.taskId } : {}),
+        ...(openEngineRef ? { engineRef: openEngineRef } : {}), startedBy: input.startedBy ?? 'you',
         ...(input.model ? { model: input.model } : {}), ...(input.effort ? { effort: input.effort } : {}),
         ...(input.planMode !== undefined ? { planMode: input.planMode } : {}),
         ...(input.modeId !== undefined ? { modeId: input.modeId } : {}),
         ...(input.worker === true ? { worker: true } : {}),
         ...(input.lazy === true ? { lazy: true } : {}),
+        ...(workerBotRuntime ? { botRuntime: workerBotRuntime } : {}),
       })
       if (res.session.id !== sessionId) throw new ProtocolError('E_INTERNAL', 'device opened a different session id than requested', { expected: sessionId })
       deviceSessionOpened = true
-      const meta: SessionMeta = { ...res.session, writes, permissionMode, ...(input.worker === true ? { worker: true } : {}), ...(input.engineRef && !res.session.engineRef ? { engineRef: input.engineRef } : {}), ...(input.cwd && !res.session.cwd ? { cwd: input.cwd } : {}),
+      const meta: SessionMeta = { ...res.session, writes, permissionMode, ...(input.worker === true ? { worker: true } : {}), ...(openEngineRef && !res.session.engineRef ? { engineRef: openEngineRef } : {}), ...(input.cwd && !workerBotRuntime && !res.session.cwd ? { cwd: input.cwd } : {}),
         ...(input.model ? { model: input.model } : {}), ...(input.effort ? { effort: input.effort } : {}),
         ...(res.session.planMode === undefined && input.planMode !== undefined ? { planMode: input.planMode } : {}),
         ...(res.session.modeId === undefined && input.modeId !== undefined ? { modeId: input.modeId } : {}),
@@ -2059,8 +2093,20 @@ export class Hub {
           pin: deepest && deepest.id === lockedProject.id ? 'auto' : 'manual',
         }
       }
-      const saved = await this.store.upsertSession(input.deviceId, meta, mirror, undefined, projectOverride)
+      const saved = await this.store.upsertSession(input.deviceId, meta, needsUserWriteLease ? mirror : undefined, undefined, projectOverride)
       sessionPersisted = true
+      if (workerBot && workerBotRuntime) {
+        await this.db.query(
+          `UPDATE sessions SET bot_id = $2, execution_mode = $3, executor_kind = $4 WHERE id = $1`,
+          [saved.id, workerBot.id, workerBot.executionMode, workerBot.executorKind],
+        ).catch(() => undefined)
+        this.markBotSessionHydrated(saved.id, workerBot.id, input.deviceId, input.agentId)
+      } else if (input.worker === true && input.botId) {
+        await this.db.query(
+          `UPDATE sessions SET bot_id = $2, execution_mode = COALESCE(execution_mode, 'server'), executor_kind = COALESCE(executor_kind, 'dsh-builtin') WHERE id = $1`,
+          [saved.id, input.botId],
+        ).catch(() => undefined)
+      }
       if (isSingleSessionKind(decl.kind) && input.worker !== true && this.botRegistry) {
         const regId = decl.kind === 'super' ? 'chief' : input.agentId
         await this.botRegistry.bindPrimarySession(regId, saved.id, input.deviceId, input.agentId).catch(() => undefined)
@@ -2246,7 +2292,7 @@ export class Hub {
       if (patch.effort !== undefined) {
         prefPatch.effort = patch.effort === null ? null : (saved.effort ?? patch.effort)
       }
-      await this.persistAgentPreferences(deviceId, s.agent_id, prefPatch)
+      await this.persistAgentPreferences(deviceId, s.agent_id, prefPatch, s.bot_id)
     }
     if (patch.model !== undefined || patch.effort !== undefined) {
       this.catalogs.delete(`${deviceId}\u0000${s.agent_id}`)
@@ -2442,7 +2488,12 @@ export class Hub {
     return hits[0]!
   }
 
-  private async persistAgentPreferences(deviceId: string, agentId: string, patch: AgentPreferencePatch): Promise<AgentPreference | null> {
+  private async persistAgentPreferences(
+    deviceId: string,
+    agentId: string,
+    patch: AgentPreferencePatch,
+    botId?: string | null,
+  ): Promise<AgentPreference | null> {
     if (
       patch.permissionMode === undefined &&
       patch.modeId === undefined &&
@@ -2453,8 +2504,9 @@ export class Hub {
     }
     const saved = await this.agentPreferences.upsert(deviceId, agentId, patch)
     if (this.botRegistry && (patch.model !== undefined || patch.effort !== undefined)) {
+      const targetBotId = botId || agentId
       const sets: string[] = ['updated_at = $2']
-      const vals: unknown[] = [agentId, saved.updatedAt]
+      const vals: unknown[] = [targetBotId, saved.updatedAt]
       let idx = 3
       if (patch.model !== undefined) { sets.push(`model = $${idx++}`); vals.push(patch.model) }
       if (patch.effort !== undefined) { sets.push(`effort = $${idx++}`); vals.push(patch.effort) }
@@ -2462,6 +2514,9 @@ export class Hub {
         `UPDATE bots SET ${sets.join(', ')} WHERE status <> 'deleted' AND id = $1`,
         vals,
       ).catch(() => undefined)
+      if (targetBotId === 'chief') {
+        await this.botRegistry.notifyChiefFollowers({ revokeStaleTokens: false, retireReporterWorkers: true }).catch(() => undefined)
+      }
     }
     this.fanout.publishGlobal({ type: 'agent_preferences_updated', deviceId, agentId, at: saved.updatedAt })
     return saved
@@ -5389,57 +5444,122 @@ export class Hub {
     }
   }
 
+  /** Evict in-memory isolated executor token cache & hydration records tied to a revoked/superseded device. */
+  private evictExecutorTokenCacheForDevice(deviceId: string): void {
+    for (const [botId, entry] of this.executorBotTokens.entries()) {
+      if (entry.deviceId === deviceId) {
+        this.executorBotTokens.delete(botId)
+      }
+    }
+    for (const [sid, rec] of this.hydratedBotSessionLinks.entries()) {
+      if (rec.deviceId === deviceId) {
+        this.hydratedBotSessionLinks.delete(sid)
+      }
+    }
+  }
+
+  /** Check whether a cached executor token for `botId` has been revoked in Postgres; evict it if stale. */
+  async invalidateRevokedExecutorTokenCache(botId: string): Promise<void> {
+    const cached = this.executorBotTokens.get(botId)
+    if (!cached) return
+    const check = (await this.db.query<{ revoked_at: number | null; dev_revoked: number | null }>(
+      `SELECT t.revoked_at, d.revoked_at AS dev_revoked
+         FROM device_tokens t
+         JOIN devices d ON d.id = t.device_id
+        WHERE t.id = $1`,
+      [cached.tokenId],
+    ).catch(() => ({ rows: [] as Array<{ revoked_at: number | null; dev_revoked: number | null }> }))).rows[0]
+    if (!check || check.revoked_at !== null || check.dev_revoked !== null) {
+      this.executorBotTokens.delete(botId)
+      this.clearHydratedBotSessionsForBot(botId)
+    }
+  }
+
   /** Mint or reuse this Bot's own independent revocable bearer token for isolated `claude`/`codex`/`antigravity` execution. */
   async ensureExecutorBotToken(botId: string, deviceId: string, engine: 'claude' | 'codex' | 'antigravity'): Promise<string> {
-    const cached = this.executorBotTokens.get(botId)
-    if (cached && cached.deviceId === deviceId && cached.engine === engine) {
-      return cached.token
-    }
-    const bot = await this.botRegistry?.getBot(botId)
-    if (!bot || bot.status === 'deleted') {
-      throw new ProtocolError('E_NOT_FOUND', 'bot not found for executor token provisioning', { botId })
-    }
-    let previousTokenId = cached?.tokenId
-    if (!previousTokenId) {
-      const prevRow = (await this.db.query<{ active_executor_token_id: string | null }>(
-        `SELECT active_executor_token_id FROM bots WHERE id = $1`,
-        [botId],
-      ).catch(() => ({ rows: [] as Array<{ active_executor_token_id: string | null }> }))).rows[0]
-      if (prevRow?.active_executor_token_id) previousTokenId = prevRow.active_executor_token_id
-    }
-    const issued = await this.auth.issueExecutorBotToken({
-      botId: bot.id,
-      botKind: bot.kind,
-      deviceId,
-      projectId: bot.projectId,
-      ...(previousTokenId ? { previousTokenId } : {}),
+    return this.openLanes.run(`bot-token:${botId}`, async () => {
+      const cached = this.executorBotTokens.get(botId)
+      if (cached && cached.deviceId === deviceId && cached.engine === engine) {
+        // Verify the cached token (and its bound device) is still active in Postgres so a restarted/rotated/revoked
+        // token is never handed out stale to an isolated executor.
+        const check = (await this.db.query<{ revoked_at: number | null; dev_revoked: number | null }>(
+          `SELECT t.revoked_at, d.revoked_at AS dev_revoked
+             FROM device_tokens t
+             JOIN devices d ON d.id = t.device_id
+            WHERE t.id = $1`,
+          [cached.tokenId],
+        ).catch(() => ({ rows: [] as Array<{ revoked_at: number | null; dev_revoked: number | null }> }))).rows[0]
+        if (check && check.revoked_at === null && check.dev_revoked === null) {
+          return cached.token
+        }
+        this.executorBotTokens.delete(botId)
+        this.clearHydratedBotSessionsForBot(botId)
+      }
+      const bot = await this.botRegistry?.getBot(botId)
+      if (!bot || bot.status === 'deleted') {
+        throw new ProtocolError('E_NOT_FOUND', 'bot not found for executor token provisioning', { botId })
+      }
+      let previousTokenId = cached?.tokenId
+      if (!previousTokenId) {
+        const prevRow = (await this.db.query<{ active_executor_token_id: string | null }>(
+          `SELECT active_executor_token_id FROM bots WHERE id = $1`,
+          [botId],
+        ).catch(() => ({ rows: [] as Array<{ active_executor_token_id: string | null }> }))).rows[0]
+        if (prevRow?.active_executor_token_id) previousTokenId = prevRow.active_executor_token_id
+      }
+      const issued = await this.auth.issueExecutorBotToken({
+        botId: bot.id,
+        botKind: bot.kind,
+        deviceId,
+        projectId: bot.projectId,
+        ...(previousTokenId ? { previousTokenId } : {}),
+      })
+      await this.db.query(
+        `UPDATE bots SET active_executor_token_id = $2 WHERE id = $1`,
+        [botId, issued.tokenId],
+      ).catch(() => undefined)
+      this.executorBotTokens.set(botId, { token: issued.token, tokenId: issued.tokenId, deviceId, engine })
+      return issued.token
     })
-    await this.db.query(
-      `UPDATE bots SET active_executor_token_id = $2 WHERE id = $1`,
-      [botId, issued.tokenId],
-    ).catch(() => undefined)
-    this.executorBotTokens.set(botId, { token: issued.token, tokenId: issued.tokenId, deviceId, engine })
-    return issued.token
   }
 
   /** Revoke any cached or DB-persisted isolated executor token for `botId` (survives Core restarts). */
-  async revokeExecutorBotToken(botId: string, reason = 'executor_switched'): Promise<void> {
-    this.clearHydratedBotSessionsForBot(botId)
-    const cached = this.executorBotTokens.get(botId)
-    this.executorBotTokens.delete(botId)
-    const tokenIds = new Set<string>()
-    if (cached?.tokenId) tokenIds.add(cached.tokenId)
-    const dbRow = (await this.db.query<{ active_executor_token_id: string | null }>(
-      `SELECT active_executor_token_id FROM bots WHERE id = $1`,
-      [botId],
-    ).catch(() => ({ rows: [] as Array<{ active_executor_token_id: string | null }> }))).rows[0]
-    if (dbRow?.active_executor_token_id) tokenIds.add(dbRow.active_executor_token_id)
-    for (const tokenId of tokenIds) {
-      await this.auth.revokeTokenById(tokenId, reason).catch(() => undefined)
-    }
-    if (dbRow?.active_executor_token_id) {
-      await this.db.query(`UPDATE bots SET active_executor_token_id = NULL WHERE id = $1`, [botId]).catch(() => undefined)
-    }
+  async revokeExecutorBotToken(
+    botId: string,
+    reason = 'executor_switched',
+    opts?: { expectedTokenId?: string | undefined },
+  ): Promise<void> {
+    await this.openLanes.run(`bot-token:${botId}`, async () => {
+      if (opts?.expectedTokenId) {
+        const cached = this.executorBotTokens.get(botId)
+        if (!cached || cached.tokenId === opts.expectedTokenId) {
+          this.clearHydratedBotSessionsForBot(botId)
+          this.executorBotTokens.delete(botId)
+        }
+        await this.auth.revokeTokenById(opts.expectedTokenId, reason).catch(() => undefined)
+        await this.db.query(
+          `UPDATE bots SET active_executor_token_id = NULL WHERE id = $1 AND active_executor_token_id = $2`,
+          [botId, opts.expectedTokenId],
+        ).catch(() => undefined)
+        return
+      }
+      this.clearHydratedBotSessionsForBot(botId)
+      const cached = this.executorBotTokens.get(botId)
+      this.executorBotTokens.delete(botId)
+      const tokenIds = new Set<string>()
+      if (cached?.tokenId) tokenIds.add(cached.tokenId)
+      const dbRow = (await this.db.query<{ active_executor_token_id: string | null }>(
+        `SELECT active_executor_token_id FROM bots WHERE id = $1`,
+        [botId],
+      ).catch(() => ({ rows: [] as Array<{ active_executor_token_id: string | null }> }))).rows[0]
+      if (dbRow?.active_executor_token_id) tokenIds.add(dbRow.active_executor_token_id)
+      for (const tokenId of tokenIds) {
+        await this.auth.revokeTokenById(tokenId, reason).catch(() => undefined)
+      }
+      if (dbRow?.active_executor_token_id) {
+        await this.db.query(`UPDATE bots SET active_executor_token_id = NULL WHERE id = $1`, [botId]).catch(() => undefined)
+      }
+    })
   }
 
   /** Build isolated per-Bot `botRuntime` config for `node.session.open` on `claude` / `codex` / verified ACP (`antigravity`) executors. */
@@ -5461,6 +5581,9 @@ export class Hub {
     const isSupportedAcp = bot.executorKind === 'acp' && engine === 'antigravity'
     if (!isSupportedCli && !isSupportedAcp) return undefined
 
+    if (bot.kind === 'monitor' || bot.kind === 'reporter') {
+      await this.botRegistry.ensureBuiltinWorkerToolPolicies(bot.id, bot.kind).catch(() => undefined)
+    }
     const botToken = await this.ensureExecutorBotToken(bot.id, deviceId, engine)
     const externalMcpServers: Array<{ slug: string; relayPath: string }> = []
     if (bot.permissionProfile.canAccessMcpRelay) {
@@ -5499,13 +5622,32 @@ export class Hub {
       persistedDeclared: bot.declaredCapabilities,
       botKind: bot.kind,
     }).tools
-    const systemContract = [
-      `你是 AnywhereAI 受控 Bot "${bot.name}" (bot_id=${bot.id}, kind=${bot.kind})，当前运行在隔离执行器 (${engine}) 中。`,
-      bot.role ? `职责：${bot.role}` : '',
-      bot.instructions ? `附加说明：${bot.instructions.slice(0, 1500)}` : '',
-      `[原生工具优先] 优先使用当前执行器原生能力完成文件读写、命令执行、联网检索等操作；跨设备/跨会话协作、工单派发与验收通过 anywhere MCP 完成，长期记忆与受控文档通过 anywhere-memory MCP (memory_read/memory_write/doc_list/doc_read/doc_write) 完成。`,
-      `协作铁律：派发实质执行任务前先 todo_add 再传 todo_id 调 agent_send；严禁直接把待办标为完成（必须完工后调用 review_request 发验收卡，未完工禁提前发卡）；已有未结卡必须传原 card="acc_xxx" 原地更新、严禁另开新卡；刚派单/处理中严禁向原卡发「收到/已派发/处理中」纯进度回复（会误翻成「已回复」）；无实质内容需回复用户时仅输出 [NO_REPLY]。`,
-    ].filter(Boolean).join('\n')
+    let systemContract: string
+    if (bot.kind === 'monitor') {
+      const customRule = await loadActiveBuiltinBotPrompt(this.db, 'monitor').catch(() => '')
+      systemContract = [
+        `你是 AnywhereAI 信息源整理后台 Bot "${bot.name}" (bot_id=${bot.id}, kind=monitor)，运行在只读隔离执行器 (${engine}) 中。`,
+        `职责：按信息源窗口提取有价值的待办、笔记补丁或任务候选；严禁向用户提问或执行本地命令。`,
+        `[MCP 优先与只读边界] 必须通过 anywhere-memory MCP (doc_list/doc_read/memory_read) 读取文档库上下文，必须通过 anywhere MCP (source_window_get/candidate_write/notify_anywhere 等) 读取窗口并提交候选；严禁修改本地或文档库文件，严禁调用终端命令。`,
+        customRule ? `用户附加规则：\n${customRule.slice(0, 1500)}` : '',
+      ].filter(Boolean).join('\n')
+    } else if (bot.kind === 'reporter') {
+      const customRule = await loadActiveBuiltinBotPrompt(this.db, 'reporter').catch(() => '')
+      systemContract = [
+        `你是 AnywhereAI 定期简报与日报后台 Bot "${bot.name}" (bot_id=${bot.id}, kind=reporter)，运行在隔离执行器 (${engine}) 中。`,
+        `职责：汇总每日/每周/每月对话进展与待办，通过受控文档接口沉淀日记/周报/月报并完成交付；严禁向用户提问或执行本地命令。`,
+        `[MCP 文档读写边界] 必须通过 anywhere-memory MCP (doc_list/doc_read/doc_write/memory_read/memory_write) 读取上下文并将报告写入受控目录（journal/** 与自身记忆目录），写完后必须调用 anywhere MCP 的 report_deliver 结束任务；严禁写入本地临时路径代替文档库，严禁调用终端命令。`,
+        customRule ? `用户附加规则：\n${customRule.slice(0, 1500)}` : '',
+      ].filter(Boolean).join('\n')
+    } else {
+      systemContract = [
+        `你是 AnywhereAI 受控 Bot "${bot.name}" (bot_id=${bot.id}, kind=${bot.kind})，当前运行在隔离执行器 (${engine}) 中。`,
+        bot.role ? `职责：${bot.role}` : '',
+        bot.instructions ? `附加说明：${bot.instructions.slice(0, 1500)}` : '',
+        `[原生工具优先] 优先使用当前执行器原生能力完成文件读写、命令执行、联网检索等操作；跨设备/跨会话协作、工单派发与验收通过 anywhere MCP 完成，长期记忆与受控文档通过 anywhere-memory MCP (memory_read/memory_write/doc_list/doc_read/doc_write) 完成。`,
+        `协作铁律：派发实质执行任务前先 todo_add 再传 todo_id 调 agent_send；严禁直接把待办标为完成（必须完工后调用 review_request 发验收卡，未完工禁提前发卡）；已有未结卡必须传原 card="acc_xxx" 原地更新、严禁另开新卡；刚派单/处理中严禁向原卡发「收到/已派发/处理中」纯进度回复（会误翻成「已回复」）；无实质内容需回复用户时仅输出 [NO_REPLY]。`,
+      ].filter(Boolean).join('\n')
+    }
 
     return {
       botId: bot.id,
@@ -5866,18 +6008,20 @@ export class Hub {
       throw new ProtocolError('E_CONFLICT', 'the built-in chief cannot be deleted')
     }
     const monitorBot = await resolveMonitorBot(this.db, this, this.cfg)
+    const monitorBotKey = monitorBot?.botId ?? monitorBot?.agentId
     if (
       activeRegBot?.kind === 'monitor'
-      || params.agentId === monitorBot?.agentId
+      || params.agentId === monitorBotKey
       || (activeRegBot?.name ? isBuiltinMonitorBotName(activeRegBot.name) : false)
       || declMatches.some((m) => m.agent.kind === 'server-bot' && isBuiltinMonitorBotName(m.agent.name))
     ) {
       throw new ProtocolError('E_CONFLICT', 'the built-in monitor bot cannot be deleted')
     }
     const reporterBot = await resolveReporterBot(this.db, this, this.cfg)
+    const reporterBotKey = reporterBot?.botId ?? reporterBot?.agentId
     if (
       activeRegBot?.kind === 'reporter'
-      || params.agentId === reporterBot?.agentId
+      || params.agentId === reporterBotKey
       || (activeRegBot?.name ? isBuiltinReporterBotName(activeRegBot.name) : false)
       || declMatches.some((m) => m.agent.kind === 'server-bot' && isBuiltinReporterBotName(m.agent.name))
     ) {

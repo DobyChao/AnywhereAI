@@ -10,16 +10,26 @@
   .settings-subtabs .seg { display: flex; width: 100%; }
   .settings-subtabs .seg button { flex: 1 1 0; }
 }
-.settings-card { display: flex; flex-direction: column; gap: var(--s3); }
+.settings-card { display: flex; flex-direction: column; gap: var(--s3); min-width: 0; max-width: 100%; }
 /* every Card inside settings renders as a frameless group (Card component kept for structure / skeletons) */
 .settings .card { background: none; border: 0; border-radius: 0; box-shadow: none; }
 .settings .card.card-pad, .settings-card.card-pad { padding: 0; }
 .settings .card:has(> .list) { border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
 .settings .card > .list > li > .list-row { padding-left: 0; padding-right: 0; }
-.settings-hint { font-size: var(--fs-sm); color: var(--text-3); line-height: 1.45; }
+.settings-hint { font-size: var(--fs-sm); color: var(--text-3); line-height: 1.45; min-width: 0; max-width: 100%; overflow-wrap: anywhere; word-break: break-word; }
 .settings-lead { max-width: 56ch; }
-.settings-err, .settings-expired { font-size: var(--fs-sm); color: var(--danger); font-weight: 400; }
-.settings-err-detail { font-size: var(--fs-sm); color: var(--text-2); }
+.settings-err, .settings-expired { font-size: var(--fs-sm); color: var(--danger); font-weight: 400; min-width: 0; max-width: 100%; overflow-wrap: anywhere; word-break: break-word; }
+.settings-err-detail { font-size: var(--fs-sm); color: var(--text-2); min-width: 0; max-width: 100%; overflow-wrap: anywhere; word-break: break-word; }
+.settings-card > .stack,
+.onb-result,
+.wg-banner,
+.voice-error-box,
+.server-probe-alert {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
 .settings-group-title { margin: 0 0 var(--s2); }
 .settings-nav .settings-group-title { margin-left: var(--s3); }
 
@@ -2704,6 +2714,10 @@ button.settings-dev-head:hover { background: var(--surface-2); }
 .setup-modal-head .icon-btn:hover:not(:disabled) {
   background: var(--surface-3);
   color: var(--text);
+}
+.setup-modal-head .setup-modal-back {
+  flex: none;
+  padding: 0 10px 0 8px;
 }
 .setup-modal-body {
   flex: 1 1 auto;

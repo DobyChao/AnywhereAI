@@ -36,6 +36,7 @@ import { SourceSetup, KIND_ICONS } from './SourceSetup'
 import { SecretInput } from './SourceSetupModal'
 import { TargetEditor, mergeTargets } from './TargetEditor'
 import { ClawbotQrCard } from './ClawbotQrCard'
+import { OAuthReconnectBox } from './OAuthReconnectBox'
 import { splitSourceDisplay } from './sourceDisplay'
 import {
   buildFolderBridgeCommand,
@@ -50,6 +51,7 @@ import {
   isInboxSubject,
   isLegacyOAuthProvider,
   isMailSource,
+  oauthProviderForSource,
   secretUpdateLabelKey,
   supportsAllMode,
 } from './sourceGuidance'
@@ -441,6 +443,7 @@ function SourceDetails({
   useEffect(() => () => onDirtyChange?.(false), [onDirtyChange])
 
   const legacyOAuth = isLegacyOAuthProvider(source.provider)
+  const oauthProvider = oauthProviderForSource(source)
   const Icon = KIND_ICONS[source.kind] ?? MessageCircle
   const parts = splitSourceDisplay(source, t('sources.kind.' + source.kind), lang)
 
@@ -502,6 +505,21 @@ function SourceDetails({
       }
     })
   }, [])
+
+  const handleOAuthReconnected = async (payload: { accountLabel?: string }) => {
+    if (!valid()) return
+    setError('')
+    setConnTestResult(null)
+    toast(
+      t('sources.oauth.reconnected', {
+        account: payload.accountLabel || source.accountLabel || source.name,
+      }),
+      { tone: 'ok' },
+    )
+    await onChanged()
+    await loadCatalog().catch(() => {})
+    await loadEvents().catch(() => {})
+  }
 
   const syncNow = async () => {
     if (syncing || busy) return
@@ -832,9 +850,16 @@ function SourceDetails({
               }}
             />
           )}
-          {legacyOAuth && (
+          {oauthProvider ? (
+            <OAuthReconnectBox
+              provider={oauthProvider}
+              sourceId={source.id}
+              hasSecret={source.hasSecret}
+              onReconnected={handleOAuthReconnected}
+            />
+          ) : legacyOAuth ? (
             <p className="sources-calm-note">{t('sources.legacyOAuthNotice')}</p>
-          )}
+          ) : null}
           {supportsSecretUpdate && tab !== 'settings' && (
             <div className="sources-actions">
               <Button variant="secondary" className="sources-pill-cta" onClick={() => setTab('settings')}>
@@ -845,9 +870,18 @@ function SourceDetails({
         </div>
       )}
 
-      {source.state === 'error' && source.connectorMessage && (
-        <div className="sources-error" role="alert">
-          {source.connectorMessage}
+      {source.state === 'error' && (source.connectorMessage || source.errorCode) && (
+        <div className="sources-error sources-error-block" role="alert">
+          <div>{source.connectorMessage || t('sources.error', { code: source.errorCode || 'E_CONNECTOR_UNAVAILABLE' })}</div>
+          {oauthProvider && (
+            <OAuthReconnectBox
+              provider={oauthProvider}
+              sourceId={source.id}
+              hasSecret={source.hasSecret}
+              compact
+              onReconnected={handleOAuthReconnected}
+            />
+          )}
         </div>
       )}
 
@@ -1223,11 +1257,73 @@ function SourceDetails({
             </div>
           )}
 
-          {legacyOAuth && (
+          {oauthProvider ? (
+            <div className="sources-panel-card">
+              <div className="sources-panel-card-head">
+                <div className="sources-panel-card-title">
+                  <h3>{t('sources.connectionCurrent')}</h3>
+                  <span className={cx('sources-pill', 'is-' + placement)}>
+                    {t('sources.placement.' + placement)}
+                  </span>
+                </div>
+              </div>
+              <div className="sources-conn-grid">
+                <div className="sources-conn-cell">
+                  <span>{t('sources.oauth.methodLabel')}</span>
+                  <strong>
+                    {source.provider === 'feishu_oauth'
+                      ? (source.connectorConfig?.region === 'lark' ? 'Lark User OAuth' : 'Feishu User OAuth')
+                      : source.provider}
+                  </strong>
+                </div>
+                {source.provider === 'feishu_oauth' && (
+                  <div className="sources-conn-cell">
+                    <span>{t('sources.feishu.region')}</span>
+                    <strong>
+                      {source.connectorConfig?.region === 'lark'
+                        ? t('sources.feishu.regionGlobal')
+                        : t('sources.feishu.regionCn')}
+                    </strong>
+                  </div>
+                )}
+                {source.accountLabel && (
+                  <div className="sources-conn-cell">
+                    <span>{t('sources.oauth.accountLabel')}</span>
+                    <strong>{source.accountLabel}</strong>
+                  </div>
+                )}
+              </div>
+              <div className="sources-oauth-settings-actions">
+                <OAuthReconnectBox
+                  provider={oauthProvider}
+                  sourceId={source.id}
+                  hasSecret={source.hasSecret}
+                  onReconnected={handleOAuthReconnected}
+                />
+                <Button
+                  variant="secondary"
+                  className="sources-pill-cta"
+                  disabled={testingConn || busy}
+                  onClick={() => void testSavedConnection()}
+                >
+                  {testingConn ? t('sources.simple.testingBtn') : t('sources.simple.testBtn')}
+                </Button>
+              </div>
+              {connTestResult && (
+                <div
+                  className={cx('sources-test-banner', connTestResult.ok ? 'is-ok' : 'is-err')}
+                  role="status"
+                >
+                  {connTestResult.ok && <CheckCircle2 size={16} />}
+                  <span>{connTestResult.message}</span>
+                </div>
+              )}
+            </div>
+          ) : legacyOAuth ? (
             <div className="sources-panel-card">
               <p className="sources-warn-note" style={{ margin: 0 }}>{t('sources.legacyOAuthNotice')}</p>
             </div>
-          )}
+          ) : null}
 
           {placement === 'local_device' && (
             <div className="sources-panel-card">

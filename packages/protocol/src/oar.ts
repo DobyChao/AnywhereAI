@@ -89,28 +89,77 @@ export interface AppRequestDetails {
   questions?: AppQuestion[]
 }
 
-function optionsFromSchema(schema: unknown): { key: string; options: { id: string; label: string }[] } | null {
-  if (!isRec(schema) || !isRec(schema.properties)) return null
-  const entries = Object.entries(schema.properties)
-  if (entries.length !== 1) return null
-  const [key, prop] = entries[0] as [string, unknown]
-  if (!isRec(prop)) return null
-  if (Array.isArray(prop.enum)) {
-    const names = Array.isArray(prop.enumNames) ? prop.enumNames : []
-    return { key, options: prop.enum.filter((x): x is string => typeof x === 'string').map((x, i) => ({ id: x, label: typeof names[i] === 'string' ? names[i] : x })) }
-  }
-  const alts = Array.isArray(prop.oneOf) ? prop.oneOf : Array.isArray(prop.anyOf) ? prop.anyOf : null
+function choicesFromSchemaNode(node: unknown): { id: string; label: string; hint?: string }[] {
+  if (!isRec(node)) return []
+  const alts = Array.isArray(node.oneOf) ? node.oneOf : Array.isArray(node.anyOf) ? node.anyOf : null
   if (alts) {
-    const opts = recs(alts).filter((a) => typeof a.const === 'string').map((a) => ({ id: a.const as string, label: str(a.title) ?? (a.const as string) }))
-    if (opts.length) return { key, options: opts }
+    const opts = recs(alts).flatMap((a) => {
+      const v = a.const !== undefined ? a.const : (Array.isArray(a.enum) && a.enum.length === 1 ? a.enum[0] : undefined)
+      if (typeof v !== 'string' && typeof v !== 'number' && typeof v !== 'boolean') return []
+      const id = String(v)
+      const label = str(a.title) ?? id
+      const hint = str(a.description)
+      return [compact({ id, label, hint: hint && hint !== label ? hint : undefined })]
+    })
+    if (opts.length) return opts
   }
-  return null
+  if (Array.isArray(node.enum)) {
+    const names = Array.isArray(node.enumNames) ? node.enumNames : []
+    return node.enum
+      .filter((x): x is string | number | boolean => typeof x === 'string' || typeof x === 'number' || typeof x === 'boolean')
+      .map((x, i) => ({ id: String(x), label: typeof names[i] === 'string' && names[i].trim() ? names[i] : String(x) }))
+  }
+  return []
 }
 
 function elicitationQuestion(message: string | undefined, schema: unknown): AppQuestion[] {
-  const fromSchema = optionsFromSchema(schema)
-  const q: AppQuestion = { id: fromSchema?.key ?? 'q1', text: message ?? '', options: fromSchema?.options ?? [], ...(schema !== undefined && schema !== null ? { schema: jsonSafe(schema) } : {}) }
-  return [q]
+  if (!isRec(schema) || !isRec(schema.properties) || Object.keys(schema.properties).length === 0) {
+    const q: AppQuestion = { id: 'q1', text: message ?? '', options: [], ...(schema !== undefined && schema !== null ? { schema: jsonSafe(schema) } : {}) }
+    return [q]
+  }
+  const props = schema.properties
+  const required = new Set(Array.isArray(schema.required) ? schema.required.filter((x): x is string => typeof x === 'string') : [])
+  const parsed = Object.entries(props).map(([key, raw]) => {
+    const prop = isRec(raw) ? raw : {}
+    const multi = prop.type === 'array'
+    const options = multi ? choicesFromSchemaNode(prop.items) : choicesFromSchemaNode(prop)
+    return { key, prop, multi, options }
+  })
+  const companion = new Map<string, string>()
+  const consumed = new Set<string>()
+  for (const p of parsed) {
+    if (p.options.length === 0) continue
+    const otherKey = `${p.key}_other`
+    const od = props[otherKey]
+    if (
+      Object.prototype.hasOwnProperty.call(props, otherKey)
+      && !required.has(otherKey)
+      && isRec(od)
+      && (od.type === undefined || od.type === 'string')
+      && !Array.isArray(od.enum) && !Array.isArray(od.oneOf) && !Array.isArray(od.anyOf) && !isRec(od.items)
+    ) {
+      companion.set(p.key, otherKey)
+      consumed.add(otherKey)
+    }
+  }
+  const kept = parsed.filter((p) => !consumed.has(p.key)).slice(0, 50)
+  return kept.map((p, idx): AppQuestion => {
+    const desc = str(p.prop.description)
+    const title = str(p.prop.title)
+    const fallbackText = kept.length === 1 && message ? message : p.key
+    const text = desc ?? title ?? fallbackText
+    const header = title && desc && title !== desc ? title : undefined
+    const allowOther = companion.has(p.key) ? true : p.options.length === 0 ? true : undefined
+    return compact({
+      id: p.key,
+      text,
+      header,
+      options: p.options,
+      multi: p.multi ? true : undefined,
+      allowOther,
+      schema: idx === 0 ? jsonSafe(schema) : undefined,
+    })
+  })
 }
 
 /**
@@ -166,7 +215,7 @@ export function describeAppRequest(type: string, native: unknown): AppRequestDet
     }
     case 'elicitation': { const r = isRec(b.request) ? b.request : {}; return { questions: elicitationQuestion(str(r.message), r.requested_schema ?? r.requestedSchema) } }
     case 'mcpServer/elicitation/request':
-    case 'elicitation/create': return { questions: elicitationQuestion(str(b.message), b.requestedSchema) }
+    case 'elicitation/create': return compact({ callId: str(b.toolCallId), questions: elicitationQuestion(str(b.message), b.requestedSchema) })
     default: return {}
   }
 }

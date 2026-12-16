@@ -74,21 +74,30 @@ export async function listBotExecutors(botId: string): Promise<BotExecutorsRespo
 
 export async function switchBotExecutor(
   botId: string,
-  req: {
-    executionMode: BotExecutionMode
-    executorKind: BotExecutorKind
-    targetDeviceId?: string | null
-    targetAgentId?: string | null
-    force?: boolean
-    reason?: string
-    gracefulHandoff?: boolean
-    handoffTimeoutMs?: number
-    notifyNewExecutor?: boolean
-    permissionMode?: BotPermissionMode
-    permissionModeId?: string | null
-  },
+  req:
+    | {
+        followChiefConfig: true
+        reason?: string
+      }
+    | {
+        executionMode: BotExecutionMode
+        executorKind: BotExecutorKind
+        targetDeviceId?: string | null
+        targetAgentId?: string | null
+        force?: boolean
+        reason?: string
+        gracefulHandoff?: boolean
+        handoffTimeoutMs?: number
+        notifyNewExecutor?: boolean
+        permissionMode?: BotPermissionMode
+        permissionModeId?: string | null
+      },
 ): Promise<BotSwitchResultView> {
   return hubClient.post(`/api/v1/bots/${encodeURIComponent(botId)}/switch-mode`, req, { timeoutMs: 60_000 })
+}
+
+export async function resetBotToFollowChief(botId: string, reason = 'ui_reset_follow_chief'): Promise<BotSwitchResultView> {
+  return switchBotExecutor(botId, { followChiefConfig: true, reason })
 }
 
 export async function fallbackBotToDefault(botId: string, reason?: string): Promise<BotSwitchResultView> {

@@ -10,6 +10,8 @@
 import { CHIEF_BOT_ID } from '@anywhereai/docs'
 import {
   ProtocolError,
+  isBuiltinMonitorBotName,
+  isBuiltinReporterBotName,
   isExternalBotRoleAllowed,
   nativeModeForTier,
   resolveTierForNativeMode,
@@ -165,15 +167,109 @@ export async function executeBotModeSwitch(
     throw new ProtocolError('E_UNSUPPORTED_METHOD', 'bot registry is not initialized')
   }
 
-  let bot = await registry.getBot(botId)
+  let bot = await registry.resolveBotIdOrAlias(botId)
   if (!bot && botId === CHIEF_BOT_ID) {
     bot = await registry.ensureChiefRow()
   }
   if (!bot || bot.status === 'deleted') {
     throw new ProtocolError('E_NOT_FOUND', 'bot not found in server registry', { botId })
   }
+  const isBackgroundWorkerBot = bot.kind === 'monitor' || bot.kind === 'reporter'
 
-  const targetMode = req.executionMode
+  // Fast path: built-in system worker bots (`monitor` / `reporter`) resetting back to dynamically follow Chief.
+  if (req.followChiefConfig === true) {
+    if (!isBackgroundWorkerBot) {
+      throw new ProtocolError('E_VALIDATION', 'followChiefConfig is only supported for built-in system worker bots', { botId: bot.id, kind: bot.kind })
+    }
+    const prevTokenRow = (await hub.db.query<{ active_executor_token_id: string | null }>(
+      `SELECT active_executor_token_id FROM bots WHERE id = $1`,
+      [bot.id],
+    ).catch(() => ({ rows: [] as Array<{ active_executor_token_id: string | null }> }))).rows[0]
+    const prevTokenId = prevTokenRow?.active_executor_token_id ?? undefined
+    const switchId = newId('sw')
+    const now = Date.now()
+    const wasBreakerOpen = bot.runtimeHealth === 'circuit_open' || bot.circuitBreaker?.open === true
+    await hub.db.query(
+      `UPDATE bots
+          SET follow_chief_config = TRUE,
+              model = NULL,
+              effort = NULL,
+              runtime_health = 'healthy',
+              circuit_breaker = NULL,
+              legacy_mirror_source = 'server_api',
+              version = version + 1,
+              updated_at = $2
+        WHERE id = $1`,
+      [bot.id, now],
+    )
+    if (prevTokenId) {
+      await hub.revokeExecutorBotToken(bot.id, 'follow_chief_reset', { expectedTokenId: prevTokenId }).catch(() => undefined)
+    } else {
+      hub.clearHydratedBotSessionsForBot(bot.id)
+    }
+    await registry.ensureBuiltinWorkerToolPolicies(bot.id, bot.kind as 'monitor' | 'reporter').catch(() => undefined)
+    if (bot.kind === 'reporter') {
+      await registry.retireActiveReportWorkerSessions().catch(() => undefined)
+    }
+    const updatedBot = (await registry.getBot(bot.id))!
+    if (wasBreakerOpen) {
+      hub.fanout.publishGlobal({
+        type: 'bot_circuit_breaker',
+        botId: bot.id,
+        open: false,
+        reason: 'reset to follow Chief configuration',
+        at: now,
+      })
+    }
+    hub.fanout.publishGlobal({
+      type: 'bot_registry_updated',
+      botId: bot.id,
+      executionMode: updatedBot.executionMode,
+      executorKind: updatedBot.executorKind,
+      ...(updatedBot.executorEngine ? { executorEngine: updatedBot.executorEngine } : {}),
+      hostDeviceId: updatedBot.hostDeviceId ?? null,
+      at: now,
+    })
+    const parity = updatedBot.capabilityReport ?? evaluateCapabilityParity({
+      botKind: updatedBot.kind,
+      executionMode: updatedBot.executionMode,
+      executorKind: updatedBot.executorKind,
+      declared: resolveExecutorCapabilities({
+        executionMode: updatedBot.executionMode,
+        executorKind: updatedBot.executorKind,
+        botKind: updatedBot.kind,
+        targetAgentId: updatedBot.hostAgentId ?? updatedBot.id,
+        overrides: updatedBot.declaredCapabilities,
+      }),
+      allowedTools: updatedBot.permissionProfile.allowedTools,
+      vaultWriteScope: updatedBot.permissionProfile.vaultWriteScope,
+      now,
+    })
+    return {
+      bot: updatedBot,
+      switchId,
+      sessionRebound: false,
+      sessionId: null,
+      preserved: {
+        lastSeq: 0,
+        turnCount: 0,
+        queueCount: 0,
+        openAcceptancesCount: 0,
+        pendingWakesCount: 0,
+        memoryPath: updatedBot.memoryPath,
+      },
+      queueReplayed: 0,
+      queuePendingOffline: 0,
+      capabilityParity: parity,
+      handoff: {
+        mode: 'skipped',
+        outgoingSummaryCaptured: false,
+        wakeEnqueued: false,
+      },
+    }
+  }
+
+  const targetMode = req.executionMode!
   let targetDeviceId: string | null = req.targetDeviceId !== undefined ? req.targetDeviceId : null
 
   if (req.targetDeviceId === undefined && req.executorKind !== 'external-mcp') {
@@ -397,6 +493,12 @@ export async function executeBotModeSwitch(
     : (prevDevRow?.name ?? prevDeviceId ?? (prevMode === 'server' ? 'Server' : 'Local'))
 
   const sameRuntime = prevDeviceId === targetDeviceId && prevExecutorKind === targetExecutorKind && prevAgentId === targetAgentId
+  const wasBreakerOpen = bot.runtimeHealth === 'circuit_open' || bot.circuitBreaker?.open === true
+  const prevTokenRow = (await hub.db.query<{ active_executor_token_id: string | null }>(
+    `SELECT active_executor_token_id FROM bots WHERE id = $1`,
+    [bot.id],
+  ).catch(() => ({ rows: [] as Array<{ active_executor_token_id: string | null }> }))).rows[0]
+  const prevActiveTokenId = prevTokenRow?.active_executor_token_id ?? undefined
   const engineChanged = prevEngine !== targetExecutorEngine
   const fromLabel = `${prevDeviceName} · ${prevEngine}`
   const toLabel = `${targetDeviceName} · ${targetExecutorEngine}`
@@ -460,7 +562,7 @@ export async function executeBotModeSwitch(
     effectiveBotPermission = bot.permissionMode ?? 'full'
     effectiveBotModeId = bot.permissionModeId ?? nativeModeForTier(targetPermEngine, effectiveBotPermission) ?? null
   }
-  if (!sess) {
+  if (!sess && !isBackgroundWorkerBot) {
     sess = await hub.store.createBotPrimarySession({
       botId: bot.id,
       agentId: targetAgentId,
@@ -478,15 +580,15 @@ export async function executeBotModeSwitch(
   }
 
   let sessionRebound = false
-  let preservedLastSeq = Number(sess.last_seq ?? 0)
-  let preservedTurnCount = Number(sess.turn_count ?? 0)
+  let preservedLastSeq = Number(sess?.last_seq ?? 0)
+  let preservedTurnCount = Number(sess?.turn_count ?? 0)
 
   // Platform Handoff Document: persist a structured Markdown handoff archive in Vault (`bots/<seg>/handoffs/...`)
   // BEFORE rebinding (commits with `session: 'bot-switch'` so `sessions.last_seq` stays untouched).
-  const handoffMode: BotSwitchHandoffMode = sameRuntime
+  const handoffMode: BotSwitchHandoffMode = sameRuntime || isBackgroundWorkerBot
     ? 'skipped'
     : (outgoingMemo ? 'graceful' : 'platform_snapshot')
-  const writtenHandoff = !sameRuntime
+  const writtenHandoff = !sameRuntime && !isBackgroundWorkerBot
     ? await writeSwitchHandoffDocument(hub, {
         bot,
         switchId,
@@ -559,6 +661,7 @@ export async function executeBotModeSwitch(
               host_device_id = $5,
               host_agent_id = $6,
               primary_session_id = COALESCE($7, primary_session_id),
+              follow_chief_config = FALSE,
               model = CASE WHEN $12::boolean THEN NULL ELSE model END,
               effort = CASE WHEN $12::boolean THEN NULL ELSE effort END,
               permission_mode = $13,
@@ -568,6 +671,7 @@ export async function executeBotModeSwitch(
               capability_report = $10::jsonb,
               runtime_health = 'healthy',
               circuit_breaker = NULL,
+              legacy_mirror_source = 'server_api',
               version = version + 1,
               updated_at = $11
         WHERE id = $1`,
@@ -625,11 +729,25 @@ export async function executeBotModeSwitch(
     )
   })
 
-  // Revoke any previous isolated executor token when moving away from the previous device/executor (Batch 1 Gate 1).
-  if (!sameRuntime) {
-    await hub.revokeExecutorBotToken(bot.id, 'executor_switched').catch(() => undefined)
-    if (prevExecutorKind === 'external-mcp' && targetExecutorKind !== 'external-mcp') {
+  // Revoke any previous isolated executor token when moving away from the previous device/executor or recovering
+  // from an open circuit breaker (Batch 1 Gate 1). Scoped to `prevActiveTokenId` so a concurrent delivery that
+  // already minted a fresh token for the newly committed executor is never clobbered.
+  if (!sameRuntime || wasBreakerOpen) {
+    if (prevActiveTokenId) {
+      await hub.revokeExecutorBotToken(bot.id, wasBreakerOpen && sameRuntime ? 'circuit_breaker_recovery' : 'executor_switched', {
+        expectedTokenId: prevActiveTokenId,
+      }).catch(() => undefined)
+    } else {
+      hub.clearHydratedBotSessionsForBot(bot.id)
+    }
+    if (!sameRuntime && prevExecutorKind === 'external-mcp' && targetExecutorKind !== 'external-mcp') {
       await hub.externalBots?.onSwitchedAway(bot.id, 'executor_switched').catch(() => undefined)
+    }
+  }
+  if (isBackgroundWorkerBot) {
+    await registry.ensureBuiltinWorkerToolPolicies(bot.id, bot.kind as 'monitor' | 'reporter').catch(() => undefined)
+    if (bot.kind === 'reporter') {
+      await registry.retireActiveReportWorkerSessions().catch(() => undefined)
     }
   }
 
@@ -644,7 +762,7 @@ export async function executeBotModeSwitch(
 
   let queueReplayed = 0
   let queuePendingOffline = 0
-  if (sess && targetDeviceId && targetExecutorKind !== 'external-mcp') {
+  if (sess && !isBackgroundWorkerBot && targetDeviceId && targetExecutorKind !== 'external-mcp') {
     if (hub.isOnline(targetDeviceId)) {
       await hub.ensureDeviceSession(sess.id, { forceOpen: true }).catch((err: unknown) => {
         hub.log.warn({ sessionId: sess.id, targetDeviceId, err: err instanceof Error ? err.message : String(err) }, 'ensureDeviceSession after mode switch deferred until first send')
@@ -684,7 +802,7 @@ export async function executeBotModeSwitch(
   // (skipped when preserved queue items are already replaying, since the first replayed item already carries the handoff).
   let wakeEnqueued = false
   let wakeId: number | undefined
-  if (!sameRuntime && req.notifyNewExecutor === true && preservedQueue.length === 0 && hub.wakes) {
+  if (!sameRuntime && !isBackgroundWorkerBot && req.notifyNewExecutor === true && preservedQueue.length === 0 && hub.wakes) {
     const enq = await hub.wakes.enqueueWithResult({
       kind: 'executor_handoff',
       priority: 82,
@@ -717,6 +835,10 @@ export async function executeBotModeSwitch(
 
   // Kick wake dispatcher so any wakes held while the previous executor was offline or circuit_open (plus takeover wake) resume immediately!
   hub.onBotExecutorRecovered?.(bot.id)
+  // Built-in system worker bots following Chief dynamically inherit Chief's new executor on next run.
+  if (bot.id === CHIEF_BOT_ID) {
+    await registry.notifyChiefFollowers({ revokeStaleTokens: !sameRuntime, retireReporterWorkers: true }).catch(() => undefined)
+  }
 
   const updatedBot = (await registry.getBot(bot.id))!
   const handoff: BotSwitchHandoffSummary = {
@@ -762,7 +884,7 @@ export async function executeBotFallbackToDefault(
   if (!registry) {
     throw new ProtocolError('E_UNSUPPORTED_METHOD', 'bot registry is not initialized')
   }
-  let bot = await registry.getBot(botId)
+  let bot = await registry.resolveBotIdOrAlias(botId)
   if (!bot && botId === CHIEF_BOT_ID) bot = await registry.ensureChiefRow()
   if (!bot || bot.status === 'deleted') {
     throw new ProtocolError('E_NOT_FOUND', 'bot not found in server registry', { botId })
@@ -779,6 +901,10 @@ export async function executeBotFallbackToDefault(
     targetAgentId = serverHost.agents.find((a) => a.kind === 'super')?.id ?? CHIEF_BOT_ID
   } else if (serverHost.agents.some((a) => a.id === bot.id)) {
     targetAgentId = bot.id
+  } else if (bot.kind === 'monitor') {
+    targetAgentId = serverHost.agents.find((a) => a.kind === 'server-bot' && isBuiltinMonitorBotName(a.name))?.id ?? bot.id
+  } else if (bot.kind === 'reporter') {
+    targetAgentId = serverHost.agents.find((a) => a.kind === 'server-bot' && isBuiltinReporterBotName(a.name))?.id ?? bot.id
   } else if (serverHost.online) {
     // Bot was originally created directly on a CLI executor without a DSH runtime object yet:
     // provision a matching runtime Bot on the server host transparently so fallback always succeeds!

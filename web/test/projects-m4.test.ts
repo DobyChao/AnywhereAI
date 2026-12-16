@@ -554,6 +554,40 @@ test('agentEvents classifies origin.source=project_bot as routed user prompt and
     deviceId: undefined,
     title: 'Fix race',
   })
+
+  // Regression: Antigravity lazy MCP `call_mcp_tool` wraps args in `{ ServerName, ToolName, Arguments }`
+  const agyWrappedFailedSend = receipts.parseProjectToolReceipt(
+    {
+      name: 'call_mcp_tool',
+      server: 'anywhere',
+      rawTool: 'agent_send',
+      kind: 'other',
+      input: JSON.stringify({
+        ServerName: 'anywhere',
+        ToolName: 'agent_send',
+        Arguments: {
+          session: 'new',
+          agent: 'dev_mac:antigravity',
+          device: 'dev_mac',
+          title: 'GitHub Issue 巡检',
+          cwd: '/Users/dev/AnywhereAI',
+        },
+      }),
+      output: JSON.stringify({ ok: false, code: 'E_UNAUTHENTICATED', message: 'Authentication required' }),
+    },
+    { isProjectBotSession: false, isAnywhereSession: true },
+  )
+  assert.deepEqual(agyWrappedFailedSend, {
+    kind: 'anywhere_send',
+    action: 'new',
+    sessionId: undefined,
+    agentRef: 'dev_mac:antigravity',
+    deviceId: 'dev_mac',
+    title: 'GitHub Issue 巡检',
+    projectId: undefined,
+    projectRef: undefined,
+    cwd: '/Users/dev/AnywhereAI',
+  })
 })
 
 test('zh and en i18n keys for projects.ts and live.ts are 1:1 symmetric and non-empty', async () => {

@@ -77,6 +77,8 @@ export interface OpenFile {
   tooLarge?: boolean
   truncated?: boolean
   line?: number
+  /** Monotonic counter bumped on explicit user refresh (`reloadFile`) so embedded assets invalidate caches. */
+  reloadVersion?: number
 }
 
 /** Stable identifier for an open/presented file (path alone in single-session Chat; device/attachment-qualified in multi-device views). */
@@ -660,6 +662,7 @@ export function useInspector(options: {
           pdfRange: prev?.pdfRange,
           tooLarge: false,
           truncated: cached ? cached.truncated : false,
+          reloadVersion: opts?.forceReload ? (prev?.reloadVersion ?? 0) + 1 : (prev?.reloadVersion ?? 0),
           ...(description ? { description } : prev?.description ? { description: prev.description } : {}),
           ...(line !== undefined ? { line } : {}),
         }

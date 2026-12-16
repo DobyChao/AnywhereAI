@@ -503,7 +503,7 @@ describe('Project Bot Wave 2: default project_code policy, scoped proactive tool
       assert.ok(dshTools.includes('agent_send'))
       assert.ok(dshTools.includes('review_request'))
 
-      // 2) Switch Project Bot registry entry to an ACP Antigravity executor (nativeSchedule=true, nativeMonitor=true, nativeReminder=false)
+      // 2) Switch Project Bot registry entry to an ACP Antigravity executor (even with legacy persisted nativeSchedule=true, nativeMonitor=true)
       await env.db.query(
         `UPDATE bots
             SET executor_kind = 'acp',
@@ -513,13 +513,13 @@ describe('Project Bot Wave 2: default project_code policy, scoped proactive tool
         [botAgentId],
       )
       const agyTools = (await mcpList(env, botTok)).map((t) => t.name)
-      assert.equal(agyTools.includes('schedule'), false, 'nativeSchedule=true must omit platform schedule tool')
-      assert.equal(agyTools.includes('watcher'), false, 'nativeMonitor=true must omit platform watcher tool')
-      assert.equal(agyTools.includes('reminder'), true, 'nativeReminder=false must retain platform reminder tool')
+      assert.equal(agyTools.includes('schedule'), true, 'Hub-persisted schedule must ALWAYS remain available to Antigravity Project Bot')
+      assert.equal(agyTools.includes('watcher'), true, 'Hub-persisted watcher must ALWAYS remain available to Antigravity Project Bot')
+      assert.equal(agyTools.includes('reminder'), true, 'Hub-persisted reminder must ALWAYS remain available to Antigravity Project Bot')
       assert.equal(agyTools.includes('agent_send'), true, 'control-plane tools must never be omitted')
       assert.equal(agyTools.includes('review_request'), true, 'control-plane tools must never be omitted')
 
-      // 3) Executor declaring nativeReminder=true via explicitNativeOverrides (B-R6) also omits platform reminder
+      // 3) Even explicitNativeOverrides.nativeReminder=true does not strip durable control-plane reminder/schedule/watcher
       await env.db.query(
         `UPDATE bots
             SET declared_capabilities = COALESCE(declared_capabilities, '{}'::jsonb) || '{"explicitNativeOverrides":{"nativeReminder":true}}'::jsonb
@@ -527,12 +527,12 @@ describe('Project Bot Wave 2: default project_code policy, scoped proactive tool
         [botAgentId],
       )
       const allNativeTools = (await mcpList(env, botTok)).map((t) => t.name)
-      assert.equal(allNativeTools.includes('reminder'), false, 'nativeReminder=true must omit platform reminder tool')
-      assert.equal(allNativeTools.includes('schedule'), false)
-      assert.equal(allNativeTools.includes('watcher'), false)
+      assert.equal(allNativeTools.includes('reminder'), true, 'durable reminder must never be omitted')
+      assert.equal(allNativeTools.includes('schedule'), true)
+      assert.equal(allNativeTools.includes('watcher'), true)
       assert.equal(allNativeTools.includes('project_board'), true)
 
-      // 4) Chief on Antigravity executor omits schedule & watcher while retaining chief_board & project_dispatch
+      // 4) Chief on Antigravity executor retains durable schedule, watcher & reminder alongside chief_board & project_dispatch
       await env.hub.botRegistry?.ensureChiefRow()
       await env.db.query(
         `UPDATE bots
@@ -542,8 +542,8 @@ describe('Project Bot Wave 2: default project_code policy, scoped proactive tool
           WHERE id = 'chief'`,
       )
       const chiefAgyTools = (await mcpList(env, chiefTok)).map((t) => t.name)
-      assert.equal(chiefAgyTools.includes('schedule'), false, 'Chief on nativeSchedule executor omits schedule')
-      assert.equal(chiefAgyTools.includes('watcher'), false, 'Chief on nativeMonitor executor omits watcher')
+      assert.equal(chiefAgyTools.includes('schedule'), true, 'Chief on Antigravity retains durable platform schedule')
+      assert.equal(chiefAgyTools.includes('watcher'), true, 'Chief on Antigravity retains durable platform watcher')
       assert.equal(chiefAgyTools.includes('reminder'), true)
       assert.equal(chiefAgyTools.includes('chief_board'), true)
       assert.equal(chiefAgyTools.includes('project_dispatch'), true)

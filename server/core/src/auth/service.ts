@@ -237,7 +237,12 @@ export class AuthService {
         }
       }
       await c.query(
-        `UPDATE device_tokens SET revoked_at=$2, revoked_reason='rotated' WHERE agent_scope=true AND agent_id=$1 AND revoked_at IS NULL`,
+        `UPDATE device_tokens SET revoked_at=$2, revoked_reason='rotated'
+          WHERE agent_scope=true
+            AND agent_id=$1
+            AND revoked_at IS NULL
+            AND id NOT IN (SELECT active_executor_token_id FROM bots WHERE id=$1 AND active_executor_token_id IS NOT NULL)
+            AND id NOT IN (SELECT mcp_token_id FROM bot_external_connectors WHERE bot_id=$1 AND mcp_token_id IS NOT NULL)`,
         [opts.agentId, t],
       )
       await c.query(
@@ -398,7 +403,11 @@ export class AuthService {
       }
       await c.query(
         `UPDATE device_tokens SET revoked_at=$3, revoked_reason='rotated'
-          WHERE agent_scope=true AND (agent_id=$1 OR project_id=$2) AND revoked_at IS NULL`,
+          WHERE agent_scope=true
+            AND (agent_id=$1 OR project_id=$2)
+            AND revoked_at IS NULL
+            AND id NOT IN (SELECT active_executor_token_id FROM bots WHERE (id=$1 OR project_id=$2) AND active_executor_token_id IS NOT NULL)
+            AND id NOT IN (SELECT mcp_token_id FROM bot_external_connectors WHERE bot_id=$1 AND mcp_token_id IS NOT NULL)`,
         [opts.agentId, opts.projectId, t],
       )
       await c.query(

@@ -774,7 +774,7 @@ export function BotSettingsModal({
               />
             </label>
 
-            {!isChief && !isProjectKeeper && (
+            {!isChief && !isProjectKeeper && !isWorker && (
               <div className="bot-settings-status-row">
                 <span className="bot-settings-label">{t('botSettings.field.status')}</span>
                 <Switch
@@ -785,7 +785,7 @@ export function BotSettingsModal({
               </div>
             )}
 
-            {!isChief && live && supervisorCandidates.length > 1 && (
+            {!isChief && !isWorker && live && supervisorCandidates.length > 1 && (
               <>
                 <button
                   type="button"

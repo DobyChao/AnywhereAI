@@ -170,9 +170,9 @@ button.list-row:hover, a.list-row:hover { background: var(--surface-2); }
 .sheet-head h3 { font-size: var(--fs-lg); font-weight: 500; letter-spacing: -.012em; color: var(--text); }
 .sheet-head .icon-btn { width: 30px; height: 30px; border-radius: var(--r-pill); color: var(--text-3); }
 .sheet-head .icon-btn:hover:not(:disabled) { background: var(--surface-2); color: var(--text); }
-.sheet-body { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 0 var(--modal-pad, 20px) var(--modal-pad, 20px); overscroll-behavior: contain; }
+.sheet-body { flex: 1 1 auto; min-height: 0; min-width: 0; overflow-y: auto; overflow-x: hidden; padding: 0 var(--modal-pad, 20px) var(--modal-pad, 20px); overscroll-behavior: contain; }
 .is-headless > .sheet-body { padding-top: var(--modal-pad, 20px); }
-.confirm-body { margin: 0 0 var(--s5); font-size: var(--fs-ui); line-height: 1.62; color: var(--text-2); }
+.confirm-body { margin: 0 0 var(--s5); font-size: var(--fs-ui); line-height: 1.62; color: var(--text-2); min-width: 0; max-width: 100%; overflow-wrap: anywhere; word-break: break-word; }
 .confirm-actions { display: flex; align-items: center; justify-content: flex-end; gap: var(--s2); }
 
 /* Lightweight borderless-first controls scoped inside modals & bottom sheets */
@@ -245,9 +245,10 @@ button.list-row:hover, a.list-row:hover { background: var(--surface-2); }
 .toast {
   pointer-events: none;
   display: inline-flex;
-  align-items: center;
+  align-items: flex-start;
   gap: var(--s2);
   max-width: 100%;
+  box-sizing: border-box;
   padding: 9px 14px;
   background: var(--text);
   color: var(--bg);
@@ -256,9 +257,11 @@ button.list-row:hover, a.list-row:hover { background: var(--surface-2); }
   animation: toast-drop-in var(--t-panel) var(--ease);
   font-size: var(--fs-sm);
   line-height: 1.35;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 :root[data-theme="dark"] .toast { background: var(--surface-float); color: var(--text); border: 1px solid var(--line-strong); }
-.toast .grow { min-width: 0; }
+.toast .grow { min-width: 0; max-width: 100%; overflow-wrap: anywhere; word-break: break-word; }
 .toast-count {
   flex: none;
   font-size: var(--fs-xs);

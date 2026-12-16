@@ -172,6 +172,22 @@ test('Bot Plan B two-tier bubble stays default-collapsed across working/streamin
       { t: 'turn.end', turn: 1, reason: 'done', at: t0 + 162100, seq: 9 },
     ])
 
+    // Regression: standalone executedOn receipt after completed turn 1, followed by new user turn whose
+    // wire turn.start uses turn=2 — ONLY the live turn below may render .is-running / 正在思考….
+    const receiptThenLiveTurnTx = foldEvents([
+      { t: 'user', id: 'u_login', text: '登录好了', at: t0, seq: 1 },
+      { t: 'turn.start', turn: 1, at: t0 + 100, seq: 2 },
+      { t: 'tool.start', callId: 'c_disp', name: 'agent_send', kind: 'other', at: t0 + 200, seq: 3 },
+      { t: 'tool.update', callId: 'c_disp', status: 'done', output: '{}', at: t0 + 500, seq: 4 },
+      { t: 'text.delta', id: 'a_login', text: '通道已恢复，已派 Mac 反重力巡检。', at: t0 + 1000, seq: 5 },
+      { t: 'text.end', id: 'a_login', at: t0 + 1200, seq: 6 },
+      { t: 'turn.end', turn: 1, reason: 'done', at: t0 + 15100, seq: 7 },
+      { t: 'message', id: 'receipt:antigravity', role: 'agent', text: '只读核查已完成（未修改任何文件）。', executedOn: { deviceId: 'dev_mac', summary: 'antigravity: done' }, at: t0 + 40000, seq: 8 },
+      { t: 'user', id: 'u_sched', text: '你怎么实现的定时任务，用你的工具吗', at: t0 + 60000, seq: 9 },
+      { t: 'turn.start', turn: 2, at: t0 + 60100, seq: 10 },
+      { t: 'thought.delta', id: 'th_sched', text: '检查定时任务实现…', at: t0 + 60500, seq: 11 },
+    ])
+
     const renderTx = (
       tx: ReturnType<typeof foldEvents>,
       opts: { chief: boolean; running: boolean; pending?: boolean; livePendingTurn?: number },
@@ -204,6 +220,7 @@ test('Bot Plan B two-tier bubble stays default-collapsed across working/streamin
       botStreaming: renderTx(streamingTx, { chief: true, running: true }),
       botStreamingWithPending: renderTx(streamingTx, { chief: true, running: true, livePendingTurn: 1 }),
       botDone: renderTx(doneTx, { chief: true, running: false }),
+      botReceiptThenLiveTurn: renderTx(receiptThenLiveTurnTx, { chief: true, running: true }),
       botPending: renderTx({ nodes: [], turns: {} } as never, { chief: true, running: false, pending: true }),
       botPendingEchoOnly: renderTx(echoOnlyTx, { chief: true, running: true, livePendingTurn: 1 }),
       agentPendingEchoOnly: renderTx(echoOnlyTx, { chief: false, running: true, livePendingTurn: 1 }),
@@ -249,6 +266,15 @@ test('Bot Plan B two-tier bubble stays default-collapsed across working/streamin
   assert.ok(out.botDone.includes('已工作 2 分 42 秒'), 'completed Bot drawer shows total worked duration inside bubble')
   assert.ok(out.botDone.includes('aria-expanded="false"') && !out.botDone.includes('data-bot-drawer-body=""'), 'completed Bot drawer stays collapsed by default')
   assert.ok(out.botDone.includes('class="cx-bot-body"') && out.botDone.includes('深圳到北京最低 ¥712'), 'completed Bot reply sits in Tier 2 white body')
+
+  // 3b) Regression: standalone executedOn receipt before a newly started turn (wire turn: 2 colliding with synthetic receipt slot)
+  // MUST NOT acquire a running TurnHeader / "正在思考…" — only the single live turn below is running!
+  const runningMatches = out.botReceiptThenLiveTurn.match(/cx-bot-turn[^"]*is-running/g) ?? []
+  assert.equal(runningMatches.length, 1, `expected exactly 1 running bot turn, got ${runningMatches.length}: ${runningMatches.join(', ')}`)
+  assert.ok(out.botReceiptThenLiveTurn.includes('只读核查已完成'), 'receipt body stays visible')
+  const receiptIdx = out.botReceiptThenLiveTurn.indexOf('只读核查已完成')
+  const runningIdx = out.botReceiptThenLiveTurn.indexOf('is-running')
+  assert.ok(receiptIdx >= 0 && runningIdx > receiptIdx, 'running bot turn header must appear ONLY below the earlier receipt, never on the receipt itself')
 
   // 4) Bot pending (before any live turn block arrives): optimistic waiting pill still renders Plan B bot drawer style
   assert.ok(out.botPending.includes('is-bot-pending is-bot-drawer-head') && out.botPending.includes('已工作 '), 'PendingWorkHeader renders Bot bubble drawer style')

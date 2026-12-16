@@ -103,9 +103,6 @@ function formatAdaptiveNativeToolNote(
   if (native?.nativeExec) nativeItems.push('终端命令执行')
   if (native?.nativeWeb) nativeItems.push('网页检索与抓取')
   if (native?.nativeBrowser) nativeItems.push('浏览器操作')
-  if (native?.nativeSchedule) nativeItems.push('定时任务')
-  if (native?.nativeMonitor) nativeItems.push('周期监控')
-  if (native?.nativeReminder) nativeItems.push('提醒')
 
   const mcpItems: string[] = ['会话检视与派活', '收件箱卡片与待办']
   if (diskless) mcpItems.push('Vault 记忆与文档（anywhere-memory）')
@@ -114,12 +111,14 @@ function formatAdaptiveNativeToolNote(
   if (allowedSet.has('reminder')) keptAdaptive.push('reminder')
   if (allowedSet.has('schedule')) keptAdaptive.push('schedule')
   if (allowedSet.has('watcher')) keptAdaptive.push('watcher')
-  if (keptAdaptive.length > 0) mcpItems.push(`平台补齐能力（${keptAdaptive.join(' / ')}）`)
+  if (keptAdaptive.length > 0) {
+    mcpItems.push(`持久化定时/监控/提醒（${keptAdaptive.join(' / ')}，入库可管、7×24 唤醒、重启不丢；严禁用执行器进程内自带的临时 schedule/cron 工具替代）`)
+  }
 
   const nativePart = nativeItems.length > 0
     ? `优先直接使用当前执行器原生工具：${nativeItems.join('、')}${omitted.length > 0 ? `（已自动省略重叠的平台 ${omitted.join(' / ')} 工具）` : ''}。`
     : '当前执行器未声明可复用的原生通用工具，请按授权列表使用平台工具。'
-  return `[原生工具优先] ${nativePart}以下平台专有与补齐能力请通过 anywhere${diskless ? ' / anywhere-memory' : ''} MCP 调用：${mcpItems.join('、')}。`
+  return `[原生工具优先] ${nativePart}以下平台专有与持久化控制面能力请通过 anywhere${diskless ? ' / anywhere-memory' : ''} MCP 调用：${mcpItems.join('、')}。`
 }
 
 function boundText(text: string, maxChars: number, marker: string): string {

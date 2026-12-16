@@ -435,6 +435,22 @@ export interface DispatchedSessionRef {
   title?: string
 }
 
+function unwrapMcpInputRecord(rawInObj: Record<string, unknown> | undefined): {
+  inObj: Record<string, unknown> | undefined
+  wrappedToolName?: string
+} {
+  if (!rawInObj) return { inObj: undefined }
+  const wrappedToolName =
+    nonEmptyStr(rawInObj.ToolName)
+    ?? nonEmptyStr(rawInObj.toolName)
+    ?? nonEmptyStr(rawInObj.tool_name)
+  const nested = recOf(rawInObj.Arguments) ?? (typeof rawInObj.Arguments === 'string' ? parseJsonRecord(rawInObj.Arguments) : undefined)
+  if (nested && (wrappedToolName || nonEmptyStr(rawInObj.ServerName) || nonEmptyStr(rawInObj.serverName))) {
+    return { inObj: nested, ...(wrappedToolName ? { wrappedToolName } : {}) }
+  }
+  return { inObj: rawInObj, ...(wrappedToolName ? { wrappedToolName } : {}) }
+}
+
 /**
  * Inspect `agent_send` / `session_open` / `dispatch` tool calls & JSON outputs to find the
  * child Work Agent `sessionId` (along with optional `agentName` & `title`) for 1-click navigation.
@@ -444,11 +460,13 @@ export function extractDispatchedSessionRef(
   input: unknown,
   output: unknown,
 ): DispatchedSessionRef | null {
+  const rawInObj = parseJsonRecord(input)
+  const { inObj, wrappedToolName } = unwrapMcpInputRecord(rawInObj)
   const cleanName = typeof toolName === 'string' ? toolName.trim() : ''
-  if (!cleanName || !DISPATCH_TOOL_RE.test(cleanName)) return null
+  const effectiveName = wrappedToolName && (!cleanName || !DISPATCH_TOOL_RE.test(cleanName)) ? wrappedToolName : cleanName
+  if (!effectiveName || !DISPATCH_TOOL_RE.test(effectiveName)) return null
 
   const outObj = parseJsonRecord(output)
-  const inObj = parseJsonRecord(input)
   const outNested = [outObj, recOf(outObj?.session), recOf(outObj?.data), recOf(outObj?.result)].filter(
     (r): r is Record<string, unknown> => Boolean(r),
   )
@@ -567,10 +585,12 @@ export function extractAcceptanceCall(
   input: unknown,
   output: unknown,
 ): AcceptanceCallInfo | null {
-  const cleanName = typeof toolName === 'string' ? toolName.trim() : ''
+  const rawInObj = parseJsonRecord(input)
+  const { inObj, wrappedToolName } = unwrapMcpInputRecord(rawInObj)
+  const rawName = typeof toolName === 'string' ? toolName.trim() : ''
+  const cleanName = wrappedToolName && (!rawName || !ACCEPTANCE_TOOL_RE.test(rawName)) ? wrappedToolName : rawName
   const isAccTool = Boolean(cleanName && ACCEPTANCE_TOOL_RE.test(cleanName))
   const outObj = parseJsonRecord(output)
-  const inObj = parseJsonRecord(input)
   const accRec = recOf(outObj?.acceptance) ?? recOf(outObj?.card)
   const outNested = [outObj, accRec, recOf(outObj?.data), recOf(outObj?.result)].filter(
     (r): r is Record<string, unknown> => Boolean(r),

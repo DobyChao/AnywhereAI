@@ -82,7 +82,18 @@ export async function previousWindowBrief(db: Db, win: Pick<WindowRow, 'id' | 's
  * then `source_windows.session_id` + `session_archived=false`. A leftover session from an earlier attempt of the same
  * window is archived first (best effort) so a retry never orphans it.
  */
-export async function openWindowSession(deps: WorkerSessionDeps, win: Pick<WindowRow, 'id'>, o: { agentId: string; deviceId: string }): Promise<string> {
+export async function openWindowSession(
+  deps: WorkerSessionDeps,
+  win: Pick<WindowRow, 'id'>,
+  o: {
+    agentId: string
+    deviceId: string
+    botId?: string | undefined
+    executorKind?: import('@anywhereai/protocol').BotExecutorKind | undefined
+    model?: string | undefined
+    effort?: string | undefined
+  },
+): Promise<string> {
   const row = (await deps.db.query<{ session_id: string | null; session_archived: boolean }>(
     `SELECT session_id, session_archived FROM source_windows WHERE id=$1`, [win.id])).rows[0]
   if (row === undefined) throw new ProtocolError('E_NOT_FOUND', 'window not found')
@@ -90,11 +101,22 @@ export async function openWindowSession(deps: WorkerSessionDeps, win: Pick<Windo
     const old = await archiveWindowSession(deps, win.id, { allowProcessing: true, expectedSessionId: row.session_id })
     if (!old.archived) deps.log.debug({ windowId: win.id, code: old.error, session: old.sessionId === undefined ? null : sessionRef(old.sessionId) }, 'previous window session could not be archived before retry; sweep retries')
   }
-  // `worker:true` is the hub contract for an extra, isolated bot conversation (contract §A). The intersection keeps
-  // core compiling against a hub whose `OpenSessionInput` has not grown the optional field yet.
+  const isDsh = !o.executorKind || o.executorKind === 'dsh-builtin'
+  const cleanModel = o.model && o.model !== 'dsh-default' ? o.model : undefined
+  // `worker:true` is the hub contract for an extra, isolated bot conversation (contract §A).
   const params: Parameters<Hub['openSession']>[0] & { worker: true } = {
-    deviceId: o.deviceId, agentId: o.agentId, mode: 'new', engineRef: o.agentId, worker: true,
-    permissionMode: 'read', writes: false, startedBy: 'chief', title: windowTitle(win.id),
+    deviceId: o.deviceId,
+    agentId: o.agentId,
+    mode: 'new',
+    ...(isDsh ? { engineRef: o.agentId } : {}),
+    ...(o.botId ? { botId: o.botId } : {}),
+    ...(cleanModel ? { model: cleanModel } : {}),
+    ...(o.effort ? { effort: o.effort } : {}),
+    worker: true,
+    permissionMode: 'read',
+    writes: false,
+    startedBy: 'chief',
+    title: windowTitle(win.id),
   }
   const opened = await deps.hub.openSession(params)
   const sessionId = opened.session.id
