@@ -7,6 +7,7 @@ const os = require('node:os')
 const path = require('node:path')
 const Module = require('node:module')
 const { EventEmitter } = require('node:events')
+const { Readable } = require('node:stream')
 
 const mainShell = require('../src/main.cjs')
 
@@ -686,4 +687,164 @@ test('main-shell: startDesktopShell boots cleanly on fresh install without prefe
   const enMenu = await bootWithPrefs({ prefsContent: JSON.stringify({ lang: 'en' }), preferredLanguages: ['zh-CN'] })
   assert.ok(Array.isArray(enMenu), 'expected application menu template when preferences.json exists')
   assert.ok(enMenu.some((m) => m.label === 'File'), `expected en File menu when prefs lang=en, got ${JSON.stringify(enMenu.map((m) => m.label))}`)
+})
+
+// Regression: updater downloads used Node's global fetch, which ignores the OS
+// system proxy. Electron's net.request honours the OS system proxy / PAC / WPAD
+// while surfacing 3xx redirects via the 'redirect' event (unlike net.fetch with
+// redirect:'manual', which throws 'Redirect was cancelled' in Electron 44).
+test('main-shell: createSystemProxyFetch routes via net.request with manual 302 redirects, streaming, abort, and fallbacks', async () => {
+  assert.equal(typeof mainShell.createSystemProxyFetch, 'function')
+
+  const calls = []
+  const fakeNet = {
+    request(opts) {
+      calls.push(opts)
+      const req = new EventEmitter()
+      req.aborted = false
+      req.followed = false
+      req.abort = () => {
+        req.aborted = true
+        // Simulate Chromium emitting a cancellation error + close after aborting a manual redirect.
+        queueMicrotask(() => {
+          req.emit('error', new Error('Redirect was cancelled'))
+          req.emit('close')
+        })
+      }
+      req.followRedirect = () => { req.followed = true }
+      req.end = () => {
+        // Mirror Electron 44 ClientRequest (Writable): 'finish' + 'close' fire on request-body end BEFORE response/redirect.
+        queueMicrotask(() => {
+          req.emit('finish')
+          req.emit('close')
+        })
+        queueMicrotask(() => {
+          if (opts.url.endsWith('/release.zip')) {
+            req.emit('redirect', 302, 'GET', 'https://release-assets.githubusercontent.com/anywhereai.zip', {
+              location: ['https://release-assets.githubusercontent.com/anywhereai.zip'],
+            })
+            return
+          }
+          if (opts.url.endsWith('/empty')) {
+            const res = new EventEmitter()
+            res.statusCode = 204
+            res.statusMessage = 'No Content'
+            res.headers = {}
+            req.emit('response', res)
+            return
+          }
+          if (opts.url.endsWith('/drop')) {
+            const res = new EventEmitter()
+            res.statusCode = 200
+            res.statusMessage = 'OK'
+            res.headers = { 'content-length': '100' }
+            req.emit('response', res)
+            queueMicrotask(() => {
+              res.emit('data', Buffer.from('partial'))
+              res.emit('aborted')
+            })
+            return
+          }
+          if (opts.url.endsWith('/slow')) {
+            const res = new EventEmitter()
+            res.statusCode = 200
+            res.statusMessage = 'OK'
+            res.headers = {}
+            req.emit('response', res)
+            queueMicrotask(() => res.emit('data', Buffer.from('chunk-1')))
+            return
+          }
+          const res = new EventEmitter()
+          res.statusCode = 200
+          res.statusMessage = 'OK'
+          res.headers = { 'content-length': '11', 'content-type': 'application/octet-stream' }
+          req.emit('response', res)
+          queueMicrotask(() => {
+            res.emit('data', Buffer.from('hello '))
+            res.emit('data', Buffer.from('world'))
+            res.emit('end')
+          })
+        })
+      }
+      return req
+    },
+  }
+
+  let ready = true
+  const fallbackCalls = []
+  const fallback = async (input, init) => {
+    fallbackCalls.push([input, init])
+    return new Response('fallback', { status: 200 })
+  }
+  const fetchImpl = mainShell.createSystemProxyFetch(fakeNet, fallback, { isReady: () => ready })
+
+  // 1. Manual 302 redirect returns 302 + Location header (never throws 'Redirect was cancelled').
+  const r302 = await fetchImpl('https://github.com/Fanzy27/AnywhereAI/releases/download/v0.1.6/release.zip', {
+    method: 'GET',
+    headers: { accept: 'application/octet-stream' },
+    redirect: 'manual',
+  })
+  assert.equal(r302.status, 302)
+  assert.equal(r302.ok, false)
+  assert.equal(r302.headers.get('location'), 'https://release-assets.githubusercontent.com/anywhereai.zip')
+  assert.equal(r302.body, null)
+  assert.equal(calls[0].method, 'GET')
+  assert.equal(calls[0].redirect, 'manual')
+  assert.equal(calls[0].credentials, 'omit', 'public update downloads must not attach session cookies')
+  assert.equal(calls[0].useSessionCookies, false)
+  assert.equal(calls[0].bypassCustomProtocolHandlers, true)
+  assert.equal(calls[0].headers.accept, 'application/octet-stream')
+
+  // 2. Final 200 OK response streams cleanly through Readable.fromWeb(res.body).
+  const r200 = await fetchImpl(r302.headers.get('location'), { method: 'GET', redirect: 'manual' })
+  assert.equal(r200.status, 200)
+  assert.equal(r200.ok, true)
+  assert.equal(r200.headers.get('content-length'), '11')
+  assert.equal(typeof r200.body.getReader, 'function')
+  const chunks = []
+  for await (const chunk of Readable.fromWeb(r200.body)) chunks.push(Buffer.from(chunk))
+  assert.equal(Buffer.concat(chunks).toString('utf8'), 'hello world')
+
+  // 3. Null-body status (204) constructs a valid Response cleanly.
+  const r204 = await fetchImpl('https://example.com/empty', { method: 'GET', redirect: 'manual' })
+  assert.equal(r204.status, 204)
+  assert.equal(r204.body, null)
+
+  // 4. Mid-stream network drop fails the stream instead of silently truncating.
+  const rDrop = await fetchImpl('https://example.com/drop', { method: 'GET', redirect: 'manual' })
+  await assert.rejects(async () => {
+    for await (const _chunk of Readable.fromWeb(rDrop.body)) { /* consume */ }
+  }, /aborted/i)
+
+  // 5. AbortSignal pre-aborted & mid-stream abort reject/fail cleanly.
+  const preAborted = new AbortController()
+  preAborted.abort(new Error('cancelled before start'))
+  await assert.rejects(
+    fetchImpl('https://example.com/final', { method: 'GET', redirect: 'manual', signal: preAborted.signal }),
+    /cancelled before start/,
+  )
+
+  const midCtl = new AbortController()
+  const rSlow = await fetchImpl('https://example.com/slow', { method: 'GET', redirect: 'manual', signal: midCtl.signal })
+  const reader = rSlow.body.getReader()
+  const first = await reader.read()
+  assert.equal(Buffer.from(first.value).toString('utf8'), 'chunk-1')
+  midCtl.abort(new Error('user stopped download'))
+  await assert.rejects(reader.read(), /user stopped download/)
+
+  // 6. Before app.isReady() -> falls back to fallbackFetch instead of crashing Electron net.
+  ready = false
+  const rFallback = await fetchImpl('https://example.com/early', { method: 'GET', redirect: 'manual' })
+  assert.equal(await rFallback.text(), 'fallback')
+  assert.equal(fallbackCalls.length, 1)
+
+  // 7. No net.request (tests / non-Electron hosts): fall back directly to fallbackFetch.
+  assert.equal(mainShell.createSystemProxyFetch(null, fallback), fallback)
+  assert.equal(mainShell.createSystemProxyFetch({}, fallback), fallback)
+  assert.equal(mainShell.createSystemProxyFetch({ fetch: async () => ({}) }, fallback), fallback)
+
+  // 8. Both updaters in the shell are wired with the proxy-aware fetch.
+  const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'main.cjs'), 'utf8')
+  assert.match(src, /const updaterFetch = createSystemProxyFetch\(net\b/)
+  assert.equal((src.match(/fetchImpl: updaterFetch/g) || []).length, 2, 'app updater and web hot updater both use updaterFetch')
 })
