@@ -1444,6 +1444,7 @@ export class SessionStore {
 
   async createBotPrimarySession(input: {
     botId: string
+    engineRef?: string | null
     agentId: string
     deviceId: string | null
     title: string
@@ -1465,8 +1466,8 @@ export class SessionStore {
     const row = (await this.db.query<SessionRow>(
       `INSERT INTO sessions(
          id, agent_id, device_id, title, title_source, state, started_by, writes, permission_mode, mode_id, plan_mode, privacy, kind,
-         worker, created_at, last_at, last_read_at, bot_id, execution_mode, executor_kind, rebound_at, rebound_switch_id
-       ) VALUES ($1,$2,$3,$4,'user','idle','you',$5,$6,$13,$14,'normal','normal',false,$7,$7,$7,$8,$9,$10,$11,$12)
+         worker, created_at, last_at, last_read_at, bot_id, execution_mode, executor_kind, rebound_at, rebound_switch_id, engine_ref
+       ) VALUES ($1,$2,$3,$4,'user','idle','you',$5,$6,$13,$14,'normal','normal',false,$7,$7,$7,$8,$9,$10,$11,$12,$15)
        RETURNING ${SESSION_COLS}`,
       [
         id,
@@ -1483,6 +1484,7 @@ export class SessionStore {
         input.switchId ?? null,
         modeId,
         planMode,
+        input.engineRef ?? null,
       ],
     )).rows[0]!
     this.emit('onMeta', rowToMeta(row))

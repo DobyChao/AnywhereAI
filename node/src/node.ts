@@ -5005,9 +5005,12 @@ export class DeviceNode {
               : (this.o.homeDir ? { ...process.env, HOME: this.o.homeDir } : process.env),
           })
         : (agentChanged ? undefined : existing?.botRuntime)
+      // An isolated executor's workspace and provider settings belong to that executor only.
+      const returningToDsh = agentChanged && existing?.botIsolationRequired && !nextBotRuntime
+        && (agent.kind === 'server-bot' || agent.kind === 'super')
       const candidateCwd = nextBotRuntime
         ? resolveBotWorkingDir(nextBotRuntime, p.cwd ?? existing?.meta.cwd)
-        : (p.cwd ?? existing?.meta.cwd ?? this.o.locations.workspace.path)
+        : (p.cwd ?? (returningToDsh ? undefined : existing?.meta.cwd) ?? this.o.locations.workspace.path)
       let cwd: string
       if (nextBotRuntime) {
         if (candidateCwd !== nextBotRuntime.workspaceDir) {
@@ -5062,6 +5065,12 @@ export class DeviceNode {
         createdAt: Date.now(), lastAt: Date.now(),
       }
       if (p.title !== undefined) { meta.title = p.title; meta.titleSource = p.title === '' ? 'default' : (isExternalAttach ? 'engine' : 'user') }
+      if (returningToDsh) {
+        delete meta.model
+        delete meta.effort
+        delete meta.modeId
+        delete meta.planMode
+      }
       if (p.model !== undefined) meta.model = p.model
       if (p.effort !== undefined) meta.effort = p.effort
       const reqModeId = cleanModeId(p.modeId)

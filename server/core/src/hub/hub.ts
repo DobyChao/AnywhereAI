@@ -5705,7 +5705,7 @@ export class Hub {
    * `core.node.update` before answering, but the hub must not depend on that to open the Bot's conversation: it knows the
    * exact declaration it just asked the device to mint. Revision-ordered (a later node revision replaces this row).
    */
-  private async rememberBotAgent(deviceId: string, agent: AgentDecl): Promise<void> {
+  async rememberBotAgent(deviceId: string, agent: AgentDecl): Promise<void> {
     const dev = await this.auth.getDevice(deviceId)
     const hello = dev?.node_hello as NodeHello | undefined
     if (!hello || hello.agents.some((a) => a.id === agent.id)) return
@@ -6031,11 +6031,13 @@ export class Hub {
       `SELECT id, name, node_hello FROM devices WHERE revoked_at IS NULL ORDER BY created_at, id`)).rows
     const devRowById = new Map(allDevices.map((d) => [d.id, d]))
     const seenIds = new Set<string>()
+    const aliases = new Map(regBots.filter(b => b.executorKind === 'dsh-builtin' && b.kind !== 'chief' && b.hostAgentId && b.hostAgentId !== b.id)
+      .map(b => [`${b.hostDeviceId}\u0000${b.hostAgentId}`, b.id]))
     for (const row of allDevices) {
       for (const agent of row.node_hello?.agents ?? []) {
         if (!isSingleSessionKind(agent.kind)) continue
         if (agent.kind === 'server-bot' && deletedBotIds.has(agent.id)) continue
-        const regId = agent.kind === 'super' ? 'chief' : agent.id
+        const regId = agent.kind === 'super' ? 'chief' : (aliases.get(`${row.id}\u0000${agent.id}`) ?? agent.id)
         if (seenIds.has(regId)) continue
         const reg = regById.get(regId)
         const regSid = reg?.primarySessionId && activeSessionIds.has(reg.primarySessionId) ? reg.primarySessionId : undefined
@@ -6082,6 +6084,7 @@ export class Hub {
           agent: {
             ...agent,
             ...(reg ? {
+              id: agent.kind === 'server-bot' ? regId : agent.id,
               name: reg.name,
               ...(reg.role !== null && reg.role !== undefined ? { role: reg.role } : {}),
               engine: effEngine,
