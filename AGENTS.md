@@ -10,8 +10,8 @@
 
 ## 1. 状态行（每次提交前更新）
 
-- **最后更新**：2026-12-05
-- **阶段**：完成开源治理与社区协作规范落地（双语 `CONTRIBUTING`、`SECURITY.md`、`CODE_OF_CONDUCT.md`、`.github/CODEOWNERS`、PR/Issue 模板、PR 自动 CI 门禁与 Dependabot 配置），全仓构建、类型检查与隐私复扫全部通过，正式发布至公开仓库。
+- **最后更新**：2026-12-16
+- **阶段**：ZCode CLI 纯附件发送修复，未部署。
 - **一句话**：功能见 `README.md`；架构与决策见 `docs/backend/architecture.md`；开发联调与发布规范见 `docs/DEV_TESTING_WORKFLOW.md`。
 
 ## 2. 仓库结构
@@ -35,6 +35,7 @@
 ### 3.1 后端
 | 项 | 状态 | 说明 / 验证 |
 |---|---|---|
+| ZCode CLI 纯附件消息 | 🟡 | Node 专项 8/8，真实 CLI 配合本地模拟模型收到附件并完成续聊。尚未做账号联调。 |
 | 协议包 | ✅ | 256 测试（含 MCP 契约 `mcp.test.ts`、斜杠命令与模式 `commands.test.ts`、项目机制 `project.test.ts`、`defaultModeId`/`configDocPath`、Antigravity `turbo` 模式及平台默认权限 `DEFAULT_SESSION_PERMISSION_TIER = 'full'`） |
 | 文档共享包 | ✅ | 合并新增 5 套回归测试（`qa-vault-gate`/`qa-merge3`/`qa-media-move`/`qa-pack-obsidian`/`chaos-merge3-scale`）；加固 CommonMark ```` ``` ````/`~~~` 围栏、CRLF+BOM、YAML 重复键/语法、3 级子项目防环与钳制、`docTree.ts` O(N×depth) 前缀匹配、`mdIndex.ts` 8192 真 LRU、`merge3.ts` 尾换行/CRLF/相邻块合并/有界 Myers 切片与 `d===0` 防护、`mdCore`/`mdEvents` 静态正则缓存、HTML 标题/大纲/脚本检测与 Obsidian 嵌套 `_private/` 密封及长路径防死循环 |
 | 中枢：设备/配对/令牌/scope | ✅ | 令牌哈希、单次配对码、吊销踢 socket（先 `markRevoked()` 绕过离线宽限期并立即断流活跃 SSE）、read/write/full、`0042` `agent_device_tiers` 每 Agent × 设备权限覆盖与 `session_action_confirmations` |
@@ -136,6 +137,7 @@
 
 | 日期 | 提交 | 摘要 |
 |---|---|---|
+| 2026-12-16 | （本次） | 纯附件回合只在 ZCode 启动参数补充非空提示，保留用户原文。无附件且无正文时返回校验错误。Node 构建通过，类型检查与修复前相同的 11 个测试错误。 |
 | 2026-12-05 | （本次） | 完善开源社区治理与协作规范：1）参照知名 Agent 开源项目规范重写双语贡献指南 [`CONTRIBUTING.md`](CONTRIBUTING.md) 与 [`CONTRIBUTING.zh-CN.md`](CONTRIBUTING.zh-CN.md)（明确贡献优先级、Skill/Bridge 与核心集成边界、分支/Conventional Commits、AI 辅助 PR 责任披露、CODEOWNERS 评审与 Squash 合并规则）；2）新增 [`SECURITY.md`](SECURITY.md)（定义单租户信任模型、安全边界与 GitHub Security Advisories 私密上报通道）与 [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md)（Contributor Covenant v2.1）；3）新增 `.github/CODEOWNERS`、`.github/PULL_REQUEST_TEMPLATE.md`、`.github/ISSUE_TEMPLATE/{bug_report,feature_request,setup_help,config}.yml`、`.github/workflows/ci.yml`（PR 自动构建/类型/i18n/预设包/单测/安装脚本语法与敏感词 diff 门禁）及 `.github/dependabot.yml`，并同步更新中英文 README 链接。 |
 | 2026-12-05 | 7b28334 | 完成开源前隐私脱敏、探索性设计图归档与许可证合规收口：1）**个人设备/内网/隐私信息脱敏**：清洗 `server/core/test/device-reconnect-continuity.test.ts`、`web/test/{mobile-ux-layouts,desktop-startup-wysiwyg,source-guidance,today-home-redesign,projects-m4,composer-compact-layout,empty-agent-draft,agent-login,mobile-bugfixes,remote-agent-device-management}.test.ts`、`web/src/{pages/sources/sourceDisplay.ts,features/chat/AgentLoginModal.tsx,devDemo.ts}`、`node/test/{agent-auth-recheck,ssh-relay}.test.ts`、`packages/docs/test/{project-hierarchy,validate-and-schemas}.test.mjs`、`server/core/test/{agent-login-recheck,docs-folders-move,memory-atlas,todo-dispatch-review-chain,dispatch-receipt-suppression}.test.ts`，并将两套远程上下文测试重命名为 `remote-context-*.test.ts`；2）**归档大体积设计草图与含个人标识的探索截图**：将 `docs/frontend/` 下探索性设计图移至仓库外归档，仅保留 `docs/frontend/brand/{anywhereai-icon-master.png,anywhereai-mark.svg}` 供图标脚本生成；3）**许可证合规**：补齐 `LICENSES/MIT-{Orca,LobeHub-Icons,Ant-Design-Icons}.txt`，更新 `NOTICE` 为正式 Apache-2.0 声明并补全 DS-Bot / OpenAI Codex 归属，为全部 10 个 `package.json` 添加 `"license": "Apache-2.0"`，移除 `AGENTS.md` §0 无效上级路径引用。验证：全仓 `npm run build` + `typecheck` 0 错、`docs` 184/184、`node` 关联 21/21、`server/core` 关联 17/17、`web` `check:i18n` 18/18 + `check:presets` 59/59 + **509/509** + `vite build` 全通，全树隐私扫描零残留。 |
 | 2026-12-05 | 88b330e | 强化本地→远端迁移收口体验、SSH Relay 自动认领与重配、每 Bot 独立配置/详情面板与安装助手韧性（61 文件）：1）**持久化迁移冲突与迁移后水合（`desktop/src/{setup,bootstrap-agent,main,preload}.cjs`、`web/src/{App.tsx,lib/migrationHydrate.ts,features/devices/{PendingMigrationHost.tsx,MigrationConflictModal.tsx,ServerModeDock.tsx,DevicesAgentsModal.tsx,useDesktopRemoteMigration.ts},pages/settings/{SetupAgentModal,Server,DevicesLive,AgentSetupChat,Onboarding}.tsx}`）**：连上远端服务器后立即切入远端模式并加密持久化 `pendingMigration`（关闭弹窗或重启后由全局 `PendingMigrationHost` 自动承接），点击确认迁移后由 `migrationHydrate` 预热设备/Bot/项目/文档与会话快照并平滑推进进度至 100%；`BootstrapAgent` 支持 >20 步工具调用、暂停进度条及 `resolve_pending_migration`；2）**SSH Relay 跨 Hub 切换与离线设备自动认领（`node/src/remote/ssh-relay-manager.ts`、`desktop/src/setup.cjs`）**：新装桌面端接入已有远端 Hub 时自动比对本机 `~/.ssh/config` 认领匹配离线 SSH Relay（忽略在线/未知/已吊销），Hub URL 切换时自动重连重配（同步修复 `desktop/test/migration-switch.test.cjs` 末尾用例 `createSetupRuntime`/`rt.shutdown()` 清理并脱敏测试 IP/用户名）；3）**每 Bot 独立模型/角色与工作台详情（`packages/protocol/src/node-hello.ts`、`agents/runtime/{bot-host,device,host}.mjs`、`node/src/node.ts`、`server/core/src/{bots/org.ts,http/server.ts,hub/hub.ts}`、`web/src/{features/inspector/BotInfoTab.tsx,features/chat/botUi.ts,features/orca-chat/OrcaTranscript.tsx,pages/chat/index.tsx}`）**：完善 Bot 运行时角色宣告与每 Bot 独立模型/思考强度配置及缓存失效，升级右侧 `BotInfoTab` 面板与会话卡片展示，并同步更新中英文 README。验证：全仓 `npm run build` + 6 包 `typecheck` 0 错、`protocol` 256/256、`agents` 全通、`desktop` **187/187**、`node` 关联 **18/18**、`server/core` 关联 **20/20**、`web` `check:i18n` 18/18 + `check:presets` + `vite build` + **509/509** 全通（0 失败），隐私/IP 扫描清洁。 |

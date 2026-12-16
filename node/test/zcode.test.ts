@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { ScannedDeviceAgentSchema, SessionEventDraftSchema, type SessionEventDraft } from '@anywhereai/protocol'
@@ -80,6 +80,49 @@ test('ZCode CLI scan, selection, direct prompt and explicit resume across reopen
   const calls = readFileSync(join(dir, 'calls.jsonl'), 'utf8').trim().split('\n').map(s => JSON.parse(s))
   assert.deepEqual(calls[0], ['--cwd', dir, '--mode', 'edit', '--json', '--prompt', prompt])
   assert.deepEqual(calls[1], ['--cwd', dir, '--mode', 'yolo', '--json', '--resume', 'sess_example', '--prompt', prompt])
+})
+
+test('ZCode sends attachment-only turns with a CLI prompt while preserving the original user message', { timeout: 15_000 }, async t => {
+  const { dir, bin } = fixture()
+  const adapter = createRegisteredAdapter('zcode', { command: bin })
+  t.after(async () => { await adapter.dispose(); rmSync(dir, { recursive: true, force: true }) })
+  const session = await adapter.open({ sessionId: 's1', cwd: dir, mode: 'write' })
+  const file = { id: 'att_1', name: 'notes & data.txt', kind: 'file' as const, mediaType: 'text/plain' }
+  const localPath = join(dir, file.name)
+  writeFileSync(localPath, 'example')
+  const attachment = { ...file, localPath }
+  for (const text of ['', '  \n', 'Summarize this file.']) {
+    const read = watch(session)
+    await session.prompt(crypto.randomUUID(), text, undefined, [attachment])
+    const { events, outcome } = await read()
+    assert.equal(outcome.kind, 'completed')
+    const message = events.find(e => e.kind === 'user_message')
+    assert.equal(message?.input, text)
+    assert.deepEqual(message?.attachments, [file])
+  }
+  const calls: string[][] = readFileSync(join(dir, 'calls.jsonl'), 'utf8').trim().split('\n').map(s => JSON.parse(s))
+  assert.equal(calls.length, 3)
+  for (const [index, args] of calls.entries()) {
+    assert.deepEqual(args.slice(0, -1), ['--cwd', dir, '--mode', 'edit', '--json',
+      ...(index ? ['--resume', 'sess_example'] : []), '--attach', localPath, '--prompt'])
+    if (index === 2) assert.equal(args.at(-1), 'Summarize this file.')
+    else assert.match(args.at(-1)!, /attach/i)
+  }
+  await session.close()
+})
+
+test('ZCode rejects empty input and missing local attachments before spawning the CLI', async t => {
+  const { dir, bin } = fixture()
+  const adapter = createRegisteredAdapter('zcode', { command: bin })
+  t.after(async () => { await adapter.dispose(); rmSync(dir, { recursive: true, force: true }) })
+  const session = await adapter.open({ sessionId: 's1', cwd: dir, system: 'System context' })
+  await assert.rejects(session.prompt(crypto.randomUUID(), '  '), { code: 'E_VALIDATION' })
+  await assert.rejects(session.prompt(crypto.randomUUID(), '', undefined, [
+    { id: 'att_1', name: 'missing.txt', kind: 'file', localPath: '' },
+  ]), { code: 'E_VALIDATION' })
+  assert.equal(existsSync(join(dir, 'calls.jsonl')), false)
+  assert.equal(session.state(), 'idle')
+  await session.close()
 })
 
 test('ZCode rejects incomplete results and unsupported read mode, cancels and never retries at higher permission', { timeout: 15_000 }, async t => {

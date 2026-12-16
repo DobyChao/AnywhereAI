@@ -8,7 +8,7 @@ import { existsSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import { z } from 'zod'
-import type { ScannedDeviceAgent } from '@anywhereai/protocol'
+import { ProtocolError, type ScannedDeviceAgent } from '@anywhereai/protocol'
 import { stripLocalAttachments } from '../attachments.ts'
 import { spawnSupervisedProcess, type SupervisedProcess } from '../runtime/supervisor.ts'
 import { DraftEmitter } from './emitter.ts'
@@ -109,11 +109,20 @@ export function createZCodeAdapter(spec: LaunchSpec): AgentAdapter {
         async answer() { return false },
         async prompt(inputId, text, origin, attachments, flags) {
           if (closed || active) throw new Error('ZCode session closed or busy')
-          if (!text.trim()) throw new Error('ZCode CLI requires a text prompt')
+          if (attachments?.some(a => !a.localPath.trim())) {
+            throw new ProtocolError('E_VALIDATION', 'ZCode requires a local file for each attachment')
+          }
+          const hasText = text.trim().length > 0
+          if (!hasText && !attachments?.length) {
+            throw new ProtocolError('E_VALIDATION', 'ZCode requires text or an attachment')
+          }
+          // ZCode requires a non-empty --prompt even with --attach. Keep this out of the transcript.
+          const prompt = hasText ? text
+            : 'The user sent attachments without a message. Treat them as context only and ask for clarification if needed.'
           const args = ['--cwd', opts.cwd, '--mode', mode, '--json',
             ...(ref ? ['--resume', ref] : []),
             ...(attachments ?? []).flatMap(a => ['--attach', a.localPath]),
-            '--prompt', opts.system ? opts.system + '\n\n' + text : text]
+            '--prompt', opts.system ? opts.system + '\n\n' + prompt : prompt]
           const launch = resolveSpawnLaunch(bin, args)
           if (launch.options?.windowsVerbatimArguments) throw new Error('ZCode requires a native CLI or standard npm shim')
           const proc = spawnSupervisedProcess({
