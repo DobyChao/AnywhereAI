@@ -62,7 +62,7 @@ import type { Db, Tx } from '../db/pool.ts'
 import type { Config } from '../config.ts'
 import type { Log } from '../util/logger.ts'
 import { KeyedQueue } from '../util/sync.ts'
-import type { Hub } from '../hub/hub.ts'
+import type { DeferredSessionConfig, Hub } from '../hub/hub.ts'
 import type { DocWriter } from '../docs/paths.ts'
 import { SecretVault } from '../sources/secrets.ts'
 import { MONITOR_BOT_NAME, MONITOR_BOT_TOOLS } from '../extract/worker.ts'
@@ -996,8 +996,29 @@ export class BotRegistryService {
     return saved
   }
 
-  /** Update server-authoritative metadata on a Bot (human/admin operation; validates org cycle safety). */
+  /** Store only applied fields. Omission preserves the other field and explicit null clears it. */
+  async saveModelDefaults(id: string, patch: Pick<UpdateBotPatch, 'model' | 'effort'>, at: number): Promise<BotRegistryRecord | undefined> {
+    const result = await this.db.query<BotRow>(
+      `UPDATE bots
+          SET model = CASE WHEN $2 THEN $3 ELSE model END,
+              effort = CASE WHEN $4 THEN $5 ELSE effort END,
+              updated_at = $6
+        WHERE id = $1 AND status <> 'deleted'
+        RETURNING ${BOT_COLS}`,
+      [id, patch.model !== undefined, patch.model ?? null, patch.effort !== undefined, patch.effort ?? null, at],
+    )
+    return result.rows[0] ? rowToRecord(result.rows[0]) : undefined
+  }
+
   async updateBot(id: string, patch: UpdateBotPatch): Promise<BotRegistryRecord> {
+    return (await this.updateBotWithResult(id, patch)).bot
+  }
+
+  /** Return the queue decision from the serialized configure call, even if the turn ends during this request. */
+  async updateBotWithResult(id: string, patch: UpdateBotPatch): Promise<{
+    bot: BotRegistryRecord
+    pendingConfig?: DeferredSessionConfig
+  }> {
     let existing = await this.getBot(id)
     if (!existing && id === CHIEF_BOT_ID) {
       existing = await this.ensureChiefRow()
@@ -1063,15 +1084,13 @@ export class BotRegistryService {
               role = $3,
               instructions = $4,
               color = $5,
-              model = $6,
-              effort = $7,
-              permission_mode = $11,
-              permission_mode_id = $12,
-              reports_to = $8,
-              status = $9,
+              permission_mode = $9,
+              permission_mode_id = $10,
+              reports_to = $6,
+              status = $7,
               legacy_mirror_source = 'server_api',
               version = version + 1,
-              updated_at = $10
+              updated_at = $8
         WHERE id = $1
        RETURNING ${BOT_COLS}`,
       [
@@ -1080,8 +1099,6 @@ export class BotRegistryService {
         patch.role !== undefined ? patch.role : (existing.role ?? null),
         patch.instructions !== undefined ? patch.instructions : (existing.instructions ?? null),
         patch.color !== undefined ? patch.color : (existing.color ?? null),
-        patch.model !== undefined ? patch.model : (existing.model ?? null),
-        patch.effort !== undefined ? patch.effort : (existing.effort ?? null),
         nextReportsTo,
         patch.status ?? existing.status,
         t,
@@ -1089,22 +1106,18 @@ export class BotRegistryService {
         nextPermissionModeId,
       ],
     )
-    const updated = rowToRecord(res.rows[0]!)
-    // Propagate authoritative metadata changes to node_hello, primary session, preferences, injection state, and live runtime
+    // A busy or offline session may reject the request later. Its queue owns the draft
+    // until the same device acknowledgement path used by chat commits the defaults.
+    let updated = rowToRecord(res.rows[0]!)
+    const changesModel = patch.model !== undefined || patch.effort !== undefined
+    let pendingConfig: DeferredSessionConfig | undefined
     try {
-      await this.hub.syncBotRuntimeAfterUpdate?.(updated, patch)
+      pendingConfig = await this.hub.syncBotRuntimeAfterUpdate(updated, patch)
     } catch (err) {
       this.log.warn({ botId: updated.id, err: err instanceof Error ? err.message : String(err) }, 'syncBotRuntimeAfterUpdate failed')
-      if (patch.model !== undefined || patch.effort !== undefined) {
-        // Don't retain a rejected default on reopen or overwrite a concurrent edit.
-        await this.db.query(
-          `UPDATE bots SET model = $2, effort = $3
-             WHERE id = $1 AND version = $4 AND model IS NOT DISTINCT FROM $5 AND effort IS NOT DISTINCT FROM $6`,
-          [id, existing.model ?? null, existing.effort ?? null, updated.version, updated.model ?? null, updated.effort ?? null],
-        )
-        throw err
-      }
+      if (changesModel) throw err
     }
+    if (changesModel && !pendingConfig) updated = (await this.getBot(id)) ?? updated
     // Mirror name / role / reporting relationship into Vault `bots/org.md` when updated via server API
     if ((patch.name !== undefined || patch.role !== undefined || patch.reportsTo !== undefined) && this.hub.botOrg && id !== CHIEF_BOT_ID) {
       const orgKind = botKindToOrgKind(updated.kind)
@@ -1140,7 +1153,7 @@ export class BotRegistryService {
       hostDeviceId: updated.hostDeviceId,
       at: t,
     })
-    return updated
+    return { bot: updated, ...(pendingConfig ? { pendingConfig } : {}) }
   }
 
   /** Soft-delete a Bot in the registry and reparent any direct subordinates back to `chief`. */

@@ -863,6 +863,15 @@ test('isolated Bot model changes hydrate before configure, defer while busy and 
     const first = await patch({ model: 'gemini-4-hydrogen', effort: 'high' })
     assert.equal(first.status, 200, JSON.stringify(first.body))
     assert.deepEqual(calls, ['open:chief', 'configure:gemini-4-hydrogen:high'])
+    const settings = (value: { model?: string | null; effort?: string | null } | undefined | null) =>
+      [value?.model, value?.effort]
+    const assertApplied = async (model: string, effort: string) => {
+      const expected = [model, effort]
+      assert.deepEqual(settings(await env.store.require(sid)), expected)
+      assert.deepEqual(settings(await env.core.botRegistry.getBot('chief')), expected)
+      assert.deepEqual(settings(await env.hub.agentPreferences.get(pair.deviceId, 'chief')), expected)
+    }
+    assert.deepEqual(settings(first.body.bot), ['gemini-4-hydrogen', 'high'])
 
     await device.append(sid, [ev(sid, 'turn_started', 101)])
     await waitFor(async () => (await env.store.require(sid)).state === 'running')
@@ -872,11 +881,30 @@ test('isolated Bot model changes hydrate before configure, defer while busy and 
     assert.deepEqual(queued.body.pendingConfig, { model: 'next' })
     assert.equal((await patch({ effort: 'low' })).status, 200)
     assert.deepEqual(env.hub.getPendingSessionConfig(sid), { model: 'next', effort: 'low' })
-    assert.equal((await env.store.require(sid)).model, 'gemini-4-hydrogen')
+    await assertApplied('gemini-4-hydrogen', 'high')
+    assert.deepEqual(settings(queued.body.bot), ['gemini-4-hydrogen', 'high'])
     assert.equal(calls.length, 2)
     await device.append(sid, [ev(sid, 'turn_ended', 102)])
-    await waitFor(async () => (await env.store.require(sid)).model === 'next')
+    await waitFor(async () => (await env.core.botRegistry.getBot('chief'))?.model === 'next')
+    await assertApplied('next', 'low')
     assert.equal(calls.at(-1), 'configure:next:low')
+
+    await device.append(sid, [ev(sid, 'turn_started', 103)])
+    await waitFor(async () => (await env.store.require(sid)).state === 'running')
+    const pending = await patch({ model: 'rejected', effort: 'high', role: 'Coordinator' })
+    assert.equal(pending.body.deferred, true)
+    assert.deepEqual(pending.body.pendingConfig, { model: 'rejected', effort: 'high' })
+    assert.deepEqual(settings(pending.body.bot), ['next', 'low'])
+    await assertApplied('next', 'low')
+    await device.append(sid, [ev(sid, 'turn_ended', 104)])
+    await waitFor(async () => (await env.store.snapshot(sid)).events.some(e =>
+      e.kind === 'notice' && e.code === 'E_DEFERRED_CONFIG_FAILED'))
+    assert.equal(calls.at(-1), 'configure:rejected:high')
+    assert.equal(env.hub.getPendingSessionConfig(sid), undefined)
+    await assertApplied('next', 'low')
+    const detail = await env.http('GET', '/api/v1/bots/chief')
+    assert.deepEqual(settings(detail.body.bot), ['next', 'low'])
+    assert.equal(detail.body.bot.role, 'Coordinator')
 
     const chat = await env.http('PATCH', '/api/v1/sessions/' + sid, { body: { model: 'from-chat', effort: 'medium' } })
     assert.equal(chat.status, 200)
@@ -890,6 +918,55 @@ test('isolated Bot model changes hydrate before configure, defer while busy and 
     assert.equal((await env.core.botRegistry.getBot('chief'))?.model, 'from-chat')
   } finally {
     await device.close()
+    await env.close()
+  }
+})
+
+test('deferred Bot model changes reach the cached DSH declaration only after acceptance', async () => {
+  const env = await makeEnv({})
+  const { device, deviceId } = await setupServerHost(env)
+  try {
+    const { id } = await env.store.createBotPrimarySession({
+      botId: 'chief', deviceId, agentId: 'chief', title: 'Chief', executionMode: 'server', executorKind: 'dsh-builtin',
+    })
+    await env.core.botRegistry.bindPrimarySession('chief', id, deviceId, 'chief')
+    const declaredModel = async () => {
+      const deviceRow = await env.core.auth.getDevice(deviceId)
+      const hello = deviceRow?.node_hello as ReturnType<typeof nodeHello>
+      return hello.agents.find(a => a.kind === 'super')?.engine?.model
+    }
+    device.handlers.set('node.session.configure', p => ({
+      session: { id, agentId: 'chief', title: 'Chief', state: 'idle', startedBy: 'you', writes: true, model: p.model },
+    }))
+    await device.append(id, [ev(id, 'turn_started', 1)])
+    await waitFor(async () => (await env.store.require(id)).state === 'running')
+    const queued = await env.http('PATCH', '/api/v1/bots/chief', { body: { model: 'accepted' } })
+    assert.equal(queued.body.deferred, true)
+    assert.equal(await declaredModel(), 'dsh-default')
+    await device.append(id, [ev(id, 'turn_ended', 2)])
+    await waitFor(async () => (await declaredModel()) === 'accepted')
+    assert.equal((await env.core.botRegistry.getBot('chief'))?.model, 'accepted')
+  } finally {
+    await device.close()
+    await env.close()
+  }
+})
+
+test('a Bot without a device can still save partial defaults and explicitly clear them', async () => {
+  const env = await makeEnv({})
+  try {
+    const id = randomUUID()
+    await env.core.botRegistry.upsertBot({ id, kind: 'custom', name: 'Offline draft', model: 'initial', effort: 'low' })
+    const patch = (body: object) => env.http('PATCH', '/api/v1/bots/' + id, { body })
+    const changed = await patch({ effort: 'high' })
+    assert.equal(changed.status, 200)
+    assert.equal(changed.body.deferred, undefined)
+    assert.equal(changed.body.bot.model, 'initial')
+    assert.equal(changed.body.bot.effort, 'high')
+    const cleared = await patch({ model: null, effort: null })
+    assert.equal(cleared.body.bot.model, null)
+    assert.equal(cleared.body.bot.effort, null)
+  } finally {
     await env.close()
   }
 })

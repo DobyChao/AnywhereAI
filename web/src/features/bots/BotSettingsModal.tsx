@@ -488,8 +488,12 @@ export function BotSettingsModal({
         const nextPerm = normalizeBotPermissionMode(finalBot.permissionMode ?? permissionDraft)
         const nextModeId = (finalBot.permissionModeId ?? (needPermPatch ? cleanModeId : savedPermissionModeId) ?? '').trim()
         setRecord(finalBot)
-        setSavedModel(cleanModel ?? '')
-        setSavedEffort(cleanEffort ?? '')
+        setSavedModel(finalBot.model ?? '')
+        setSavedEffort(finalBot.effort ?? '')
+        if (deferred) {
+          setModelDraft(finalBot.model ?? '')
+          setEffortDraft(finalBot.effort ?? '')
+        }
         setPermissionDraft(nextPerm)
         setSavedPermission(nextPerm)
         setPermissionModeIdDraft(nextModeId)

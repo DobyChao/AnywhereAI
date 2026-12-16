@@ -2457,15 +2457,12 @@ export class Hub {
     const preferenceId = botId ?? agentId
     const saved = await this.agentPreferences.upsert(deviceId, preferenceId, patch)
     if (this.botRegistry && (patch.model !== undefined || patch.effort !== undefined)) {
-      const sets: string[] = ['updated_at = $2']
-      const vals: unknown[] = [preferenceId, saved.updatedAt]
-      let idx = 3
-      if (patch.model !== undefined) { sets.push(`model = $${idx++}`); vals.push(patch.model) }
-      if (patch.effort !== undefined) { sets.push(`effort = $${idx++}`); vals.push(patch.effort) }
-      await this.db.query(
-        `UPDATE bots SET ${sets.join(', ')} WHERE status <> 'deleted' AND id = $1`,
-        vals,
-      )
+      const bot = await this.botRegistry.saveModelDefaults(preferenceId, patch, saved.updatedAt)
+      if (bot) {
+        this.catalogs.delete(`${deviceId}\u0000${bot.id}`)
+        if (patch.model !== undefined) await this.syncBotDeclarations(bot, { model: patch.model })
+        this.fanout.publishGlobal({ type: 'bot_registry_updated', botId: bot.id, at: saved.updatedAt })
+      }
     }
     this.fanout.publishGlobal({ type: 'agent_preferences_updated', deviceId, agentId: preferenceId, at: saved.updatedAt })
     return saved
@@ -5563,7 +5560,8 @@ export class Hub {
       permissionModeId?: string | null | undefined
       status?: string | undefined
     },
-  ): Promise<void> {
+  ): Promise<DeferredSessionConfig | undefined> {
+    let pendingConfig: DeferredSessionConfig | undefined
     // Locate primary session (if any) and sync title / model / effort / injection cache
     let primarySessionId = bot.primarySessionId ?? null
     if (!primarySessionId) {
@@ -5587,22 +5585,62 @@ export class Hub {
 
     if (patch.model !== undefined || patch.effort !== undefined) {
       const changes = {
-        ...(patch.model !== undefined ? { model: bot.model ?? null } : {}),
-        ...(patch.effort !== undefined ? { effort: bot.effort ?? null } : {}),
+        ...(patch.model !== undefined ? { model: patch.model } : {}),
+        ...(patch.effort !== undefined ? { effort: patch.effort } : {}),
       }
       const session = primarySessionId ? await this.store.getRow(primarySessionId) : undefined
       if (session && session.state !== 'archived' && session.device_id && bot.executorKind !== 'external-mcp') {
         // Share the chat picker's serialized hydration, device acknowledgement and deferred flush.
-        await this.patchSession(session.id, { ...changes, whenIdle: true })
+        const result = await this.patchSession(session.id, { ...changes, whenIdle: true })
+        pendingConfig = result.pendingConfig
       } else if (bot.hostDeviceId) {
         await this.persistAgentPreferences(bot.hostDeviceId, bot.hostAgentId ?? bot.id, changes, bot.id)
-      }
-      if (bot.hostDeviceId) {
-        this.catalogs.delete(`${bot.hostDeviceId}\u0000${bot.id}`)
         if (bot.hostAgentId) this.catalogs.delete(`${bot.hostDeviceId}\u0000${bot.hostAgentId}`)
+      } else {
+        // A hostless Bot has no device configuration to acknowledge.
+        await this.botRegistry?.saveModelDefaults(bot.id, changes, Date.now())
       }
     }
 
+    if (patch.name !== undefined || patch.role !== undefined) {
+      await this.syncBotDeclarations(bot, { name: patch.name, role: patch.role })
+    }
+
+    if ((patch.permissionMode !== undefined || patch.permissionModeId !== undefined) && bot.executorKind !== 'external-mcp') {
+      const nextPerm: BotPermissionMode = bot.permissionMode ?? patch.permissionMode ?? 'full'
+      const permEngine = bot.executorKind === 'dsh-builtin' ? 'dsh' : (bot.executorEngine ?? 'dsh')
+      const nextModeId = bot.permissionModeId ?? nativeModeForTier(permEngine, nextPerm)
+      const nextPlanMode = nextModeId === 'plan'
+      if (bot.executorKind === 'local-cli' || bot.executorKind === 'acp') {
+        this.clearHydratedBotSessionsForBot(bot.id)
+      }
+      if (primarySessionId) {
+        await this.store.applyConfigure(primarySessionId, {
+          permissionMode: nextPerm,
+          ...(nextModeId ? { modeId: nextModeId } : {}),
+          planMode: nextPlanMode,
+        }).catch(() => undefined)
+        const sRow = await this.store.getRow(primarySessionId).catch(() => undefined)
+        if (sRow?.device_id && sRow.state === 'idle' && this.isOnline(sRow.device_id)) {
+          if (bot.executorKind === 'local-cli' || bot.executorKind === 'acp') {
+            await this.ensureDeviceSession(primarySessionId, { forceOpen: true }).catch(() => undefined)
+          } else {
+            await this.callDevice(sRow.device_id, 'node.session.configure', {
+              sessionId: primarySessionId,
+              ...(nextModeId ? { modeId: nextModeId } : { permissionMode: nextPerm }),
+              planMode: nextPlanMode,
+            }).catch(() => undefined)
+          }
+        }
+      }
+    }
+    return pendingConfig
+  }
+
+  private async syncBotDeclarations(
+    bot: BotRegistryRecord,
+    patch: { name?: string | undefined; role?: string | null | undefined; model?: string | null | undefined },
+  ): Promise<void> {
     // Update cached `devices.node_hello` declarations on any non-revoked device advertising this Bot
     if (patch.name !== undefined || patch.role !== undefined || patch.model !== undefined) {
       const devRows = (await this.db.query<{ id: string; node_hello: NodeHello | null }>(
@@ -5637,35 +5675,6 @@ export class Hub {
         })
         if (changed) {
           await this.saveNodeHello(row.id, { ...hello, agents: nextAgents, revision: Math.max(hello.revision + 1, 1) }, { force: true }).catch(() => undefined)
-        }
-      }
-    }
-
-    if ((patch.permissionMode !== undefined || patch.permissionModeId !== undefined) && bot.executorKind !== 'external-mcp') {
-      const nextPerm: BotPermissionMode = bot.permissionMode ?? patch.permissionMode ?? 'full'
-      const permEngine = bot.executorKind === 'dsh-builtin' ? 'dsh' : (bot.executorEngine ?? 'dsh')
-      const nextModeId = bot.permissionModeId ?? nativeModeForTier(permEngine, nextPerm)
-      const nextPlanMode = nextModeId === 'plan'
-      if (bot.executorKind === 'local-cli' || bot.executorKind === 'acp') {
-        this.clearHydratedBotSessionsForBot(bot.id)
-      }
-      if (primarySessionId) {
-        await this.store.applyConfigure(primarySessionId, {
-          permissionMode: nextPerm,
-          ...(nextModeId ? { modeId: nextModeId } : {}),
-          planMode: nextPlanMode,
-        }).catch(() => undefined)
-        const sRow = await this.store.getRow(primarySessionId).catch(() => undefined)
-        if (sRow?.device_id && sRow.state === 'idle' && this.isOnline(sRow.device_id)) {
-          if (bot.executorKind === 'local-cli' || bot.executorKind === 'acp') {
-            await this.ensureDeviceSession(primarySessionId, { forceOpen: true }).catch(() => undefined)
-          } else {
-            await this.callDevice(sRow.device_id, 'node.session.configure', {
-              sessionId: primarySessionId,
-              ...(nextModeId ? { modeId: nextModeId } : { permissionMode: nextPerm }),
-              planMode: nextPlanMode,
-            }).catch(() => undefined)
-          }
         }
       }
     }
