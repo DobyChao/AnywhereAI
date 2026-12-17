@@ -1,15 +1,15 @@
-## AnywhereAI v0.1.6
+## AnywhereAI v0.1.7
 
 Personal, self-hosted AI chief of staff for work and life — across macOS, Windows, Linux, Android, iOS, and 24/7 Linux servers.
 
 ---
 
-### What's New in v0.1.6 / 更新内容
+### What's New in v0.1.7 / 更新内容
 
-- **Privilege-Separated Server Self-Upgrader & Unified Update UX**: Added `anywhereai-upgrader` daemon (`ops/server-upgrader-daemon.mjs`, `server/core/src/http/serverUpgrader.ts`) so 24/7 Linux servers can safely self-upgrade via API with pre-upgrade backup and automatic rollback, paired with refreshed TopBar / About / Server upgrade flows in Desktop & Web.
-- **Memory & Runtime Optimizations**: Reduced memory footprint and tightened lifecycle cleanup across Core (`hub`, `sse-replay`, `docs`, `imap`, `db/embedded`, `notifications`), Agents runtime (`adapter`, `bot-host`, `channel`, `vault-observer`, `playwright-wrapper`), and Device Node (`acp`, `claude`, `codex-pool`, `outbox`, `transcript-import`).
-- **Onboarding, Local Chief & Model Gateway Polish**: Streamlined first-run onboarding and local Chief setup (`onboardingChief.ts`), improved Quick API / Model Gateway configuration, and enhanced Bot Executor isolation and picker UI.
-- **Notification & Reminder Center Improvements**: Improved pending notification planning, push delivery, and reminder read-state synchronization.
+- **System Worker Bots & Isolated Executor Improvements (`0090` / `0091`)**: Built-in Monitor and Reporter bots now dynamically follow Chief's executor, model, and effort configuration by default while supporting isolated CLI/ACP worker overrides. Restored dedicated DSH runtimes when switching isolated bots back (`bot_dsh_bindings`), routed Antigravity model/effort changes cleanly with queued/deferred feedback, and hardened executor token lifecycle against rotation races.
+- **Receipt Markdown Preservation & ACP Form Elicitation**: Added defensive Markdown boundary repair (`markdown-bound.ts`, `receiptMarkdown.ts`) and turn-slot isolation so sub-session receipt bubbles preserve headings, lists, code fences, and emphasis cleanly; added ACP `elicitation/create` structured form parsing (`oneOf` / `items.anyOf` with `_other` fields).
+- **Workbench Markdown Image Preview & OAuth2 In-Place Reconnect**: Right-hand workbench Markdown files now render local and SSH remote images over authenticated `/files/raw` with LRU caching, retry, zoom lightbox, and refresh invalidation; added in-place OAuth2 source reconnection (`OAuthReconnectBox`), Feishu/Slack connector hardening, structured circuit-breaker diagnostics, and onboarding Back navigation.
+- **Desktop Updater System Proxy Support**: Routed Desktop in-app updater and Web hot-updater downloads through Electron `net.request` with safe manual 3xx redirect handling so GitHub Releases downloads work reliably behind system proxies.
 
 ---
 

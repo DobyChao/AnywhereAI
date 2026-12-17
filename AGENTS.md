@@ -10,8 +10,8 @@
 
 ## 1. 状态行（每次提交前更新）
 
-- **最后更新**：2026-12-16
-- **阶段**：整合系统内置工作 Bot 跟随总管配置（`0090`）、执行器令牌防误吊销加固、子会话回执多行 Markdown 保真、信源 OAuth2 原地重连、ACP 表单提问协议、右侧工作台 Markdown 远程/本地图片预览及引导返回导航；同步清理全仓测试类型检查与隐私扫描门禁。
+- **最后更新**：2026-12-17
+- **阶段**：发布 `v0.1.7`（涵盖 PR #38 桌面更新器系统代理修复、PR #40 系统工作 Bot 跟随总管配置/回执 Markdown 保真/工作台图片预览/信源 OAuth2 原地重连/ACP 表单提问与 PR #39 隔离 Bot 切回 DSH 及 Antigravity 模型配置同步，全端统一升版至 `0.1.7`）。
 - **一句话**：功能见 `README.md`；架构与决策见 `docs/backend/architecture.md`；开发联调与发布规范见 `docs/DEV_TESTING_WORKFLOW.md`。
 
 ## 2. 仓库结构
@@ -136,7 +136,10 @@
 
 | 日期 | 提交 | 摘要 |
 |---|---|---|
-| 2026-12-16 | （本次） | 稳定化 `web/test/mobile-bugfixes.test.ts` 中 `ClientEventStream` stall watchdog 断言（由固定 `flush(25/90)` 改为有界轮询 `waitUntil`），消除高负载 CI Runner 偶发时序抖动。 |
+| 2026-12-17 | （本次） | 发布 `v0.1.7` 升版提交：同步 `package.json`、各 workspace `package.json`、`desktop`/`web`/`mobile`/`ops` manifest 与 lockfile、Android `versionCode`（`107`）/`versionName`（`0.1.7`）、iOS `MARKETING_VERSION`（`0.1.7`）、运行时版本回退值（`web/src/lib/appVersion.ts`、`web/vite.config.ts`、`agents/runtime/device.mjs`、`desktop/src/server-provisioner.cjs`、`ops/install-server.sh`）及 `ops/release-notes.md` 至 `0.1.7`，收录 PR #38（`17a778e`）、PR #40（`20d17e8`）与 PR #39（`6f384cc`）。 |
+| 2026-12-17 | 6f384cc | 合并 PR #39：修复隔离 Bot 切回 DSH 时专属运行时绑定恢复（`0091_bot_dsh_bindings.sql`）与隔离 Antigravity Bot 模型/思考强度排队同步、拒绝回显及声明防覆写竞态。 |
+| 2026-12-17 | 17a778e | 合并 PR #38：桌面端更新下载改用 Electron `net.request`（手动处理 3xx 重定向），修复系统代理环境下 GitHub Releases 更新下载失败问题。 |
+| 2026-12-16 | 20d17e8 | 合并 PR #40（含 `web/test/mobile-bugfixes.test.ts` 中 `ClientEventStream` stall watchdog 时序稳定化）：系统内置工作 Bot 跟随总管配置（`0090`）、执行器令牌防误吊销、子会话回执 Markdown 保真、信源 OAuth2 原地重连、ACP 表单提问、工作台 Markdown 本地/SSH 图片预览与引导返回导航。 |
 | 2026-12-16 | 2c8ec0b | 修复 `origin/main` 既有单测类型检查与 `yaml` 桩缺口以恢复全仓 CI 门禁：`agents/test/{fork-middle-node,reconcile-effort-compat}.test.ts` 补齐 ESM 运行时 `@ts-expect-error`、`agents/test/{fork-middle-node,phase2-agents-fixes,phase3-dsh-ordinary-adversarial}.test.ts` 补齐 `yaml` 桩 `parse` 导出、`server/core/test/bot-chief-switch-handoff.test.ts` 修正 `waitFor` 参数与 `bindPrimarySession` 调用、`node/test/{acp-fork-rewind,cli-agent-host,fast-startup-online,session-configure-active-turn}.test.ts` 修复 `env`/`capabilities`/`node` 及 `ModelInfo.name`（`TS2741`）类型错误。验证：全仓 `npm run typecheck`、`agents` `typecheck` + 285/285、`desktop` 233/233、`protocol` 266/266、`docs` 187/187、`bridges` 16/16、`web` 656/656 全部通过。 |
 | 2026-12-16 | e0eddb8 | 前端工作台、回执渲染、信源 OAuth 重连与 Bot/引导交互升级（`web/`）：1）**右侧工作台 Markdown 本地/SSH 图片渲染（`inspector/viewers/{MarkdownViewer,markdownImageCache,markdownLocalImages}.ts*`、`FilesTab.tsx`、`RichFilePreview.tsx`）**：复用设备/会话 `/files/raw` 鉴权通道解析相对/上级/绝对/URL 编码与中文路径图片，支持占位、重试、LRU 缓存与刷新失效；2）**对话回执 Markdown 防御修复与回合隔离（`orca-chat/{receiptMarkdown,OrcaTranscript,OrcaMessageRow,OrcaToolRun,projectReceiptParser}.ts*`、`lib/agentEvents.ts`）**：修复历史/长截断回执粗体或代码串行，独立分配回执与新回合槽避免历史消息误入运行态或折叠；3）**信源 OAuth2 原地重连（`pages/sources/{OAuthReconnectBox,index,sourceGuidance}.ts*`）**：新增掉线/过期 OAuth2 信源一键重授权框；4）**系统工作 Bot、熔断诊断与引导返回（`features/bots/*`、`features/extraction/MonitorCard.tsx`、`pages/settings/{Agents,DailyDigest,Onboarding,Server,QuickApiModal,SetupAgentModal}.tsx`、`features/devices/ServerModeDock.tsx`、双语 i18n）**：展示系统工作 Bot 跟随总管标识与配置入口、结构化熔断原因详情、引导/安装弹窗返回上一步按钮，并清理测试中的个人路径字面量。验证：`web` `check:i18n`、`check:guides`、`check:presets` 59/59、**656/656** 单测与 `vite build` 全通。 |
 | 2026-12-16 | b241a76 | 设备节点与总管运行时增强（`node` / `agents`）：1）**ACP 表单提问与权限对齐（`node/src/adapters/{acp-elicitation,acp,acp-dialects}.ts`）**：新增 `parseAcpElicitationForm`/`encodeAcpElicitationAnswers` 支持 `oneOf`/`items.anyOf`/`enum` 与伴生 `_other` 合并回传，更新 Antigravity 持久定时/监控能力声明；2）**工作 Bot 隔离运行时与令牌同步（`node/src/{bot-executor-isolation,node}.ts`、`node/src/adapters/{claude-sdk,claude,codex}.ts`）**：允许隔离 `botRuntime` 创建 `worker: true` 会话、无头工作 Bot 永不卡死在提问弹窗、`node.session.send` 等待在途 `open` 完成令牌更新并原子写入隔离凭据；3）**DSH 系统工作 Bot 模型与策略协调（`agents/runtime/{bot-host,host,platform-prompt,policy-core}.mjs`）**：启动时基于 Chief 实际模型初始化监控员/简报员并在注册表同步时保护系统 Bot 元数据。验证：`node` 关联 49/49、`agents` 285/285 全通。 |
