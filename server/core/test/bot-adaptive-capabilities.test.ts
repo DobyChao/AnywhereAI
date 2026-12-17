@@ -97,14 +97,14 @@ test('resolveNativeCapabilities accurately audits all supported Bot executors an
   assert.equal(codex.nativeReminder, false)
   assert.equal(codex.nativeMonitor, false)
 
-  // 4. Antigravity ACP (`agy`)
+  // 4. Antigravity ACP (`agy`): ephemeral in-session `schedule` is NOT durable platform scheduling/monitoring
   const agy = resolveNativeCapabilities({ executorKind: 'acp', executorEngine: 'antigravity', botKind: 'chief' })
   assert.equal(agy.nativeFs, true)
   assert.equal(agy.nativeExec, true)
   assert.equal(agy.nativeWeb, true)
   assert.equal(agy.nativeBrowser, false)
-  assert.equal(agy.nativeSchedule, true)
-  assert.equal(agy.nativeMonitor, true)
+  assert.equal(agy.nativeSchedule, false)
+  assert.equal(agy.nativeMonitor, false)
   assert.equal(agy.nativeReminder, false)
 
   // 5. External MCP conservative default (never assumes native tools unless declared or probed)
@@ -210,7 +210,7 @@ test('resolveNativeCapabilities accurately audits all supported Bot executors an
   assert.equal(respectedOverride.nativeSchedule, false, 'genuine explicitNativeOverrides.nativeSchedule=false still wins over probed schedule')
   assert.equal(respectedOverride.nativeBrowser, true, 'un-overridden nativeBrowser still upgrades from live agentDecl')
 
-  // 8. B-R8: resolveBotEffectiveTools provides single authoritative resolution for tools + omittedAdaptiveTools + nativeCapabilities
+  // 8. B-R8: resolveBotEffectiveTools provides single authoritative resolution and always retains durable schedule/watcher/reminder
   const unified = resolveBotEffectiveTools({
     baseTools: CHIEF_TOOL_NAMES,
     executorKind: 'local-cli',
@@ -220,12 +220,14 @@ test('resolveNativeCapabilities accurately audits all supported Bot executors an
     persistedDeclared: persistedBaseline,
   })
   assert.equal(unified.nativeCapabilities.nativeSchedule, true)
-  assert.equal(unified.tools.includes('schedule'), false)
+  assert.equal(unified.tools.includes('schedule'), true, 'Hub-persisted schedule is a durable control-plane tool and must NEVER be omitted')
+  assert.equal(unified.tools.includes('watcher'), true)
+  assert.equal(unified.tools.includes('reminder'), true)
   assert.equal(unified.tools.includes('agent_send'), true)
-  assert.deepEqual(unified.omittedAdaptiveTools, ['schedule'])
+  assert.deepEqual(unified.omittedAdaptiveTools, [])
 })
 
-test('filterAdaptivePlatformTools preserves all control-plane tools and adaptively omits only overlapping native capabilities', () => {
+test('filterAdaptivePlatformTools preserves all control-plane tools including durable schedule, watcher, and reminder', () => {
   const controlPlaneRequired = [
     'agent_send',
     'agent_ask',
@@ -244,24 +246,32 @@ test('filterAdaptivePlatformTools preserves all control-plane tools and adaptive
     'task_cancel',
     'device_list',
     'device_call',
+    'schedule',
+    'watcher',
+    'reminder',
     'memory_read',
     'memory_write',
   ]
 
-  // Antigravity (`nativeSchedule: true, nativeMonitor: true, nativeReminder: false`)
-  const agyCaps = resolveNativeCapabilities({ executorKind: 'acp', executorEngine: 'antigravity', botKind: 'chief' })
+  // Antigravity retains Hub-persisted schedule, watcher, and reminder even if nativeSchedule/nativeMonitor are declared true
+  const agyCaps = resolveNativeCapabilities({
+    executorKind: 'acp',
+    executorEngine: 'antigravity',
+    botKind: 'chief',
+    declared: { nativeSchedule: true, nativeMonitor: true },
+  })
   const chiefFiltered = filterAdaptivePlatformTools(CHIEF_TOOL_NAMES, agyCaps)
-  assert.equal(chiefFiltered.includes('schedule'), false, 'Antigravity omits redundant platform schedule')
-  assert.equal(chiefFiltered.includes('watcher'), false, 'Antigravity omits redundant platform watcher')
-  assert.equal(chiefFiltered.includes('reminder'), true, 'Antigravity keeps platform reminder (nativeReminder=false)')
+  assert.equal(chiefFiltered.includes('schedule'), true, 'Antigravity keeps durable platform schedule')
+  assert.equal(chiefFiltered.includes('watcher'), true, 'Antigravity keeps durable platform watcher')
+  assert.equal(chiefFiltered.includes('reminder'), true, 'Antigravity keeps durable platform reminder')
   for (const cp of controlPlaneRequired) {
     if ((CHIEF_TOOL_NAMES as readonly string[]).includes(cp)) {
       assert.equal(chiefFiltered.includes(cp as any), true, `control-plane tool ${cp} MUST always remain`)
     }
   }
-  assert.deepEqual(listOmittedAdaptivePlatformTools(CHIEF_TOOL_NAMES, agyCaps), ['schedule', 'watcher'])
+  assert.deepEqual(listOmittedAdaptivePlatformTools(CHIEF_TOOL_NAMES, agyCaps), [])
 
-  // Works on ToolInfo descriptor objects and mcp__anywhere__ prefixed names too
+  // Works on ToolInfo descriptor objects and mcp__anywhere__ prefixed names too — none of schedule/watcher/reminder are omitted
   const objList = [
     { name: 'agent_send', tier: 'act' },
     { name: 'schedule', tier: 'act' },
@@ -269,10 +279,12 @@ test('filterAdaptivePlatformTools preserves all control-plane tools and adaptive
     { name: 'reminder', tier: 'act' },
   ]
   assert.deepEqual(
-    filterAdaptivePlatformTools(objList, { nativeSchedule: true, nativeMonitor: false, nativeReminder: true }).map((t) => t.name),
-    ['agent_send', 'watcher'],
+    filterAdaptivePlatformTools(objList, { nativeSchedule: true, nativeMonitor: true, nativeReminder: true }).map((t) => t.name),
+    ['agent_send', 'schedule', 'watcher', 'reminder'],
   )
-  assert.equal(isPlatformToolOmittedByNativeCapabilities('mcp__anywhere__schedule', { nativeSchedule: true }), true)
+  assert.equal(isPlatformToolOmittedByNativeCapabilities('mcp__anywhere__schedule', { nativeSchedule: true }), false)
+  assert.equal(isPlatformToolOmittedByNativeCapabilities('mcp__anywhere__watcher', { nativeMonitor: true }), false)
+  assert.equal(isPlatformToolOmittedByNativeCapabilities('mcp__anywhere__reminder', { nativeReminder: true }), false)
   assert.equal(isPlatformToolOmittedByNativeCapabilities('mcp__anywhere__agent_send', { nativeSchedule: true, nativeMonitor: true, nativeReminder: true }), false)
 
   // DSH, Claude, Codex keep schedule / watcher / reminder when in their role's base tools
@@ -467,19 +479,19 @@ test('BotInjectionService & /api/v1/mcp adaptively filter overlapping tools for 
     const claudeBundleAfterProbeRes = await env.http('POST', '/api/v1/bots/chief/injection/prepare', { body: { turn: 3 } })
     assert.equal(claudeBundleAfterProbeRes.status, 200, JSON.stringify(claudeBundleAfterProbeRes.body))
     const claudeBundleAfterProbe = claudeBundleAfterProbeRes.body
-    assert.equal(claudeBundleAfterProbe.toolSurface.nativeCapabilities.nativeSchedule, true, 'probedNativeTools from ack must persist and upgrade nativeSchedule')
-    assert.equal(claudeBundleAfterProbe.toolSurface.allowedTools.includes('schedule'), false, 'after ack probes schedule, prepare() adaptively omits platform schedule')
-    assert.deepEqual(claudeBundleAfterProbe.toolSurface.omittedAdaptiveTools, ['schedule'])
+    assert.equal(claudeBundleAfterProbe.toolSurface.nativeCapabilities.nativeSchedule, true, 'probedNativeTools from ack must persist and record nativeSchedule')
+    assert.equal(claudeBundleAfterProbe.toolSurface.allowedTools.includes('schedule'), true, 'durable platform schedule MUST stay exposed even when executor probes an ephemeral schedule tool')
+    assert.equal(claudeBundleAfterProbe.toolSurface.omittedAdaptiveTools, undefined)
     const claudeMcpAfterProbe = await env.http('POST', '/api/v1/mcp', {
       token: claudeToken,
       body: { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} },
     })
     assert.equal(claudeMcpAfterProbe.status, 200, JSON.stringify(claudeMcpAfterProbe.body))
     const claudeMcpNamesAfterProbe = ((claudeMcpAfterProbe.body?.result?.tools ?? []) as Array<{ name: string }>).map((t) => t.name)
-    assert.equal(claudeMcpNamesAfterProbe.includes('schedule'), false, 'live /api/v1/mcp tools/list omits schedule after ack persisted probedNativeTools')
+    assert.equal(claudeMcpNamesAfterProbe.includes('schedule'), true, 'live /api/v1/mcp tools/list retains durable platform schedule after ack persisted probedNativeTools')
     assert.deepEqual([...claudeMcpNamesAfterProbe].sort(), [...claudeBundleAfterProbe.toolSurface.allowedTools].sort())
 
-    // 3. Switch Chief to Antigravity ACP: adaptively omits overlapping schedule & watcher, keeps reminder + control-plane tools!
+    // 3. Switch Chief to Antigravity ACP: retains durable platform schedule, watcher, reminder + all control-plane tools!
     const swAgy = await env.http('POST', '/api/v1/bots/chief/switch-mode', {
       body: {
         executionMode: 'local',
@@ -495,18 +507,17 @@ test('BotInjectionService & /api/v1/mcp adaptively filter overlapping tools for 
     const agyBundleRes = await env.http('POST', '/api/v1/bots/chief/injection/prepare', { body: { turn: 4 } })
     assert.equal(agyBundleRes.status, 200, JSON.stringify(agyBundleRes.body))
     const agyBundle = agyBundleRes.body
-    assert.equal(agyBundle.toolSurface.allowedTools.includes('schedule'), false, 'Antigravity omits overlapping platform schedule')
-    assert.equal(agyBundle.toolSurface.allowedTools.includes('watcher'), false, 'Antigravity omits overlapping platform watcher')
-    assert.equal(agyBundle.toolSurface.allowedTools.includes('reminder'), true, 'Antigravity retains platform reminder')
+    assert.equal(agyBundle.toolSurface.allowedTools.includes('schedule'), true, 'Antigravity retains durable platform schedule')
+    assert.equal(agyBundle.toolSurface.allowedTools.includes('watcher'), true, 'Antigravity retains durable platform watcher')
+    assert.equal(agyBundle.toolSurface.allowedTools.includes('reminder'), true, 'Antigravity retains durable platform reminder')
     assert.equal(agyBundle.toolSurface.allowedTools.includes('agent_send'), true)
     assert.equal(agyBundle.toolSurface.allowedTools.includes('review_request'), true)
     assert.equal(agyBundle.toolSurface.allowedTools.includes('device_call'), true)
-    assert.deepEqual(agyBundle.toolSurface.omittedAdaptiveTools, ['schedule', 'watcher'])
-    assert.equal(agyBundle.toolSurface.nativeCapabilities.nativeSchedule, true)
-    assert.equal(agyBundle.toolSurface.nativeCapabilities.nativeMonitor, true)
+    assert.equal(agyBundle.toolSurface.omittedAdaptiveTools, undefined)
     assert.ok(agyBundle.contract.text.includes('[原生工具优先]'))
-    assert.ok(agyBundle.contract.text.includes('定时任务'))
-    assert.ok(agyBundle.contract.text.includes('schedule / watcher'))
+    assert.ok(agyBundle.contract.text.includes('持久化定时/监控/提醒'))
+    assert.ok(agyBundle.contract.text.includes('reminder / schedule / watcher'))
+    assert.ok(agyBundle.contract.text.includes('严禁用执行器进程内自带的临时 schedule/cron 工具替代'))
     assert.ok(!/离线.*兜底|offline.*fallback/i.test(agyBundle.contract.text))
 
     // Verify live /api/v1/mcp `tools/list` for Antigravity Chief matches `toolSurface.allowedTools` 1:1 (zero drift on ack!)
@@ -517,9 +528,9 @@ test('BotInjectionService & /api/v1/mcp adaptively filter overlapping tools for 
     })
     assert.equal(mcpListRes.status, 200, JSON.stringify(mcpListRes.body))
     const mcpToolNames = ((mcpListRes.body?.result?.tools ?? []) as Array<{ name: string }>).map((t) => t.name)
-    assert.equal(mcpToolNames.includes('schedule'), false, '/api/v1/mcp tools/list omits schedule for Antigravity Chief')
-    assert.equal(mcpToolNames.includes('watcher'), false, '/api/v1/mcp tools/list omits watcher for Antigravity Chief')
-    assert.equal(mcpToolNames.includes('reminder'), true, '/api/v1/mcp tools/list keeps reminder for Antigravity Chief')
+    assert.equal(mcpToolNames.includes('schedule'), true, '/api/v1/mcp tools/list retains schedule for Antigravity Chief')
+    assert.equal(mcpToolNames.includes('watcher'), true, '/api/v1/mcp tools/list retains watcher for Antigravity Chief')
+    assert.equal(mcpToolNames.includes('reminder'), true, '/api/v1/mcp tools/list retains reminder for Antigravity Chief')
     assert.deepEqual([...mcpToolNames].sort(), [...agyBundle.toolSurface.allowedTools].sort())
 
     // Ack with live MCP tool names -> ZERO drift!

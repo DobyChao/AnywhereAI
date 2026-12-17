@@ -432,6 +432,10 @@ export const BotRegistryRecordSchema = looseObject({
   primarySessionId: Id.nullable().optional(),
   model: z.string().max(200).nullable().optional(),
   effort: z.string().max(100).nullable().optional(),
+  /** Built-in system worker bots (`monitor` / `reporter`): when true, inherit Chief's active executor & model/effort unless overridden. */
+  followChiefConfig: z.boolean().optional(),
+  /** True when the effective executor & model/effort returned on this record are currently resolved from Chief. */
+  inheritedFromChief: z.boolean().optional(),
   permissionMode: BotPermissionModeSchema.optional(),
   /** Engine-native permission mode id (e.g. Antigravity 'turbo'/'auto'/'accept-edits'/'default'/'plan', Claude 'bypassPermissions'/'acceptEdits'/'default'/'plan', Codex/DSH 'danger-full-access'/'workspace-write'/'read-only'). */
   permissionModeId: z.string().min(1).max(80).nullable().optional(),
@@ -601,8 +605,10 @@ export const BotSwitchHandoffSummarySchema = looseObject({
 export type BotSwitchHandoffSummary = z.infer<typeof BotSwitchHandoffSummarySchema>
 
 export const BotSwitchModeRequestSchema = looseObject({
-  executionMode: BotExecutionModeSchema,
+  executionMode: BotExecutionModeSchema.optional(),
   executorKind: BotExecutorKindSchema.optional(),
+  /** Built-in system worker bots (`monitor` / `reporter`): set true to reset executor & model/effort back to dynamically following Chief. */
+  followChiefConfig: z.boolean().optional(),
   targetDeviceId: Id.nullable().optional(),
   targetAgentId: Id.nullable().optional(),
   declaredCapabilities: ExecutorCapabilityDeclarationSchema.partial().optional(),
@@ -619,7 +625,10 @@ export const BotSwitchModeRequestSchema = looseObject({
   permissionMode: BotPermissionModeSchema.optional(),
   /** Optional target engine-native permission mode id applied atomically with the executor switch. */
   permissionModeId: z.string().min(1).max(80).nullable().optional(),
-})
+}).refine(
+  (v) => v.followChiefConfig === true || v.executionMode !== undefined,
+  { message: 'executionMode is required unless followChiefConfig is true' },
+)
 export type BotSwitchModeRequest = z.infer<typeof BotSwitchModeRequestSchema>
 
 export const BotSwitchModeResultSchema = looseObject({

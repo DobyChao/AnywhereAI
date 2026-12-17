@@ -337,6 +337,11 @@
   border: 1px solid color-mix(in srgb, var(--terra) 40%, transparent);
   background: var(--terra-soft);
   margin: 0 0 18px;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 .sources-auth-banner-head {
   display: flex;
@@ -1368,10 +1373,45 @@
   margin: 16px 0;
   font-size: 13px;
   line-height: 1.7;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 .sources-error {
   border-color: #c35b55;
   color: #b04742;
+}
+.sources-error-block {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.sources-oauth-reconnect {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.sources-oauth-reconnect.is-compact {
+  margin-top: 2px;
+}
+.sources-oauth-waiting,
+.sources-oauth-actions-row,
+.sources-oauth-settings-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.sources-oauth-err {
+  font-size: 12px;
+  color: var(--danger);
+  line-height: 1.5;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 .sources-protocol {
   border: 1px solid var(--line);

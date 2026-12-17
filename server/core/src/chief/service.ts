@@ -24,7 +24,8 @@ import { Rules } from './rules.ts'
 import { ToolRouter } from './tools.ts'
 import { BrowserService } from '../browser/service.ts'
 import { McpServer } from './mcp.ts'
-import { completeDispatches, isSuppressedDispatchTurn, recoverDispatches } from './receipts.ts'
+import { boundReceiptReplySummary, completeDispatches, isSuppressedDispatchTurn, RECEIPT_BUBBLE_MAX_CHARS, recoverDispatches } from './receipts.ts'
+import { repairTruncatedMarkdown } from '../digest/markdown-bound.ts'
 import { hasMatchingDispatchReceipt, reportUserTurnToSupervisor } from './user-turn-report.ts'
 import { ChiefModelConfigStore } from './model-config.ts'
 
@@ -222,9 +223,23 @@ export class ChiefService {
           ...(!priv && e.replySummary ? { replySummary: e.replySummary } : {}), details: { turn: e.turn, outcome: e.outcome, startedBy: e.startedBy, privacy: e.privacy } })
         this.stuck.delete(e.sessionId)
         const suppressedTurn = matchedReceipt && await isSuppressedDispatchTurn(this.hub.db, e.sessionId, e.turn)
+        let taskResultSummary: string | undefined
+        if (!suppressedTurn && !priv) {
+          let fullReply: string | null = null
+          if (e.outcome === 'done') {
+            const dRow = (await this.hub.db.query<{ reply_text: string | null }>(
+              `SELECT reply_text FROM session_digest_entry WHERE session_id = $1 AND turn = $2 LIMIT 1`,
+              [e.sessionId, e.turn],
+            )).rows[0]
+            fullReply = dRow?.reply_text ?? null
+          }
+          taskResultSummary = fullReply && fullReply.trim() !== ''
+            ? boundReceiptReplySummary(fullReply, RECEIPT_BUBBLE_MAX_CHARS)
+            : (e.replySummary ? repairTruncatedMarkdown(e.replySummary) : undefined)
+        }
         const ch = suppressedTurn
           ? undefined
-          : await this.tasks.onSessionTurn(e.sessionId, e.outcome, !priv && e.replySummary ? e.replySummary : undefined, { turn: e.turn })
+          : await this.tasks.onSessionTurn(e.sessionId, e.outcome, taskResultSummary, { turn: e.turn })
         if (ch && ch.task.state !== 'paused_by_human') {
           this.events.emit({ kind: ch.task.state === 'failed' ? 'task_failed' : 'task_review', sessionId: e.sessionId, taskId: ch.task.id, summary: `task ${ch.task.id} "${ch.task.title}" -> ${ch.task.state}`.slice(0, 1_000), ...(!priv && e.replySummary ? { replySummary: e.replySummary } : {}), details: { taskId: ch.task.id, origin: ch.task.origin } })
         }

@@ -10,7 +10,7 @@
  */
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
 import { AlertTriangle, CheckCircle2, ChevronDown, ChevronRight, Copy, ExternalLink, FileText, Globe, History, KeyRound, Play, RefreshCw, RotateCw, ShieldCheck, ShieldOff, XCircle } from 'lucide-react'
-import { Button, Overlay, Pill, SecretInput, SelectField, cx, isImeEvent } from '../../ui'
+import { Button, Overlay, Pill, SecretInput, SelectField, Switch, cx, isImeEvent } from '../../ui'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { isApiError } from '../../lib/api/client'
@@ -31,6 +31,7 @@ import {
   listBotExecutors,
   listBotInjectionReceipts,
   normalizeCapabilityItemStatus,
+  resetBotToFollowChief,
   retryExternalBotJob,
   revokeExternalBotToken,
   rotateExternalBotToken,
@@ -128,6 +129,8 @@ export function BotExecutorPanel({
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
   const [selection, setSelection] = useState<ExecutorSelection>({ deviceId: '', agentKey: null })
+  const [followChiefDraft, setFollowChiefDraft] = useState(false)
+  const [followChiefBusy, setFollowChiefBusy] = useState(false)
   const [advancedOpen, setAdvancedOpen] = useState(false)
   const [switching, setSwitching] = useState(false)
   const [gracefulHandoff, setGracefulHandoff] = useState(true)
@@ -165,6 +168,7 @@ export function BotExecutorPanel({
         getBotRegistryDetail(botId).catch(() => null),
       ])
       setData(execRes)
+      setFollowChiefDraft(Boolean(execRes.bot.followChiefConfig))
       setReceipts(recRes.receipts ?? [])
       setSwitches(detailRes?.switches ?? [])
       if (extRes) {
@@ -208,6 +212,8 @@ export function BotExecutorPanel({
   }, [active, botId, load])
 
   const effectiveIsChief = Boolean(isChief || botId === 'chief' || data?.bot.kind === 'chief')
+  const isSystemWorker = data?.bot.kind === 'monitor' || data?.bot.kind === 'reporter'
+  const followChiefLockedUi = Boolean(isSystemWorker && followChiefDraft)
 
   const pickerModel = useMemo(
     () => buildEqualExecutorGroups({
@@ -245,11 +251,39 @@ export function BotExecutorPanel({
     [selected],
   )
   const submitAllowed = canSubmitExecutorCandidate(selected)
-  const executorChanged = Boolean(selected && !selected.isCurrent)
+  const leavingFollowChief = Boolean(isSystemWorker && data?.bot.followChiefConfig === true && !followChiefDraft)
+  const executorChanged = Boolean(selected && (!selected.isCurrent || leavingFollowChief))
   const canSubmitUnified = modelSection
-    ? (executorChanged ? submitAllowed : Boolean(extraDirty && onSaveExtra))
-    : submitAllowed
-  const busySubmit = switching || extraSaving
+    ? (!followChiefLockedUi && (executorChanged ? submitAllowed : Boolean(extraDirty && onSaveExtra)))
+    : (!followChiefLockedUi && submitAllowed)
+  const busySubmit = switching || extraSaving || followChiefBusy
+
+  const handleToggleFollowChief = async (nextFollow: boolean) => {
+    if (!botId || busySubmit) return
+    if (!nextFollow) {
+      setFollowChiefDraft(false)
+      return
+    }
+    if (data?.bot.followChiefConfig === true) {
+      setFollowChiefDraft(true)
+      return
+    }
+    setFollowChiefBusy(true)
+    try {
+      const res = await resetBotToFollowChief(botId, 'ui_toggle_follow_chief')
+      setFollowChiefDraft(true)
+      onUpdated?.(res.bot)
+      toast(t('settings.botExec.followChief.done', { name: botName }), { tone: 'ok' })
+      await load()
+    } catch (err) {
+      toast(
+        isApiError(err) ? errText(t, err.code, err.details, err.message) : errText(t, 'E_NETWORK'),
+        { tone: 'danger' },
+      )
+    } finally {
+      setFollowChiefBusy(false)
+    }
+  }
 
   const openVaultDoc = (docPath: string) => {
     if (!docPath) return
@@ -495,6 +529,55 @@ export function BotExecutorPanel({
           <p className="settings-hint">{t('common.loading')}</p>
         ) : data ? (
           <>
+            {isSystemWorker && (
+              <div className="bot-exec-follow-chief-card" data-testid="bot-exec-follow-chief-card">
+                <div className="bot-exec-follow-chief-head">
+                  <div className="stack gap-1 grow" style={{ minWidth: 0 }}>
+                    <div className="row gap-2 wrap" style={{ alignItems: 'center' }}>
+                      <strong>{t('settings.botExec.followChief.label')}</strong>
+                      {followChiefDraft && (
+                        <Pill tone="ok">{t('settings.botExec.followChief.badge')}</Pill>
+                      )}
+                    </div>
+                    <span className="settings-hint">{t('settings.botExec.followChief.hint')}</span>
+                  </div>
+                  <Switch
+                    checked={followChiefDraft}
+                    disabled={busySubmit}
+                    onChange={(next) => void handleToggleFollowChief(next)}
+                    label={t('settings.botExec.followChief.label')}
+                  />
+                </div>
+                {followChiefDraft && (
+                  <div className="bot-exec-follow-chief-summary" data-testid="bot-exec-follow-chief-summary">
+                    {data.chiefSummary?.executorKind === 'external-mcp' ? (
+                      <span className="settings-hint">{t('settings.botExec.followChief.externalFallback')}</span>
+                    ) : (
+                      <div className="settings-meta-chips">
+                        <span className="settings-meta-chip">
+                          {data.chiefSummary?.deviceName
+                            || (data.bot.executionMode === 'local'
+                              ? t('settings.botExec.mode.localShort')
+                              : t('settings.botExec.mode.serverShort'))}
+                        </span>
+                        <span className="settings-meta-chip">
+                          {data.bot.executorKind === 'dsh-builtin'
+                            ? t('botExecPicker.builtinEngine')
+                            : executorEngineDisplayName(data.bot.executorEngine, data.bot.executorKind)}
+                        </span>
+                        {(data.bot.model || data.chiefSummary?.model) && (
+                          <span className="settings-meta-chip">{data.bot.model || data.chiefSummary?.model}</span>
+                        )}
+                        {(data.bot.effort || data.chiefSummary?.effort) && (
+                          <span className="settings-meta-chip">{data.bot.effort || data.chiefSummary?.effort}</span>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
             {data.bot.executorKind === 'external-mcp' && (
               <div className="bot-exec-ext-active-bar" data-testid="bot-exec-ext-active-bar">
                 <Globe size={14} aria-hidden />
@@ -503,7 +586,7 @@ export function BotExecutorPanel({
             )}
 
             {/* Scheme A: Clean paired native Device + Engine selectors */}
-            {(() => {
+            {!followChiefLockedUi && (() => {
               const activeDevice: ExecutorDeviceGroup | undefined = resolvedPick.device
               const activeAgent: ExecutorAgentOption | undefined = resolvedPick.agent
               const visibleAgents = activeDevice ? visibleAgentsForEnginePicker(activeDevice.agents) : []
@@ -718,7 +801,7 @@ export function BotExecutorPanel({
               )
             })()}
 
-            {selected && blockingReasons.length > 0 && (
+            {!followChiefLockedUi && selected && blockingReasons.length > 0 && (
               <div className="bot-exec-reject-box" data-testid="bot-exec-blocking-reasons">
                 <span>{t('settings.botExec.blockingTitle')}</span>
                 <ul>
@@ -765,9 +848,9 @@ export function BotExecutorPanel({
               </div>
             )}
 
-            {modelSection && <div className="bot-exec-divider" aria-hidden />}
+            {!followChiefLockedUi && modelSection && <div className="bot-exec-divider" aria-hidden />}
 
-            {modelSection}
+            {!followChiefLockedUi && modelSection}
 
             {switching && (
               <div className="bot-exec-switching-bar" role="status">
@@ -801,7 +884,8 @@ export function BotExecutorPanel({
                   </Button>
                 </div>
 
-                {/* Handoff options tucked cleanly under Advanced (both enabled by default) */}
+                {/* Handoff options tucked cleanly under Advanced (hidden for stateless system worker bots) */}
+                {!isSystemWorker && (
                 <details className="bot-exec-fold" data-testid="bot-exec-handoff-options">
                   <summary>
                     <span className="row gap-2">
@@ -836,6 +920,7 @@ export function BotExecutorPanel({
                     <span className="settings-hint">{t('settings.botExec.handoff.note')}</span>
                   </div>
                 </details>
+                )}
 
                 {selected && (
                   <details className="bot-exec-fold" data-testid="bot-exec-parity-panel">
@@ -1280,6 +1365,7 @@ export function BotExecutorPanel({
                     {t('common.cancel')}
                   </Button>
                 )}
+                {!followChiefLockedUi && (
                 <Button
                   variant="primary"
                   disabled={!canSubmitUnified || busySubmit}
@@ -1298,6 +1384,7 @@ export function BotExecutorPanel({
                             ? t('settings.botExec.alreadyCurrent')
                             : t('settings.botExec.switchBtn')}
                 </Button>
+                )}
               </div>
             </div>
           </>

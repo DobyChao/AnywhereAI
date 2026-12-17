@@ -309,7 +309,7 @@ export async function resolveUserTurnSupervisor(
     resolveMonitorBot(hub.db, hub, hub.cfg).catch(() => null),
     resolveReporterBot(hub.db, hub, hub.cfg).catch(() => null),
   ])
-  if (agentId === mon?.agentId || agentId === rep?.agentId) return null
+  if (agentId === (mon?.botId ?? mon?.agentId) || agentId === (rep?.botId ?? rep?.agentId)) return null
 
   const proj = (await hub.db.query<{
     id: string; name: string; slug: string; bot_agent_id: string | null; bot_session_id: string | null

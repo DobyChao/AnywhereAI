@@ -9,7 +9,7 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { CloudDownload, KeyRound, Loader2, Sparkles, Star, Terminal } from 'lucide-react'
+import { ArrowLeft, CloudDownload, KeyRound, Loader2, Sparkles, Star, Terminal } from 'lucide-react'
 import { AiMark, Check, Plus, Search, X } from '../../ui/icons'
 import { Button, Pill, SecretInput, cx } from '../../ui'
 import { createImeGuard, isImeEvent } from '../../ui/ime'
@@ -35,6 +35,7 @@ import './settings.css'
 
 export interface QuickApiModalProps {
   open: boolean
+  onBack?: () => void
   onClose: () => void
   onReadyApi: (info: { model: string; models: string[]; latencyMs: number }) => void
   onUseLocalCli?: (cliId: 'claude' | 'codex') => void
@@ -45,7 +46,7 @@ export interface QuickApiModalProps {
 
 type ModelRow = { id: string; name?: string; source: 'gateway' | 'custom' }
 
-export function QuickApiModal({ open, onClose, onReadyApi, onUseLocalCli, title, subtitle, submitLabel }: QuickApiModalProps) {
+export function QuickApiModal({ open, onBack, onClose, onReadyApi, onUseLocalCli, title, subtitle, submitLabel }: QuickApiModalProps) {
   const t = useT()
   const bridge = window.aaSetup
   const [presetId, setPresetId] = useState<string>('deepseek')
@@ -429,10 +430,24 @@ export function QuickApiModal({ open, onClose, onReadyApi, onUseLocalCli, title,
       <div className="setup-modal-card is-quick-api">
         <header className="setup-modal-head">
           <div className="row gap-2 grow" style={{ alignItems: 'center', minWidth: 0 }}>
+            {onBack && (
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                icon={ArrowLeft}
+                className="setup-modal-back"
+                data-testid="quick-api-back-btn"
+                disabled={busy}
+                onClick={onBack}
+              >
+                {t('common.back')}
+              </Button>
+            )}
             <span className="agent-setup-hero-mark" aria-hidden><AiMark size={16} strokeWidth={2} /></span>
             <div className="stack" style={{ minWidth: 0 }}>
-              <strong>{modalTitle}</strong>
-              <span className="settings-hint">{modalSub}</span>
+              <strong className="clamp-1">{modalTitle}</strong>
+              {subtitle && <span className="settings-hint">{modalSub}</span>}
             </div>
           </div>
           <button type="button" className="icon-btn" aria-label={t('common.close')} onClick={onClose} disabled={busy}>

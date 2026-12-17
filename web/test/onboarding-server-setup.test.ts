@@ -123,6 +123,7 @@ async function _loadBundle() {
         import { AgentSetupChat, buildBundledDshPrompt, buildExternalAgentPrompt, getInstallFailureSuggestions } from './src/pages/settings/AgentSetupChat'
         import {
           SetupAgentModal,
+          QuickApiModal,
           clampModalBox,
           computeResizedModalBox,
           computeMovedModalBox,
@@ -130,6 +131,7 @@ async function _loadBundle() {
           settleSetupProgressOnIdle,
           resolveSetupProgressDisplay,
         } from './src/pages/settings/SetupAgentModal'
+        import { QuickApiModal } from './src/pages/settings/QuickApiModal'
         import Onboarding from './src/pages/settings/Onboarding'
         import { MobileOnboarding, resolveMobileFallbackUrl, validateMobileTargetUrl } from './src/pages/settings/MobileOnboarding'
         import { checkServer, isSystemBootstrapDoc } from './src/lib/setup'
@@ -149,6 +151,7 @@ async function _loadBundle() {
           ServerSetupGuide,
           AgentSetupChat,
           SetupAgentModal,
+          QuickApiModal,
           clampModalBox,
           computeResizedModalBox,
           computeMovedModalBox,
@@ -647,4 +650,56 @@ test('SetupAgentModal progress display pauses when agent stops waiting for user 
   }
   assert.equal(mod.settleSetupProgressOnIdle(running100)?.status, 'done')
   assert.equal(mod.settleSetupProgressOnIdle(running100)?.messageKey, 'setup.agentSetup.progressDone')
+})
+
+test('Bug 2: Server Agent one-click setup modals render minimal Back buttons and wire return paths across all entry points', async () => {
+  const mod = await loadBundle()
+  ensureDomStubs(true)
+
+  for (const lang of ['zh', 'en'] as const) {
+    mod.__setTestLang(lang)
+    const render = (node: unknown) =>
+      mod.renderToStaticMarkup(mod.React.createElement(mod.I18nProvider, { lang }, node))
+
+    // SetupAgentModal renders explicit Back button when onBack is passed, and omits redundant setupAgent.sub copy
+    const setupWithBack = render(mod.React.createElement(mod.SetupAgentModal, {
+      open: true,
+      mode: 'install-remote',
+      engine: 'api',
+      onBack: () => {},
+      onClose: () => {},
+    }))
+    assert.ok(setupWithBack.includes('data-testid="setup-agent-back-btn"'), `SetupAgentModal must render back button (${lang})`)
+    assert.ok(setupWithBack.includes(lang === 'zh' ? '返回' : 'Back'))
+    assert.ok(!setupWithBack.includes(mod.zh['setupAgent.sub']), 'SetupAgentModal header must stay minimal without redundant subtitle')
+    assert.ok(!setupWithBack.includes(mod.en['setupAgent.sub']), 'SetupAgentModal header must stay minimal without redundant subtitle')
+
+    const setupWithoutBack = render(mod.React.createElement(mod.SetupAgentModal, {
+      open: true,
+      mode: 'install-remote',
+      engine: 'api',
+      onClose: () => {},
+    }))
+    assert.ok(!setupWithoutBack.includes('data-testid="setup-agent-back-btn"'), 'SetupAgentModal omits back button when onBack is not provided')
+
+    // QuickApiModal renders matching Back button when onBack is passed
+    const quickWithBack = render(mod.React.createElement(mod.QuickApiModal, {
+      open: true,
+      onBack: () => {},
+      onClose: () => {},
+      onDone: () => {},
+    }))
+    assert.ok(quickWithBack.includes('data-testid="quick-api-back-btn"'), `QuickApiModal must render back button (${lang})`)
+    assert.ok(quickWithBack.includes(lang === 'zh' ? '返回' : 'Back'))
+  }
+
+  // Verify all 4 entry points wire onBack and restore prior sheet/view without dropping config state
+  const serverSrc = readFileSync(resolve(webRoot, 'src/pages/settings/Server.tsx'), 'utf8')
+  const onbSrc = readFileSync(resolve(webRoot, 'src/pages/settings/Onboarding.tsx'), 'utf8')
+  const dockSrc = readFileSync(resolve(webRoot, 'src/features/devices/ServerModeDock.tsx'), 'utf8')
+  const chatSrc = readFileSync(resolve(webRoot, 'src/pages/settings/AgentSetupChat.tsx'), 'utf8')
+  assert.ok(serverSrc.includes('agentReturnSheet') && serverSrc.includes('server-cli-back-btn'))
+  assert.ok(onbSrc.includes('setupAgentReturnSheet') && onbSrc.includes('onb-cli-back-btn'))
+  assert.ok(dockSrc.includes('onBack={() => {') && dockSrc.includes('setUpgradeOpen(true)'))
+  assert.ok(chatSrc.includes('onBack={() => setQuickApiOpen(false)}') && chatSrc.includes('setSetupAgentOpen(false)'))
 })

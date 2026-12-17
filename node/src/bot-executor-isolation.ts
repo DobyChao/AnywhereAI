@@ -12,7 +12,8 @@
  *  - Zero personal MCP servers and zero personal hooks/plugins/CLAUDE.md; preserves executor native tools on normal
  *    project/workspace paths while guarding sensitive host credential/config/rc/system paths.
  */
-import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { randomBytes } from 'node:crypto'
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path'
 import type { BotKind, ParamsOf } from '@anywhereai/protocol'
@@ -53,6 +54,8 @@ export interface ResolvedBotRuntime {
   readonly authMode?: 'api_key' | 'host_oauth' | undefined
   readonly acpAppDataDir?: string | undefined
   readonly acpAuthMode?: 'api_key' | 'host_oauth' | undefined
+  /** Strictly-scoped non-credential runtime subdirs owned by this Bot (e.g. Antigravity `aa-bot-<id>/{mcp,brain}`). */
+  readonly acpSafeDataDirs?: readonly string[] | undefined
 }
 
 const SAFE_ENV_ALLOWLIST = [
@@ -340,6 +343,27 @@ export interface BotSensitivePathCheckOptions {
   readonly vaultRoot?: string | undefined
   /** This Bot's own isolated workspace directory (exempted from ancestor `/var/lib/anywhereai-chief` / `~/.anywhereai` blocks unless escaped via symlink/`..`). */
   readonly botWorkspaceDir?: string | undefined
+  /** Additional strictly-scoped non-credential runtime dirs owned by this Bot (e.g. Antigravity's own `aa-bot-<id>/{mcp,brain}`, never covering `antigravity-oauth-token`). */
+  readonly botExtraAllowedDirs?: readonly string[] | undefined
+}
+
+/**
+ * Derive this Bot's own safe non-credential runtime subdirectories (Antigravity `mcp/` schemas and `brain/` spilled tool outputs).
+ * Intentionally excludes the parent `aa-bot-<id>/` root so sibling `antigravity-oauth-token` stays strictly blocked.
+ */
+export function resolveBotSafeRuntimeDirs(
+  rt?: Pick<ResolvedBotRuntime, 'acpAppDataDir' | 'acpSafeDataDirs' | 'isolatedEnv' | 'homeDir' | 'hostHomeDir'> | null,
+): string[] {
+  if (!rt) return []
+  if (Array.isArray(rt.acpSafeDataDirs) && rt.acpSafeDataDirs.length > 0) {
+    return [...rt.acpSafeDataDirs]
+  }
+  const appDir = rt.acpAppDataDir?.trim()
+  if (!appDir) return []
+  const baseHome = rt.isolatedEnv?.['HOME']?.trim() || rt.hostHomeDir?.trim() || rt.homeDir?.trim()
+  if (!baseHome) return []
+  const root = join(baseHome, '.gemini', appDir)
+  return [join(root, 'mcp'), join(root, 'brain')]
 }
 
 export interface BotSensitivePathResult {
@@ -393,17 +417,21 @@ export function checkBotSensitiveHostPath(
   }
 
   // Exempt paths whose lexical AND symlink-canonical targets all remain strictly inside THIS Bot's own
-  // isolated workspace directory (e.g. `/var/lib/anywhereai-chief/node/bot-executors/<bot>/<engine>/workspace`
-  // on Linux servers or `~/.anywhereai/node/.../bot-executors/<bot>/<engine>/workspace` on macOS).
-  // Symlink escapes or `..` traversals out of `workspaceDir` produce a candidate outside `workspaceRoots`,
-  // so they are NOT exempted and remain strictly blocked below.
-  const workspaceRoots = opts.botWorkspaceDir?.trim() ? expandPathVariants([opts.botWorkspaceDir]) : []
-  const withinBotWorkspace =
-    workspaceRoots.length > 0
+  // isolated workspace or safe non-credential runtime subdirs (e.g. `/var/lib/anywhereai-chief/node/bot-executors/<bot>/<engine>/workspace`
+  // or `/var/lib/anywhereai-chief/home/.gemini/aa-bot-<id>/{mcp,brain}` on Linux servers).
+  // Sibling credential files (such as `aa-bot-<id>/antigravity-oauth-token`), symlink escapes, or `..` traversals
+  // out of these roots produce a candidate outside `safeBotRoots`, so they are NOT exempted and remain strictly blocked below.
+  const rawSafeDirs = [
+    ...(opts.botWorkspaceDir?.trim() ? [opts.botWorkspaceDir] : []),
+    ...(opts.botExtraAllowedDirs ?? []),
+  ]
+  const safeBotRoots = rawSafeDirs.length > 0 ? expandPathVariants(rawSafeDirs) : []
+  const withinBotOwnSafeDir =
+    safeBotRoots.length > 0
     && candidates.size > 0
-    && [...candidates].every((c) => workspaceRoots.some((wr) => pathWithin(c, wr)))
+    && [...candidates].every((c) => safeBotRoots.some((wr) => pathWithin(c, wr)))
 
-  if (!withinBotWorkspace) {
+  if (!withinBotOwnSafeDir) {
     // 2. Host system secret paths
     const sysDenied = expandPathVariants(BOT_SENSITIVE_SYSTEM_PATHS)
     for (const c of candidates) {
@@ -574,9 +602,13 @@ function escapeRegExp(raw: string): string {
   return raw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
-function maskSafeBotWorkspaceRefs(commandText: string, botWorkspaceDir?: string): string {
-  if (!botWorkspaceDir?.trim()) return commandText
-  const roots = expandPathVariants([botWorkspaceDir]).sort((a, b) => b.length - a.length)
+function maskSafeBotWorkspaceRefs(commandText: string, botWorkspaceDir?: string, botExtraAllowedDirs?: readonly string[]): string {
+  const rawDirs = [
+    ...(botWorkspaceDir?.trim() ? [botWorkspaceDir] : []),
+    ...(botExtraAllowedDirs ?? []),
+  ]
+  if (rawDirs.length === 0) return commandText
+  const roots = expandPathVariants(rawDirs).sort((a, b) => b.length - a.length)
   let out = commandText
   for (const root of roots) {
     const cleanRoot = root.replace(/[\\/]+$/, '')
@@ -612,7 +644,7 @@ export function checkBotCommandSensitivePaths(
       if (!chk.ok) return chk
     }
   }
-  const regexSubject = maskSafeBotWorkspaceRefs(clean, opts.botWorkspaceDir)
+  const regexSubject = maskSafeBotWorkspaceRefs(clean, opts.botWorkspaceDir, opts.botExtraAllowedDirs)
   if (
     BOT_COMMAND_SENSITIVE_HOME_RE.test(regexSubject)
     || BOT_COMMAND_SENSITIVE_SUBPATH_RE.test(regexSubject)
@@ -626,6 +658,7 @@ export function checkBotCommandSensitivePaths(
 export interface BotToolPolicyOptions extends BotSensitivePathCheckOptions {
   readonly allowedMcpServerNames: readonly string[]
   readonly botHomeDir?: string | undefined
+  readonly botKind?: BotKind | undefined
   readonly engine?: 'claude' | 'codex' | 'antigravity' | undefined
   readonly permissionMode?: 'read' | 'write' | 'full' | undefined
   /** Exact engine-native permission mode id (e.g. Antigravity 'turbo'/'auto'/'accept-edits'/'default'/'plan', Claude 'bypassPermissions'/'acceptEdits'/'default'/'plan', Codex 'danger-full-access'/'workspace-write'/'read-only'). */
@@ -797,6 +830,34 @@ export function evaluateBotToolPermission(
         category: 'sensitive_path_blocked',
         reason: `Bot security boundary blocked native command "${clean}": ${res.reason ?? 'sensitive host path'}.`,
       }
+    }
+  }
+
+  // 2b. Headless background worker bots (`monitor` / `reporter`):
+  //     Strictly operate through `anywhere` & `anywhere-memory` MCP (already allowed in step 1 above).
+  //     Never prompt a human (`action: 'ask'` would deadlock a headless worker), never run shell commands,
+  //     never read arbitrary host files outside the isolated bot sandbox, and never write local files instead of Vault MCP.
+  if (opts.botKind === 'monitor' || opts.botKind === 'reporter') {
+    const lowerWorkerTool = clean.toLowerCase()
+    const isInteractiveAsk = lowerWorkerTool === 'askuserquestion' || lowerWorkerTool === 'ask_question'
+    const isReadOnlyTool =
+      BOT_READ_ONLY_NATIVE_TOOLS.has(lowerWorkerTool)
+      || opts.acpToolKind === 'read'
+      || opts.acpToolKind === 'search'
+      || opts.acpToolKind === 'think'
+    if (
+      !isInteractiveAsk
+      && commands.length === 0
+      && isReadOnlyTool
+      && (paths.length === 0 || paths.every((p) => isBotPathWithinWorkspace(p, opts)))
+    ) {
+      return { allowed: true, action: 'allow', category: 'native_tool' }
+    }
+    return {
+      allowed: false,
+      action: 'deny',
+      category: 'permission_mode_blocked',
+      reason: `Headless ${opts.botKind} worker blocked native tool "${clean}". Use anywhere / anywhere-memory MCP tools (doc_list, doc_read${opts.botKind === 'reporter' ? ', doc_write, report_deliver' : ', candidate_write, window_skip'}) instead.`,
     }
   }
 
@@ -1114,6 +1175,12 @@ function stageAntigravityHostOAuthToken(hostHome: string, acpAppDataDir: string)
 }
 
 /** Materialize the per-Bot isolated config directory, MCP config, and scrubbed environment on disk (`0o700`/`0o600`). */
+function writeFileAtomicSync(filePath: string, content: string, mode = 0o600): void {
+  const tmpPath = `${filePath}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`
+  writeFileSync(tmpPath, content, { mode })
+  renameSync(tmpPath, filePath)
+}
+
 export function materializeBotExecutorSandbox(opts: {
   dataDir: string
   hubUrl: string
@@ -1152,6 +1219,7 @@ export function materializeBotExecutorSandbox(opts: {
   let authMode: 'api_key' | 'host_oauth' | undefined
   let acpAppDataDir: string | undefined
   let acpAuthMode: 'api_key' | 'host_oauth' | undefined
+  let acpSafeDataDirs: string[] | undefined
   const hostHome = opts.parentEnv?.['HOME']?.trim() || homedir()
   if (runtime.executorEngine === 'claude') {
     isolatedEnv['CLAUDE_CODE_DISABLE_AUTO_MEMORY'] = '1'
@@ -1196,7 +1264,7 @@ export function materializeBotExecutorSandbox(opts: {
     }
 
     // Clean empty settings.json inside isolated configDir (zero personal hooks/plugins/env)
-    writeFileSync(join(configDir, 'settings.json'), '{}\n', { mode: 0o600 })
+    writeFileAtomicSync(join(configDir, 'settings.json'), '{}\n', 0o600)
 
     const servers: Record<string, { type: 'http'; url: string; headers: Record<string, string> }> = {
       anywhere: {
@@ -1218,7 +1286,7 @@ export function materializeBotExecutorSandbox(opts: {
       }
     }
     mcpConfigPath = join(configDir, 'mcp-config.json')
-    writeFileSync(mcpConfigPath, `${JSON.stringify({ mcpServers: servers }, null, 2)}\n`, { mode: 0o600 })
+    writeFileAtomicSync(mcpConfigPath, `${JSON.stringify({ mcpServers: servers }, null, 2)}\n`, 0o600)
   } else if (runtime.executorEngine === 'antigravity') {
     // Antigravity (`agy acp`) isolated runtime:
     //  - Dedicated relative `--app-data-dir aa-bot-<safeBotId>` (never touches personal `~/.gemini/antigravity`)
@@ -1237,6 +1305,9 @@ export function materializeBotExecutorSandbox(opts: {
       isolatedEnv['HOME'] = hostHome
       stageAntigravityHostOAuthToken(hostHome, acpAppDataDir)
     }
+    const appDataHome = isolatedEnv['HOME'] || homeDir
+    const appDataRoot = join(appDataHome, '.gemini', acpAppDataDir)
+    acpSafeDataDirs = [join(appDataRoot, 'mcp'), join(appDataRoot, 'brain')]
     const servers: Record<string, { type: 'http'; url: string; headers: Record<string, string> }> = {
       anywhere: {
         type: 'http',
@@ -1257,7 +1328,7 @@ export function materializeBotExecutorSandbox(opts: {
       }
     }
     mcpConfigPath = join(configDir, 'mcp-config.json')
-    writeFileSync(mcpConfigPath, `${JSON.stringify({ mcpServers: servers, appDataDir: acpAppDataDir, authMode: acpAuthMode }, null, 2)}\n`, { mode: 0o600 })
+    writeFileAtomicSync(mcpConfigPath, `${JSON.stringify({ mcpServers: servers, appDataDir: acpAppDataDir, authMode: acpAuthMode }, null, 2)}\n`, 0o600)
   } else {
     // Codex isolated CODEX_HOME + symlinks inside isolated HOME so even `.codex-gw` wrappers resolve strictly here!
     isolatedEnv['CODEX_HOME'] = configDir
@@ -1269,7 +1340,7 @@ export function materializeBotExecutorSandbox(opts: {
     if (openaiKey) {
       authMode = 'api_key'
       isolatedEnv['OPENAI_API_KEY'] = openaiKey
-      writeFileSync(join(configDir, 'auth.json'), `${JSON.stringify({ OPENAI_API_KEY: openaiKey }, null, 2)}\n`, { mode: 0o600 })
+      writeFileAtomicSync(join(configDir, 'auth.json'), `${JSON.stringify({ OPENAI_API_KEY: openaiKey }, null, 2)}\n`, 0o600)
     } else {
       // No per-Bot OpenAI API key configured: keep CODEX_HOME, config.toml, MCPs, and history 100% isolated,
       // and stage ONLY OAuth tokens (never personal OPENAI_API_KEY or config.toml) if the host signed in via OAuth.
@@ -1293,7 +1364,7 @@ export function materializeBotExecutorSandbox(opts: {
                 tokens,
                 ...(typeof parsed['last_refresh'] === 'string' ? { last_refresh: parsed['last_refresh'] } : {}),
               }
-              writeFileSync(join(configDir, 'auth.json'), `${JSON.stringify(oauthOnly, null, 2)}\n`, { mode: 0o600 })
+              writeFileAtomicSync(join(configDir, 'auth.json'), `${JSON.stringify(oauthOnly, null, 2)}\n`, 0o600)
               stagedOAuth = true
               break
             }
@@ -1365,7 +1436,7 @@ export function materializeBotExecutorSandbox(opts: {
       )
     }
     mcpConfigPath = join(configDir, 'config.toml')
-    writeFileSync(mcpConfigPath, `${tomlLines.join('\n')}\n`, { mode: 0o600 })
+    writeFileAtomicSync(mcpConfigPath, `${tomlLines.join('\n')}\n`, 0o600)
   }
 
   const workingDir = resolveBotWorkingDir({ workspaceDir, hostHomeDir: hostHome }, opts.cwd)
@@ -1398,5 +1469,6 @@ export function materializeBotExecutorSandbox(opts: {
     ...(authMode !== undefined ? { authMode } : {}),
     ...(acpAppDataDir !== undefined ? { acpAppDataDir } : {}),
     ...(acpAuthMode !== undefined ? { acpAuthMode } : {}),
+    ...(acpSafeDataDirs !== undefined ? { acpSafeDataDirs } : {}),
   }
 }

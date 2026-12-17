@@ -3,18 +3,25 @@
  * Stays light and collapsible by default so the sidebar breathes, while keeping full metrics,
  * warnings, and custom bot rules one click away.
  */
-import { useState, type ReactElement } from 'react'
-import { ChevronDown, ChevronUp } from 'lucide-react'
+import { useMemo, useState, type ReactElement } from 'react'
+import { ChevronDown, ChevronUp, SlidersHorizontal } from 'lucide-react'
+import type { Agent } from '../../data/types'
 import { useLang, useT } from '../../lib/i18n'
 import { relTime } from '../../lib/format'
-import { Button, Card } from '../../ui'
+import { Button, Card, Pill } from '../../ui'
+import { executorEngineDisplayName } from '../../lib/api/botExecutors'
 import { monitorTone, monitorTodayCandidates, useMonitor, type MonitorData } from '../../lib/api/monitor'
+import { useLiveAgents } from '../live/useLive'
+import { isMonitorAgent } from '../chat/botUi'
 import { BuiltinBotRulesModal, BuiltinBotRuleTriggerButton } from '../bots/BuiltinBotRules'
+import { BotSettingsModal } from '../bots/BotSettingsModal'
 
 export function MonitorCard(): ReactElement {
   const t = useT(), lang = useLang()
   const monitor = useMonitor()
+  const liveAgents = useLiveAgents()
   const [rulesOpen, setRulesOpen] = useState(false)
+  const [configOpen, setConfigOpen] = useState(false)
   const [expanded, setExpanded] = useState(false)
   const m = monitor.data
   const tone = monitorTone(m)
@@ -22,11 +29,39 @@ export function MonitorCard(): ReactElement {
   const todayWindows = m?.today.windows
   const activeSessions = m?.workerSessions?.active ?? 0
   const lastIso = safeIsoOf(m?.lastProcessedAt)
+  const monitorAgent = useMemo<Agent | null>(() => {
+    const found = liveAgents.data.find((a) => isMonitorAgent(a, m?.agentId ?? null))
+    if (found) return found
+    if (!m) return null
+    const id = m.bot?.botId || m.agentId || 'ag_monitor'
+    return {
+      id,
+      botId: id,
+      name: m.name || t('sources.monitor.title'),
+      role: '',
+      kind: 'server-bot',
+      deviceId: m.bot?.deviceId ?? null,
+      deviceName: m.bot?.deviceName,
+      state: m.bot?.online ? 'idle' : 'offline',
+      model: m.bot?.model || m.model || '',
+      tokensToday: m.today.tokens,
+      docScope: { read: '*', write: '' },
+      ...(m.bot?.executionMode ? { executionMode: m.bot.executionMode } : {}),
+      ...(m.bot?.executorKind ? { executorKind: m.bot.executorKind } : {}),
+      ...(m.bot?.executorEngine ? { executorEngine: m.bot.executorEngine } : {}),
+      ...(m.bot?.followChiefConfig !== undefined ? { followChiefConfig: m.bot.followChiefConfig } : {}),
+    }
+  }, [liveAgents.data, m, t])
+  const engineLabel = m?.bot?.executorKind
+    ? (m.bot.executorKind === 'dsh-builtin'
+        ? t('botExecPicker.builtinEngine')
+        : executorEngineDisplayName(m.bot.executorEngine, m.bot.executorKind))
+    : ''
   const runnerLabel =
     m === null
       ? t('common.loading')
       : m.mode === 'bot'
-        ? (m.bot?.deviceName || '—')
+        ? [m.bot?.deviceName, engineLabel].filter(Boolean).join(' / ') || '—'
         : t('sources.monitor.mode.worker')
 
   return (
@@ -93,7 +128,10 @@ export function MonitorCard(): ReactElement {
           <dl className="sources-monitor-kv">
             <div>
               <dt>{t('sources.monitor.executorLabel')}</dt>
-              <dd>{runnerLabel}</dd>
+              <dd className="row gap-1 wrap" style={{ alignItems: 'center' }}>
+                <span>{runnerLabel}</span>
+                {m?.bot?.followChiefConfig && <Pill>{t('settings.botExec.followChief.badge')}</Pill>}
+              </dd>
             </div>
             <div>
               <dt>{t('sources.monitor.modelLabel')}</dt>
@@ -108,6 +146,19 @@ export function MonitorCard(): ReactElement {
               <dd className="tabular">{m ? (todayWindows ?? '—') : '—'}</dd>
             </div>
           </dl>
+          {monitorAgent && (
+            <div className="row gap-2" style={{ marginTop: 8 }}>
+              <Button
+                size="sm"
+                variant="secondary"
+                icon={SlidersHorizontal}
+                data-testid="monitor-card-configure-btn"
+                onClick={() => setConfigOpen(true)}
+              >
+                {t('settings.daily.configureBot')}
+              </Button>
+            </div>
+          )}
           {lastIso && (
             <p className="sources-monitor-last">
               {t('sources.monitor.lastRun', { time: relTime(lastIso, lang) })}
@@ -118,6 +169,17 @@ export function MonitorCard(): ReactElement {
       )}
 
       <BuiltinBotRulesModal botKey={rulesOpen ? 'monitor' : null} onClose={() => setRulesOpen(false)} />
+      <BotSettingsModal
+        open={configOpen}
+        agent={monitorAgent}
+        initialTab="runtime"
+        live
+        allAgents={liveAgents.data}
+        onClose={() => setConfigOpen(false)}
+        onUpdated={async () => {
+          await Promise.all([monitor.refresh(), liveAgents.refresh()]).catch(() => undefined)
+        }}
+      />
     </Card>
   )
 }

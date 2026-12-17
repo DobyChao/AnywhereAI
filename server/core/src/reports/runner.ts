@@ -8,7 +8,14 @@
  * - Workers finish by calling MCP `report_deliver`, which persists the rich briefing and enqueues a hidden
  *   `report_handoff` wake so Super Agent relays full, user-useful details plus a floating-modal worker link chip.
  */
-import { BUILTIN_REPORTER_BOT_NAME, ProtocolError, isBuiltinReporterBotName } from '@anywhereai/protocol'
+import {
+  BUILTIN_REPORTER_BOT_NAME,
+  ProtocolError,
+  isBuiltinReporterBotName,
+  type BotExecutionMode,
+  type BotExecutorEngine,
+  type BotExecutorKind,
+} from '@anywhereai/protocol'
 import type { Config } from '../config.ts'
 import type { Db } from '../db/pool.ts'
 import type { Hub } from '../hub/hub.ts'
@@ -47,49 +54,92 @@ export const REPORTER_BOT_TOOLS = [
 ] as const
 
 export interface ResolvedReporterBot {
+  botId?: string
   agentId: string
   deviceId: string
   deviceName: string
   online: boolean
   state: string
   model?: string
+  effort?: string | null
+  executionMode?: BotExecutionMode
+  executorKind?: BotExecutorKind
+  executorEngine?: BotExecutorEngine
+  followChiefConfig?: boolean
+  inheritedFromChief?: boolean
 }
 
 /**
- * Resolve the built-in `报告员` server-bot across paired devices (mirroring `resolveMonitorBot`).
+ * Resolve the built-in `简报Bot` across Bot Registry (including Chief inheritance & custom CLI/ACP executors)
+ * and paired devices (mirroring `resolveMonitorBot`).
  */
 export async function resolveReporterBot(
   db: Db,
-  hub: Pick<Hub, 'isOnline'>,
+  hub: Pick<Hub, 'isOnline'> & { botRegistry?: Hub['botRegistry'] | undefined },
   cfg: Pick<Config, 'AA_REPORTER_AGENT_ID'>,
 ): Promise<ResolvedReporterBot | null> {
+  const regBot = hub.botRegistry
+    ? await hub.botRegistry.findBuiltinWorkerBot('reporter').catch(() => undefined)
+    : undefined
   const devs = (await db.query<{
     id: string
     name: string
-    node_hello: { agents?: { id: string; name?: string; kind?: string; state?: string; model?: string }[] } | null
+    node_hello: { agents?: { id: string; name?: string; kind?: string; state?: string; model?: string; engine?: { model?: string } }[] } | null
   }>(`SELECT id, name, node_hello FROM devices WHERE revoked_at IS NULL`)).rows
+
+  if (regBot && (regBot.executorKind === 'local-cli' || regBot.executorKind === 'acp') && regBot.hostDeviceId && regBot.hostAgentId) {
+    const hostDev = devs.find((d) => d.id === regBot.hostDeviceId)
+    const hostDecl = hostDev?.node_hello?.agents?.find((a) => a.id === regBot.hostAgentId)
+    if (hostDev && hostDecl) {
+      const online = hub.isOnline(hostDev.id)
+      const effModel = regBot.model ?? hostDecl.model ?? hostDecl.engine?.model
+      const rawState = hostDecl.state ?? 'idle'
+      const state = regBot.runtimeHealth === 'circuit_open' || regBot.circuitBreaker?.open === true
+        ? 'unavailable'
+        : (rawState === 'needs_login' && regBot.executorAuth?.configured === true ? 'ready' : rawState)
+      return {
+        botId: regBot.id,
+        agentId: hostDecl.id,
+        deviceId: hostDev.id,
+        deviceName: hostDev.name,
+        online,
+        state,
+        ...(effModel !== undefined ? { model: effModel } : {}),
+        ...(regBot.effort !== undefined ? { effort: regBot.effort } : {}),
+        executionMode: regBot.executionMode,
+        executorKind: regBot.executorKind,
+        ...(regBot.executorEngine ? { executorEngine: regBot.executorEngine } : {}),
+        ...(regBot.followChiefConfig !== undefined ? { followChiefConfig: regBot.followChiefConfig } : {}),
+        ...(regBot.inheritedFromChief !== undefined ? { inheritedFromChief: regBot.inheritedFromChief } : {}),
+      }
+    }
+    return null
+  }
 
   type Candidate = {
     devId: string
     devName: string
     online: boolean
-    decl: { id: string; name?: string; kind?: string; state?: string; model?: string }
+    preferredHost: boolean
+    decl: { id: string; name?: string; kind?: string; state?: string; model?: string; engine?: { model?: string } }
   }
   const exact: Candidate[] = []
   const byName: Candidate[] = []
   for (const dev of devs) {
     const online = hub.isOnline(dev.id)
+    const preferredHost = Boolean(regBot?.hostDeviceId && dev.id === regBot.hostDeviceId)
     for (const a of dev.node_hello?.agents ?? []) {
-      if (a.id === cfg.AA_REPORTER_AGENT_ID) exact.push({ devId: dev.id, devName: dev.name, online, decl: a })
-      else if (cfg.AA_REPORTER_AGENT_ID === 'ag_reporter' && a.kind === 'server-bot' && isBuiltinReporterBotName(a.name)) {
-        byName.push({ devId: dev.id, devName: dev.name, online, decl: a })
+      if (a.id === cfg.AA_REPORTER_AGENT_ID || (regBot?.executorKind === 'dsh-builtin' && a.kind === 'server-bot' && (a.id === regBot.id || a.id === regBot.hostAgentId))) {
+        exact.push({ devId: dev.id, devName: dev.name, online, preferredHost, decl: a })
+      } else if (cfg.AA_REPORTER_AGENT_ID === 'ag_reporter' && a.kind === 'server-bot' && isBuiltinReporterBotName(a.name)) {
+        byName.push({ devId: dev.id, devName: dev.name, online, preferredHost, decl: a })
       }
     }
   }
 
   let chosen: Candidate | undefined
   if (exact.length > 0) {
-    exact.sort((a, b) => Number(b.online) - Number(a.online))
+    exact.sort((a, b) => (Number(b.preferredHost) - Number(a.preferredHost)) || (Number(b.online) - Number(a.online)))
     chosen = exact[0]
   } else if (byName.length > 0) {
     const policySet = new Set(
@@ -97,17 +147,27 @@ export async function resolveReporterBot(
         `SELECT DISTINCT agent_id FROM agent_tool_policies WHERE tool='report_deliver' AND allowed=true`,
       )).rows.map((r) => r.agent_id),
     )
-    byName.sort((a, b) => (Number(policySet.has(b.decl.id)) - Number(policySet.has(a.decl.id))) || (Number(b.online) - Number(a.online)))
+    byName.sort((a, b) => (Number(b.preferredHost) - Number(a.preferredHost)) || (Number(policySet.has(b.decl.id)) - Number(policySet.has(a.decl.id))) || (Number(b.online) - Number(a.online)))
     chosen = byName[0]
   }
   if (!chosen) return null
+  const effModel = regBot?.model ?? chosen.decl.model ?? chosen.decl.engine?.model
   return {
+    botId: regBot?.id ?? chosen.decl.id,
     agentId: chosen.decl.id,
     deviceId: chosen.devId,
     deviceName: chosen.devName,
     online: chosen.online,
     state: chosen.decl.state ?? 'idle',
-    ...(chosen.decl.model !== undefined ? { model: chosen.decl.model } : {}),
+    ...(effModel !== undefined ? { model: effModel } : {}),
+    ...(regBot?.effort !== undefined ? { effort: regBot.effort } : {}),
+    ...(regBot ? {
+      executionMode: regBot.executionMode,
+      executorKind: regBot.executorKind,
+      ...(regBot.executorEngine ? { executorEngine: regBot.executorEngine } : {}),
+      ...(regBot.followChiefConfig !== undefined ? { followChiefConfig: regBot.followChiefConfig } : {}),
+      ...(regBot.inheritedFromChief !== undefined ? { inheritedFromChief: regBot.inheritedFromChief } : {}),
+    } : {}),
   }
 }
 
@@ -453,7 +513,8 @@ export class PeriodicReportRunner {
         timezone: opts.timezone,
         periodKey: scope.periodLabel,
         targetDocPath: scope.targetDocPath,
-        reporterBotId: bot.agentId,
+        reporterBotId: bot.botId ?? bot.agentId,
+        disklessMcp: Boolean(bot.executorKind && bot.executorKind !== 'dsh-builtin'),
         ...(priorReports.length > 0 ? { priorReports } : {}),
         ...(customRules ? { customRules } : {}),
       })
@@ -500,31 +561,52 @@ export class PeriodicReportRunner {
       session_id: string
       state: string
       s_state: string | null
+      s_device_id: string | null
+      s_agent_id: string | null
+      s_executor_kind: string | null
     }>(
-      `SELECT w.scope_key, w.session_id, w.state, s.state AS s_state
+      `SELECT w.scope_key, w.session_id, w.state, s.state AS s_state,
+              s.device_id AS s_device_id, s.agent_id AS s_agent_id, s.executor_kind AS s_executor_kind
          FROM report_worker_sessions w
          LEFT JOIN sessions s ON s.id = w.session_id
         WHERE w.scope_key = $1`,
       [scope.scopeKey],
     )).rows[0]
 
-    if (existing && existing.state === 'active' && existing.s_state !== null && existing.s_state !== 'archived') {
+    const targetExecutorKind = bot.executorKind ?? 'dsh-builtin'
+    const existingMatchesTarget = Boolean(
+      existing
+      && existing.state === 'active'
+      && existing.s_state !== null
+      && existing.s_state !== 'archived'
+      && existing.s_device_id === bot.deviceId
+      && existing.s_agent_id === bot.agentId
+      && (existing.s_executor_kind ?? 'dsh-builtin') === targetExecutorKind,
+    )
+    if (existingMatchesTarget && existing) {
       try {
         await this.d.hub.ensureDeviceSession(existing.session_id)
         return { sessionId: existing.session_id, recreated: false }
       } catch (e) {
         this.d.log.warn({ scopeKey: scope.scopeKey, err: (e as Error).message }, 'active report worker session lost on device; opening replacement')
       }
+    } else if (existing && existing.state === 'active' && existing.s_state !== null && existing.s_state !== 'archived') {
+      await this.d.hub.archiveSession(existing.session_id).catch(() => undefined)
     }
 
+    const isDsh = targetExecutorKind === 'dsh-builtin'
+    const cleanModel = bot.model && bot.model !== 'dsh-default' ? bot.model : undefined
     const opened = await this.d.hub.openSession({
       deviceId: bot.deviceId,
       agentId: bot.agentId,
       mode: 'new',
-      engineRef: bot.agentId,
+      ...(isDsh ? { engineRef: bot.agentId } : {}),
+      ...(bot.botId ? { botId: bot.botId } : {}),
+      ...(cleanModel ? { model: cleanModel } : {}),
+      ...(bot.effort ? { effort: bot.effort } : {}),
       worker: true,
-      permissionMode: 'read',
-      writes: false,
+      permissionMode: isDsh ? 'read' : 'write',
+      writes: !isDsh,
       startedBy: 'chief',
       title: scope.title,
     })
@@ -1325,7 +1407,7 @@ export class PeriodicReportRunner {
   private async resolveReporterSupervisorTarget(): Promise<string | null> {
     if (!this.d.hub.botOrg) return null
     const reporter = await resolveReporterBot(this.d.db, this.d.hub, this.d.cfg).catch(() => null)
-    const reporterId = reporter?.agentId ?? this.d.cfg.AA_REPORTER_AGENT_ID
+    const reporterId = reporter?.botId ?? reporter?.agentId ?? this.d.cfg.AA_REPORTER_AGENT_ID
     if (!reporterId) return null
     return this.d.hub.botOrg.resolveSupervisorWakeTarget(reporterId).catch(() => null)
   }

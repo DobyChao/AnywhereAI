@@ -443,3 +443,459 @@ test('Outlook, Feishu, Slack, and Discord OAuth2 popup flows work end-to-end', a
     await env.close()
   }
 })
+
+test('Feishu User OAuth regression: edited/renamed messages never wedge on E_CONFLICT, single-use refresh tokens stay serialized, and dropped sources reconnect cleanly', async () => {
+  const env = await makeEnv({ AA_CONNECTORS_AUTOSTART: 'true' })
+  const client = await env.pairDevice('qa-feishu-fix', 'client', 'full')
+
+  let tokenSeq = 1
+  let activeAccess = 'u_tok_1'
+  let activeRefresh = 'ur_ref_1'
+  let rejectRefresh = false
+  let refreshCalls = 0
+  let msgPhase: 'initial' | 'edited_and_new' | 'after_reconnect' = 'initial'
+
+  const mock = await startHttpMock((req, res, url, body) => {
+    res.setHeader('content-type', 'application/json')
+    if (url.pathname === '/fs/token') {
+      const payload = JSON.parse(body || '{}') as { grant_type?: string; refresh_token?: string }
+      if (payload.grant_type === 'authorization_code') {
+        tokenSeq++
+        activeAccess = `u_tok_${tokenSeq}`
+        activeRefresh = `ur_ref_${tokenSeq}`
+        rejectRefresh = false
+        res.end(JSON.stringify({ code: 0, access_token: activeAccess, refresh_token: activeRefresh, expires_in: 7200 }))
+        return
+      }
+      if (payload.grant_type === 'refresh_token') {
+        refreshCalls++
+        if (rejectRefresh || payload.refresh_token !== activeRefresh) {
+          res.statusCode = 400
+          res.end(JSON.stringify({ code: 20026, error: 'invalid_grant' }))
+          return
+        }
+        // Strict single-use refresh token rotation (just like Feishu Open Platform).
+        tokenSeq++
+        activeAccess = `u_tok_${tokenSeq}`
+        activeRefresh = `ur_ref_${tokenSeq}`
+        res.end(JSON.stringify({ code: 0, access_token: activeAccess, refresh_token: activeRefresh, expires_in: 7200 }))
+        return
+      }
+    }
+    if (url.pathname === '/fs/userinfo') {
+      res.end(JSON.stringify({ code: 0, data: { name: '樊智源' } }))
+      return
+    }
+    if (req.headers.authorization !== `Bearer ${activeAccess}`) {
+      res.end(JSON.stringify({ code: 99991668, msg: 'Invalid access token for authorization' }))
+      return
+    }
+    if (url.pathname === '/fs/open-apis/im/v1/chats') {
+      res.end(JSON.stringify({
+        code: 0,
+        data: { items: [{ chat_id: 'oc_group_1', name: '核心群', chat_mode: 'group' }], has_more: false },
+      }))
+      return
+    }
+    if (url.pathname === '/fs/open-apis/im/v1/messages') {
+      const pt = url.searchParams.get('page_token')
+      if (msgPhase === 'initial') {
+        res.end(JSON.stringify({
+          code: 0,
+          data: {
+            items: [{
+              message_id: 'om_edit_1',
+              msg_type: 'text',
+              create_time: '1765780165420',
+              update_time: '1765780165420',
+              updated: false,
+              sender: { id: 'ou_fan', sender_type: 'user' },
+              body: { content: JSON.stringify({ text: 'Original message v1' }) },
+            }],
+            has_more: false,
+          },
+        }))
+        return
+      }
+      if (msgPhase === 'edited_and_new') {
+        if (!pt) {
+          res.end(JSON.stringify({
+            code: 0,
+            data: {
+              items: [
+                {
+                  message_id: 'om_edit_1',
+                  msg_type: 'text',
+                  create_time: '1765780165420',
+                  update_time: '1765780199000',
+                  updated: true,
+                  sender: { id: 'ou_fan', sender_type: 'user' },
+                  body: { content: JSON.stringify({ text: 'Edited message v2' }) },
+                },
+                {
+                  message_id: 'om_new_2',
+                  msg_type: 'text',
+                  create_time: '1765780200100',
+                  update_time: '1765780200100',
+                  sender: { id: 'ou_fan', sender_type: 'user' },
+                  body: { content: JSON.stringify({ text: 'Draft across page 1' }) },
+                },
+              ],
+              has_more: true,
+              page_token: 'p2',
+            },
+          }))
+        } else {
+          // Return same message_id on page 2 with updated text to verify intra-batch dedup never throws E_CONFLICT!
+          res.end(JSON.stringify({
+            code: 0,
+            data: {
+              items: [{
+                message_id: 'om_new_2',
+                msg_type: 'text',
+                create_time: '1765780200100',
+                update_time: '1765780205000',
+                updated: true,
+                sender: { id: 'ou_fan', sender_type: 'user' },
+                body: { content: JSON.stringify({ text: 'Final message on page 2' }) },
+              }],
+              has_more: false,
+            },
+          }))
+        }
+        return
+      }
+      res.end(JSON.stringify({
+        code: 0,
+        data: {
+          items: [{
+            message_id: 'om_after_reconn_3',
+            msg_type: 'text',
+            create_time: '1765780300000',
+            update_time: '1765780300000',
+            sender: { id: 'ou_fan', sender_type: 'user' },
+            body: { content: JSON.stringify({ text: 'Synced after OAuth reconnect' }) },
+          }],
+          has_more: false,
+        },
+      }))
+      return
+    }
+    res.statusCode = 404
+    res.end('{}')
+  })
+
+  const waitFor = async (fn: () => Promise<boolean>, timeoutMs = 6_000) => {
+    const deadline = Date.now() + timeoutMs
+    while (Date.now() < deadline) {
+      if (await fn()) return
+      await new Promise((r) => setTimeout(r, 40))
+    }
+    throw new Error('waitFor timed out')
+  }
+
+  try {
+    // 1. Configure Feishu OAuth app and create a feishu_oauth source.
+    await env.http('PUT', '/api/v1/sources/oauth/apps/feishu', {
+      token: client.token,
+      body: {
+        clientId: 'fs-cid-reg',
+        clientSecret: 'fs-csec-reg',
+        extraConfig: {
+          authorizeUrl: `${mock.url}/fs/auth`,
+          tokenUrl: `${mock.url}/fs/token`,
+          userinfoUrl: `${mock.url}/fs/userinfo`,
+          apiBase: `${mock.url}/fs`,
+        },
+      },
+    })
+
+    const created = await env.http('POST', '/api/v1/sources', {
+      token: client.token,
+      body: {
+        kind: 'feishu',
+        name: '飞书 · Feishu User OAuth',
+        connectionMode: 'cloud',
+        placement: 'cloud',
+        provider: 'feishu_oauth',
+        connectorConfig: {
+          region: 'feishu',
+          oauthProvider: 'feishu',
+          apiBase: `${mock.url}/fs`,
+          tokenUrl: `${mock.url}/fs/token`,
+          authorizeUrl: `${mock.url}/fs/auth`,
+          userinfoUrl: `${mock.url}/fs/userinfo`,
+          pollIntervalMs: 2_000,
+        },
+        connectorSecret: {
+          userAccessToken: activeAccess,
+          refreshToken: activeRefresh,
+          expiresAt: Date.now() + 3600_000,
+          oauthClientId: 'fs-cid-reg',
+          oauthClientSecret: 'fs-csec-reg',
+        },
+        monitoring: {
+          mode: 'selected',
+          targets: [{ id: 'feishu:chat:oc_group_1', kind: 'group', label: '核心群', enabled: true, note: '' }],
+        },
+      },
+    })
+    assert.equal(created.status, 201)
+    const srcId = created.body.source.id as string
+
+    await waitFor(async () => (await env.http('GET', `/api/v1/sources/${srcId}/events`, { token: client.token })).body.events.length === 1)
+
+    // 2. Simulate legacy wedged state (only second-level cursor, error_code=E_CONFLICT) + edited message & duplicate page item.
+    await env.db.query(
+      `UPDATE information_sources
+          SET error_code = 'E_CONFLICT',
+              connector_state = jsonb_build_object(
+                'status', 'error',
+                'message', 'external event id has different content',
+                'cursors', jsonb_build_object('feishu:chat:oc_group_1', '1765780165')
+              )
+        WHERE id = $1`,
+      [srcId],
+    )
+    msgPhase = 'edited_and_new'
+    const syncRes = await env.http('POST', `/api/v1/sources/${srcId}/sync`, { token: client.token })
+    assert.equal(syncRes.status, 200, `sync must recover from edited externalId instead of 409 E_CONFLICT: ${JSON.stringify(syncRes.body)}`)
+    assert.equal(syncRes.body.accepted, 1)
+
+    const evsAfterEdit = await env.http('GET', `/api/v1/sources/${srcId}/events`, { token: client.token })
+    const byExt = new Map<string, { text: string; conversation: string }>(
+      evsAfterEdit.body.events.map((e: any) => [e.externalId, { text: e.text, conversation: e.conversation }]),
+    )
+    assert.equal(byExt.get('feishu:om_edit_1')?.text, 'Edited message v2', 'edited Feishu message must be updated in-place')
+    assert.equal(byExt.get('feishu:om_new_2')?.text, 'Final message on page 2', 'intra-batch duplicate must keep latest text without E_CONFLICT')
+
+    // Verify target label rename (conversation change) also never triggers E_CONFLICT!
+    await env.http('PATCH', `/api/v1/sources/${srcId}`, {
+      token: client.token,
+      body: {
+        monitoring: {
+          mode: 'selected',
+          targets: [{ id: 'feishu:chat:oc_group_1', kind: 'group', label: '核心群（已改名）', enabled: true, note: '' }],
+        },
+      },
+    })
+    // Reset ms cursor to force re-fetch of om_new_2 with the new conversation label.
+    await env.db.query(
+      `UPDATE information_sources
+          SET connector_state = jsonb_set(connector_state, '{cursors}', jsonb_build_object('feishu:chat:oc_group_1', '1765780200'))
+        WHERE id = $1`,
+      [srcId],
+    )
+    const renameSync = await env.http('POST', `/api/v1/sources/${srcId}/sync`, { token: client.token })
+    assert.equal(renameSync.status, 200, `chat rename re-fetch must not fail with E_CONFLICT: ${JSON.stringify(renameSync.body)}`)
+
+    // 3. Single-use refresh token persistence on /test (testSavedSource) must NOT burn & lose the rotated refresh_token!
+    activeAccess = 'u_tok_server_invalidated'
+    const callsBeforeTest = refreshCalls
+    const testSaved = await env.http('POST', `/api/v1/sources/${srcId}/test`, { token: client.token, body: {} })
+    assert.equal(testSaved.status, 200)
+    assert.equal(testSaved.body.ok, true, `testSavedSource must auto-refresh expired OAuth token: ${JSON.stringify(testSaved.body)}`)
+    assert.equal(refreshCalls, callsBeforeTest + 1)
+    // Subsequent sync MUST succeed using the persisted rotated token (not fail with invalid_grant!).
+    const syncAfterTest = await env.http('POST', `/api/v1/sources/${srcId}/sync`, { token: client.token })
+    assert.equal(syncAfterTest.status, 200, `sync after testSavedSource must reuse persisted rotated token: ${JSON.stringify(syncAfterTest.body)}`)
+
+    // 4. Simulate auth drop (revoked refresh token) -> runner exits with auth_required.
+    activeAccess = 'u_tok_revoked'
+    rejectRefresh = true
+    const failSync = await env.http('POST', `/api/v1/sources/${srcId}/sync`, { token: client.token })
+    assert.equal(failSync.status, 401)
+    await waitFor(async () => {
+      const list = await env.http('GET', '/api/v1/sources', { token: client.token })
+      const s = list.body.sources.find((x: { id: string }) => x.id === srcId)
+      return s?.state === 'auth_required'
+    })
+
+    // 5. Remove global oauth_app_configs row to verify reconnect STILL works via source's stored client credentials,
+    //    AND verify Electron loopback origin hint falls back cleanly to non-loopback Hub Host header!
+    await env.http('DELETE', '/api/v1/sources/oauth/apps/feishu', { token: client.token })
+    const started = await env.http('POST', '/api/v1/sources/oauth/feishu/start', {
+      token: client.token,
+      headers: { 'x-forwarded-proto': 'https', 'x-forwarded-host': 'hub.example.com' },
+      body: { sourceId: srcId, origin: 'http://127.0.0.1:54321' },
+    })
+    assert.equal(started.status, 200, `desktop loopback origin hint to remote Hub must succeed: ${JSON.stringify(started.body)}`)
+    const authUrl = new URL(started.body.authorizeUrl)
+    assert.equal(
+      authUrl.searchParams.get('redirect_uri'),
+      'https://hub.example.com/api/v1/sources/oauth/feishu/callback',
+    )
+    const state = authUrl.searchParams.get('state')!
+
+    // Complete OAuth callback -> reconnects source, preserves user's real name, restarts cloud runner & pulls new message!
+    msgPhase = 'after_reconnect'
+    const cbRes = await fetch(
+      `${env.base}/api/v1/sources/oauth/feishu/callback?code=reconn_code&state=${encodeURIComponent(state)}`,
+    )
+    assert.equal(cbRes.status, 200)
+    const polled = await env.http('GET', `/api/v1/sources/oauth/sessions/${started.body.sessionId}`, { token: client.token })
+    assert.equal(polled.body.status, 'completed')
+    assert.equal(polled.body.reconnected, true)
+    assert.equal(polled.body.accountLabel, '樊智源', 'Feishu OAuth accountLabel must keep real user name instead of generic fallback')
+
+    await waitFor(async () => {
+      const evs = await env.http('GET', `/api/v1/sources/${srcId}/events`, { token: client.token })
+      return evs.body.events.some((e: { externalId: string }) => e.externalId === 'feishu:om_after_reconn_3')
+    })
+    const listAfter = await env.http('GET', '/api/v1/sources', { token: client.token })
+    const reconnectedSrc = listAfter.body.sources.find((x: { id: string }) => x.id === srcId)
+    assert.equal(reconnectedSrc?.state, 'fresh')
+    assert.equal(reconnectedSrc?.errorCode, null)
+    assert.equal(reconnectedSrc?.connectorMessage, null)
+
+    await env.http('DELETE', `/api/v1/sources/${srcId}`, { token: client.token })
+  } finally {
+    await mock.close()
+    await env.close()
+  }
+})
+
+test('Feishu User OAuth concurrency & exited-runner recovery: serialized single-use refresh + syncNow restarts exited runner', async () => {
+  const env = await makeEnv({ AA_CONNECTORS_AUTOSTART: 'true' })
+  const client = await env.pairDevice('qa-feishu-conc', 'client', 'full')
+
+  let activeAccess = 'u_conc_1'
+  let activeRefresh = 'ur_conc_1'
+  let refreshCount = 0
+  let rejectAll = false
+  let emitAfterRestart = false
+
+  const mock = await startHttpMock(async (req, res, url, body) => {
+    res.setHeader('content-type', 'application/json')
+    if (url.pathname === '/fs/token') {
+      const payload = JSON.parse(body || '{}') as { refresh_token?: string }
+      // Artificial latency so two concurrent refresh attempts definitely overlap without the per-source lock.
+      await new Promise((r) => setTimeout(r, 80))
+      if (rejectAll || payload.refresh_token !== activeRefresh) {
+        res.statusCode = 400
+        res.end(JSON.stringify({ code: 20026, error: 'invalid_grant' }))
+        return
+      }
+      refreshCount++
+      activeAccess = `u_conc_${refreshCount + 1}`
+      activeRefresh = `ur_conc_${refreshCount + 1}`
+      res.end(JSON.stringify({ code: 0, access_token: activeAccess, refresh_token: activeRefresh, expires_in: 7200 }))
+      return
+    }
+    if (req.headers.authorization !== `Bearer ${activeAccess}`) {
+      res.end(JSON.stringify({ code: 99991668, msg: 'expired token' }))
+      return
+    }
+    if (url.pathname === '/fs/open-apis/im/v1/chats') {
+      res.end(JSON.stringify({
+        code: 0,
+        data: { items: [{ chat_id: 'oc_c1', name: 'Conc Chat', chat_mode: 'group' }], has_more: false },
+      }))
+      return
+    }
+    if (url.pathname === '/fs/open-apis/im/v1/messages') {
+      res.end(JSON.stringify({
+        code: 0,
+        data: {
+          items: emitAfterRestart
+            ? [{
+                message_id: 'om_restarted_1',
+                msg_type: 'text',
+                create_time: String(Date.now()),
+                sender: { id: 'ou_1', sender_type: 'user' },
+                body: { content: JSON.stringify({ text: 'Background runner restarted cleanly' }) },
+              }]
+            : [],
+          has_more: false,
+        },
+      }))
+      return
+    }
+    res.statusCode = 404
+    res.end('{}')
+  })
+
+  const waitFor = async (fn: () => Promise<boolean>, timeoutMs = 6_000) => {
+    const deadline = Date.now() + timeoutMs
+    while (Date.now() < deadline) {
+      if (await fn()) return
+      await new Promise((r) => setTimeout(r, 40))
+    }
+    throw new Error('waitFor timed out')
+  }
+
+  try {
+    const created = await env.http('POST', '/api/v1/sources', {
+      token: client.token,
+      body: {
+        kind: 'feishu',
+        name: 'Feishu Conc',
+        connectionMode: 'cloud',
+        placement: 'cloud',
+        provider: 'feishu_oauth',
+        connectorConfig: {
+          region: 'feishu',
+          apiBase: `${mock.url}/fs`,
+          tokenUrl: `${mock.url}/fs/token`,
+          pollIntervalMs: 2_000,
+        },
+        connectorSecret: {
+          userAccessToken: activeAccess,
+          refreshToken: activeRefresh,
+          expiresAt: Date.now() + 3600_000,
+          oauthClientId: 'cid-c',
+          oauthClientSecret: 'csec-c',
+        },
+        monitoring: {
+          mode: 'selected',
+          targets: [{ id: 'feishu:chat:oc_c1', kind: 'group', label: 'Conc Chat', enabled: true, note: '' }],
+        },
+      },
+    })
+    assert.equal(created.status, 201)
+    const srcId = created.body.source.id as string
+
+    await waitFor(async () => {
+      const list = await env.http('GET', '/api/v1/sources', { token: client.token })
+      return list.body.sources.find((x: { id: string }) => x.id === srcId)?.state === 'fresh'
+    })
+
+    // 1. Trigger concurrent /test and /sync while access token is invalid -> single-use refresh token MUST only be spent ONCE!
+    activeAccess = 'u_conc_expired_now'
+    const callsBefore = refreshCount
+    const [testRes, syncRes] = await Promise.all([
+      env.http('POST', `/api/v1/sources/${srcId}/test`, { token: client.token, body: {} }),
+      env.http('POST', `/api/v1/sources/${srcId}/sync`, { token: client.token }),
+    ])
+    assert.equal(testRes.status, 200)
+    assert.equal(testRes.body.ok, true)
+    assert.equal(syncRes.status, 200)
+    assert.equal(refreshCount, callsBefore + 1, 'Concurrent /test and /sync must serialize single-use refresh into 1 token call')
+
+    // 2. Force runner to exit with auth_required, then restore upstream auth and recover via manual /sync -> runner MUST restart!
+    activeAccess = 'u_conc_temp_blocked'
+    rejectAll = true
+    await waitFor(async () => {
+      const runners = (env.core.sources as unknown as { runners: Map<string, { exited?: boolean; status?: string }> }).runners
+      const entry = runners.get(srcId)
+      return Boolean(entry?.exited && entry.status === 'auth_required')
+    }, 6_000)
+
+    // Restore refresh on upstream and click manual syncNow -> succeeds AND restarts the exited background runner.
+    rejectAll = false
+    const recoverSync = await env.http('POST', `/api/v1/sources/${srcId}/sync`, { token: client.token })
+    assert.equal(recoverSync.status, 200, `manual sync recovery failed: ${JSON.stringify(recoverSync.body)}`)
+
+    // Now emit a message that will ONLY be picked up if the background runner actually restarted!
+    emitAfterRestart = true
+    await waitFor(async () => {
+      const evs = await env.http('GET', `/api/v1/sources/${srcId}/events`, { token: client.token })
+      return evs.body.events.some((e: { externalId: string }) => e.externalId === 'feishu:om_restarted_1')
+    }, 6_000)
+
+    await env.http('DELETE', `/api/v1/sources/${srcId}`, { token: client.token })
+  } finally {
+    await mock.close()
+    await env.close()
+  }
+})

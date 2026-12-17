@@ -39,7 +39,8 @@
 }
 .cx-turn-closure {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
+  flex-wrap: wrap;
   gap: 8px;
   margin-top: 8px;
   padding: 7px 12px;
@@ -49,14 +50,22 @@
   color: var(--text-2);
   font-size: 12.5px;
   line-height: 1.4;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 .cx-turn-closure.is-error {
   border-color: var(--danger-soft);
   color: var(--danger);
 }
 .cx-turn-closure-text {
-  flex: 1 1 auto;
+  flex: 1 1 0;
   min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 .cx-turn-closure-dur {
   flex: none;
@@ -1468,7 +1477,13 @@
 .cx-bot-turn,
 .cx-bot-body,
 .cx-assistant-body,
-.cx-md-blocks {
+.cx-md-blocks,
+.cx-notice,
+.cx-cmd-result,
+.cx-turn-closure,
+.cx-thought,
+.chat-line,
+.cx-readonly {
   min-width: 0;
   max-width: 100%;
 }

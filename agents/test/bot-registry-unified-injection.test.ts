@@ -350,4 +350,33 @@ test('bot-host.mjs reconcileBotFromRegistry syncs name/role/color/instructions/m
   assert.equal(chiefSync.patch.model, undefined)
   assert.equal(chiefSync.patch.effort, 'medium')
   assert.ok(String(chiefSync.patch.instructions).includes('优先给结论'))
+
+  // Built-in system workers (monitor & reporter) reconcile model & effort (including Chief inheritance)
+  // while STILL protecting their internal name, role, color, and instructions.
+  for (const kind of ['monitor', 'reporter'] as const) {
+    const workerSync = reconcileBotFromRegistry({
+      bot: { id: `ag_${kind}`, name: kind === 'monitor' ? '信息源Bot' : '简报Bot', model: 'deepseek/deepseek-chat', effort: 'low', instructions: 'worker base' },
+      regEntry: {
+        id: `ag_${kind}`,
+        kind,
+        name: '不应该改名',
+        role: '不应该改职责',
+        color: '#ff0000',
+        model: 'deepseek-reasoner',
+        effort: 'high',
+        instructions: '不应该改指令',
+      },
+      provider: 'deepseek',
+      isChief: false,
+      baseInstructions: 'worker base',
+      availableModels: ['deepseek-chat', 'deepseek-reasoner'],
+    })
+    assert.equal(workerSync.changed, true)
+    assert.equal(workerSync.patch.model, 'deepseek/deepseek-reasoner')
+    assert.equal(workerSync.patch.effort, 'high')
+    assert.equal(workerSync.patch.name, undefined)
+    assert.equal(workerSync.patch.role, undefined)
+    assert.equal(workerSync.patch.color, undefined)
+    assert.equal(workerSync.patch.instructions, undefined)
+  }
 })

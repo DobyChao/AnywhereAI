@@ -399,10 +399,19 @@ interface FeishuMsgItem {
   message_id: string
   msg_type?: string
   create_time?: string
+  update_time?: string
+  updated?: boolean
   chat_id?: string
   deleted?: boolean
   sender?: { id?: string; sender_type?: string }
   body?: { content?: string }
+}
+
+function parseFeishuTsMs(raw: string | undefined): number {
+  if (!raw) return 0
+  const n = Number(raw)
+  if (!Number.isFinite(n) || n <= 0) return 0
+  return n < 1e12 ? Math.floor(n * 1000) : Math.floor(n)
 }
 
 function chatIdFromSubjectId(subjectId: string): string | null {
@@ -444,13 +453,19 @@ async function pullChatMessages(
   token: string,
   subject: SourceSubject,
   startSec: string | undefined,
+  prevMs: number,
+  prevLastIds: Set<string>,
   signal: AbortSignal | undefined,
   fetchFn: typeof fetch,
-): Promise<{ events: NormalizedEvent[]; maxSec: string | undefined }> {
+): Promise<{
+  events: NormalizedEvent[]
+  maxSec: string | undefined
+  maxMs: number
+  lastIds: string[]
+}> {
   const chatId = chatIdFromSubjectId(subject.id)
-  if (!chatId) return { events: [], maxSec: startSec }
-  const events: NormalizedEvent[] = []
-  let maxMs = startSec ? Number(startSec) * 1000 : 0
+  if (!chatId) return { events: [], maxSec: startSec, maxMs: prevMs, lastIds: [...prevLastIds] }
+  const byId = new Map<string, FeishuMsgItem>()
   let pageToken = ''
   for (let page = 0; page < 5; page++) {
     const q = new URLSearchParams({
@@ -511,28 +526,56 @@ async function pullChatMessages(
       throw new ProtocolError('E_CONNECTOR_UNAVAILABLE', data?.msg || `Feishu messages error ${data?.code}`)
     }
     for (const m of data.data?.items ?? []) {
-      if (m.deleted) continue
-      const text = extractFeishuMessageText(m.msg_type, m.body?.content)
-      if (!text) continue
-      const ms = Number(m.create_time)
-      const ts = Number.isFinite(ms) && ms > 0 ? ms : Date.now()
-      if (ts > maxMs) maxMs = ts
-      events.push({
-        externalId: `feishu:${m.message_id}`,
-        occurredAt: toIsoMs(ts),
-        kind: 'message',
-        actor: str(m.sender?.id) || str(m.sender?.sender_type, 'member'),
-        conversation: subject.label,
-        title: '',
-        text,
-        subject,
-      })
+      if (!m?.message_id || m.deleted) continue
+      byId.set(m.message_id, m)
     }
     if (!data.data?.has_more || !data.data.page_token) break
     pageToken = data.data.page_token
   }
+
+  const events: NormalizedEvent[] = []
+  let maxMs = prevMs > 0 ? prevMs : 0
+  let maxIds = new Set<string>(prevMs > 0 ? prevLastIds : [])
+  const fallbackMs =
+    startSec && Number.isFinite(Number(startSec)) && Number(startSec) > 0
+      ? Math.floor(Number(startSec) * 1000)
+      : Date.now()
+
+  for (const m of byId.values()) {
+    const ms = parseFeishuTsMs(m.create_time)
+    const updateMs = parseFeishuTsMs(m.update_time)
+    if (ms > maxMs) {
+      maxMs = ms
+      maxIds = new Set([m.message_id])
+    } else if (ms > 0 && ms === maxMs) {
+      maxIds.add(m.message_id)
+    }
+    const updatedAfterCursor =
+      updateMs > 0 && prevMs > 0 ? updateMs > prevMs : Boolean(m.updated)
+    if (
+      prevMs > 0 &&
+      ms > 0 &&
+      !updatedAfterCursor &&
+      (ms < prevMs || (ms === prevMs && prevLastIds.has(m.message_id)))
+    ) {
+      continue
+    }
+    const text = extractFeishuMessageText(m.msg_type, m.body?.content)
+    if (!text) continue
+    const ts = ms > 0 ? ms : fallbackMs
+    events.push({
+      externalId: `feishu:${m.message_id}`,
+      occurredAt: toIsoMs(ts),
+      kind: 'message',
+      actor: str(m.sender?.id) || str(m.sender?.sender_type, 'member'),
+      conversation: subject.label,
+      title: '',
+      text,
+      subject,
+    })
+  }
   const nextSec = maxMs > 0 ? String(Math.floor(maxMs / 1000)) : startSec
-  return { events, maxSec: nextSec }
+  return { events, maxSec: nextSec, maxMs, lastIds: [...maxIds].slice(-30) }
 }
 
 interface FeishuWsEndpointResp {
@@ -633,6 +676,12 @@ export async function resolveFeishuToken(
   signal: AbortSignal | undefined,
   fetchFn: typeof fetch,
   onRefresh?: (patch: Record<string, unknown>) => Promise<void>,
+  opts?: {
+    forceRefresh?: boolean
+    failedToken?: string
+    lock?: <T>(fn: () => Promise<T>) => Promise<T>
+    reloadSecret?: () => Promise<Record<string, unknown>>
+  },
 ): Promise<string> {
   const baseUrl = baseUrlOf(config)
   const appId = str(config.appId) || str(secret.appId)
@@ -640,38 +689,65 @@ export async function resolveFeishuToken(
   const userToken = str(secret.userAccessToken)
   const refreshToken = str(secret.refreshToken)
   const expiresAt = typeof secret.expiresAt === 'number' ? secret.expiresAt : 0
-  const oauthClientId = str(secret.oauthClientId)
-  const oauthClientSecret = str(secret.oauthClientSecret)
 
   if (userToken || refreshToken) {
     const refreshBufferMs = onRefresh ? 120_000 : 0
-    const needsRefresh = !userToken || (expiresAt > 0 && Date.now() >= expiresAt - refreshBufferMs)
+    const needsRefresh =
+      Boolean(opts?.forceRefresh) ||
+      !userToken ||
+      (expiresAt > 0 && Date.now() >= expiresAt - refreshBufferMs)
     if (!needsRefresh && userToken) return userToken
-    if (refreshToken && oauthClientId && oauthClientSecret) {
-      const provider = str(config.region) === 'lark' || str(config.oauthProvider) === 'lark' ? 'lark' : 'feishu'
-      const refreshed = await refreshOAuthToken({
-        provider,
-        refreshToken,
-        clientId: oauthClientId,
-        clientSecret: oauthClientSecret,
-        tokenUrl: str(config.tokenUrl) || undefined,
-        fetchFn,
-        signal,
-      })
-      secret.userAccessToken = refreshed.accessToken
-      if (refreshed.refreshToken) secret.refreshToken = refreshed.refreshToken
-      if (refreshed.expiresAt) secret.expiresAt = refreshed.expiresAt
-      if (onRefresh) {
-        await onRefresh({
-          userAccessToken: refreshed.accessToken,
-          ...(refreshed.refreshToken ? { refreshToken: refreshed.refreshToken } : {}),
-          ...(refreshed.expiresAt ? { expiresAt: refreshed.expiresAt } : {}),
-        })
+
+    const runLocked = async (): Promise<string> => {
+      if (opts?.reloadSecret) {
+        await opts.reloadSecret()
       }
-      return refreshed.accessToken
+      const curUserToken = str(secret.userAccessToken)
+      const curRefreshToken = str(secret.refreshToken)
+      const curExpiresAt = typeof secret.expiresAt === 'number' ? secret.expiresAt : 0
+      const curClientId = str(secret.oauthClientId)
+      const curClientSecret = str(secret.oauthClientSecret)
+
+      // Another concurrent sync or reconnect may have already rotated this single-use refresh token.
+      if (opts?.forceRefresh) {
+        if (opts.failedToken && curUserToken && curUserToken !== opts.failedToken) {
+          return curUserToken
+        }
+      } else if (
+        curUserToken &&
+        !(curExpiresAt > 0 && Date.now() >= curExpiresAt - refreshBufferMs)
+      ) {
+        return curUserToken
+      }
+
+      if (curRefreshToken && curClientId && curClientSecret) {
+        const provider = str(config.region) === 'lark' || str(config.oauthProvider) === 'lark' ? 'lark' : 'feishu'
+        const refreshed = await refreshOAuthToken({
+          provider,
+          refreshToken: curRefreshToken,
+          clientId: curClientId,
+          clientSecret: curClientSecret,
+          tokenUrl: str(config.tokenUrl) || undefined,
+          fetchFn,
+          signal,
+        })
+        secret.userAccessToken = refreshed.accessToken
+        if (refreshed.refreshToken) secret.refreshToken = refreshed.refreshToken
+        if (refreshed.expiresAt) secret.expiresAt = refreshed.expiresAt
+        if (onRefresh) {
+          await onRefresh({
+            userAccessToken: refreshed.accessToken,
+            ...(refreshed.refreshToken ? { refreshToken: refreshed.refreshToken } : {}),
+            ...(refreshed.expiresAt ? { expiresAt: refreshed.expiresAt } : {}),
+          })
+        }
+        return refreshed.accessToken
+      }
+      if (!opts?.forceRefresh && curUserToken) return curUserToken
+      throw new ProtocolError('E_CONNECTOR_AUTH', 'Feishu OAuth token expired')
     }
-    if (userToken) return userToken
-    throw new ProtocolError('E_CONNECTOR_AUTH', 'Feishu OAuth token expired')
+
+    return opts?.lock ? opts.lock(runLocked) : runLocked()
   }
 
   if (!appId || !appSecret) throw new ProtocolError('E_CONNECTOR_CONFIG', 'Feishu App ID and App Secret required')
@@ -679,22 +755,31 @@ export async function resolveFeishuToken(
 }
 
 async function runFeishuRestSync(ctx: ConnectorRuntimeCtx): Promise<ConnectorSyncResult> {
-  const baseUrl = baseUrlOf(ctx.config)
+  // Reload latest monitoring/config/state AND latest rotated OAuth secrets before calling Feishu.
+  const fresh = await ctx.reload()
+  const cfg = fresh.config
+  const baseUrl = baseUrlOf(cfg)
   const onRefresh = (patch: Record<string, unknown>) => ctx.updateSecret(patch)
-  let token = await resolveFeishuToken(ctx.config, ctx.secret, ctx.signal, ctx.fetchFn, onRefresh)
+  const refreshOpts = {
+    lock: ctx.withSecretLock,
+    reloadSecret: ctx.reloadSecret,
+  }
+  let token = await resolveFeishuToken(cfg, ctx.secret, ctx.signal, ctx.fetchFn, onRefresh, refreshOpts)
   let subjects: SourceSubject[]
   try {
     subjects = await listFeishuChats(baseUrl, token, ctx.signal, ctx.fetchFn)
   } catch (err) {
     if (err instanceof ProtocolError && err.code === 'E_CONNECTOR_AUTH' && str(ctx.secret.refreshToken)) {
-      ctx.secret.expiresAt = 1
-      token = await resolveFeishuToken(ctx.config, ctx.secret, ctx.signal, ctx.fetchFn, onRefresh)
+      token = await resolveFeishuToken(cfg, ctx.secret, ctx.signal, ctx.fetchFn, onRefresh, {
+        ...refreshOpts,
+        forceRefresh: true,
+        failedToken: token,
+      })
       subjects = await listFeishuChats(baseUrl, token, ctx.signal, ctx.fetchFn)
     } else {
       throw err
     }
   }
-  const fresh = await ctx.reload()
   const enabledTargets: SourceSubject[] =
     fresh.monitoring.mode === 'all'
       ? subjects
@@ -707,21 +792,29 @@ async function runFeishuRestSync(ctx: ConnectorRuntimeCtx): Promise<ConnectorSyn
 
   for (const target of enabledTargets) {
     if (ctx.signal.aborted) break
+    const startSec = cursors[target.id] ?? defaultStartSec
+    const prevMs = Number(cursors[`ms:${target.id}`] || '0')
+    const prevLastIds = new Set((cursors[`lastIds:${target.id}`] || '').split(',').filter(Boolean))
     try {
-      let pulled: { events: NormalizedEvent[]; maxSec: string | undefined }
+      let pulled: { events: NormalizedEvent[]; maxSec: string | undefined; maxMs: number; lastIds: string[] }
       try {
-        pulled = await pullChatMessages(baseUrl, token, target, cursors[target.id] ?? defaultStartSec, ctx.signal, ctx.fetchFn)
+        pulled = await pullChatMessages(baseUrl, token, target, startSec, prevMs, prevLastIds, ctx.signal, ctx.fetchFn)
       } catch (err) {
         if (err instanceof ProtocolError && err.code === 'E_CONNECTOR_AUTH' && str(ctx.secret.refreshToken)) {
-          ctx.secret.expiresAt = 1
-          token = await resolveFeishuToken(ctx.config, ctx.secret, ctx.signal, ctx.fetchFn, onRefresh)
-          pulled = await pullChatMessages(baseUrl, token, target, cursors[target.id] ?? defaultStartSec, ctx.signal, ctx.fetchFn)
+          token = await resolveFeishuToken(cfg, ctx.secret, ctx.signal, ctx.fetchFn, onRefresh, {
+            ...refreshOpts,
+            forceRefresh: true,
+            failedToken: token,
+          })
+          pulled = await pullChatMessages(baseUrl, token, target, startSec, prevMs, prevLastIds, ctx.signal, ctx.fetchFn)
         } else {
           throw err
         }
       }
       allEvents.push(...pulled.events)
       if (pulled.maxSec) cursors[target.id] = pulled.maxSec
+      if (pulled.maxMs > 0) cursors[`ms:${target.id}`] = String(pulled.maxMs)
+      if (pulled.lastIds.length > 0) cursors[`lastIds:${target.id}`] = pulled.lastIds.join(',')
     } catch (err) {
       if (err instanceof ProtocolError && err.code === 'E_CONNECTOR_AUTH') throw err
       failures.push(err)
@@ -746,12 +839,13 @@ async function runFeishuRestSync(ctx: ConnectorRuntimeCtx): Promise<ConnectorSyn
 export const feishuConnector: CloudConnector = {
   provider: 'feishu_app',
 
-  async test(config, secret, fetchFn = fetch): Promise<ConnectorTestResult> {
+  async test(config, secret, fetchFn = fetch, onRefresh): Promise<ConnectorTestResult> {
     const baseUrl = baseUrlOf(config)
     const appId = str(config.appId) || str(secret.appId)
     const appSecret = str(secret.appSecret)
     const userToken = str(secret.userAccessToken)
-    if (!userToken && (!appId || !appSecret)) {
+    const refreshToken = str(secret.refreshToken)
+    if (!userToken && !refreshToken && (!appId || !appSecret)) {
       return {
         ok: false,
         subjects: [],
@@ -760,11 +854,25 @@ export const feishuConnector: CloudConnector = {
       }
     }
     try {
-      const token = await resolveFeishuToken(config, { ...secret }, undefined, fetchFn)
-      const subjects = await listFeishuChats(baseUrl, token, undefined, fetchFn)
+      const workingSecret = { ...secret }
+      let token = await resolveFeishuToken(config, workingSecret, undefined, fetchFn, onRefresh)
+      let subjects: SourceSubject[]
+      try {
+        subjects = await listFeishuChats(baseUrl, token, undefined, fetchFn)
+      } catch (err) {
+        if (err instanceof ProtocolError && err.code === 'E_CONNECTOR_AUTH' && str(workingSecret.refreshToken)) {
+          token = await resolveFeishuToken(config, workingSecret, undefined, fetchFn, onRefresh, {
+            forceRefresh: true,
+            failedToken: token,
+          })
+          subjects = await listFeishuChats(baseUrl, token, undefined, fetchFn)
+        } else {
+          throw err
+        }
+      }
       return {
         ok: true,
-        accountLabel: appId ? `Feishu App (${appId.slice(0, 12)})` : 'Feishu User OAuth',
+        accountLabel: appId ? `Feishu App (${appId.slice(0, 12)})` : (str(config.accountLabel) || 'Feishu User OAuth'),
         subjects,
       }
     } catch (err) {
@@ -794,7 +902,9 @@ export const feishuConnector: CloudConnector = {
       return
     }
 
-    await ctx.setStatus('connecting', null)
+    if (ctx.state.status !== 'connected') {
+      await ctx.setStatus('connecting', null)
+    }
     const labelLookup = new Map<string, SourceSubject>()
     let backoffMs = 2_000
 

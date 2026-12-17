@@ -53,10 +53,10 @@ test('isProjectBotToolAllowed permits 21 MCP tools, native read/write/exec/web/b
   // Browser plugin off disables browser_task cleanly
   assert.equal(isProjectBotToolAllowed('browser_task', { browserPlugin: null }), false)
 
-  // Adaptive capability filtering omits overlapping platform scheduling/monitoring/reminder MCP tools
-  assert.equal(isProjectBotToolAllowed('mcp__anywhere__schedule', { nativeCapabilities: { nativeSchedule: true } }), false)
-  assert.equal(isProjectBotToolAllowed('mcp__anywhere__watcher', { nativeCapabilities: { nativeMonitor: true } }), false)
-  assert.equal(isProjectBotToolAllowed('mcp__anywhere__reminder', { nativeCapabilities: { nativeReminder: true } }), false)
+  // Hub-persisted scheduling/monitoring/reminder MCP tools stay allowed despite ephemeral native flags; explicit exclusions still apply
+  assert.equal(isProjectBotToolAllowed('mcp__anywhere__schedule', { nativeCapabilities: { nativeSchedule: true } }), true)
+  assert.equal(isProjectBotToolAllowed('mcp__anywhere__watcher', { nativeCapabilities: { nativeMonitor: true } }), true)
+  assert.equal(isProjectBotToolAllowed('mcp__anywhere__reminder', { nativeCapabilities: { nativeReminder: true } }), true)
   assert.equal(isProjectBotToolAllowed('mcp__anywhere__project_board', { nativeCapabilities: { nativeSchedule: true } }), true)
   assert.equal(isProjectBotToolAllowed('mcp__anywhere__schedule', { excludedMcpTools: ['mcp__anywhere__schedule'] }), false)
 

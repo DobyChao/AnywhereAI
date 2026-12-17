@@ -968,7 +968,8 @@ class ClaudeSession implements AdapterSession {
         if (req.subtype !== 'can_use_tool' || requestId === '') break
         const tool = String(req.tool_name ?? 'tool')
         const callId = typeof req.tool_use_id === 'string' && req.tool_use_id !== '' ? req.tool_use_id.slice(0, 200) : undefined
-        if (this.botRuntime && tool !== 'AskUserQuestion') {
+        const isHeadlessWorkerBot = this.botRuntime?.botKind === 'monitor' || this.botRuntime?.botKind === 'reporter'
+        if (this.botRuntime && (tool !== 'AskUserQuestion' || isHeadlessWorkerBot)) {
           // Native-tool-first Bot security boundary: allow authorized MCP servers and native tools per Bot permissionMode;
           // block unapproved personal MCP servers and sensitive host credential/config/system paths in ALL modes.
           const decision = evaluateBotToolPermission(tool, req.input, {
@@ -977,6 +978,7 @@ class ClaudeSession implements AdapterSession {
             hostHomeDir: this.botRuntime.hostHomeDir,
             botHomeDir: this.botRuntime.homeDir,
             botWorkspaceDir: this.botRuntime.workspaceDir,
+            botKind: this.botRuntime.botKind,
             engine: 'claude',
             permissionMode: this.planMode ? 'read' : this.mode,
             permissionModeId: this.planMode ? 'plan' : this.modeId,

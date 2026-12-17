@@ -316,8 +316,8 @@ export async function runGlobalSearch(
     const excludedAgents = [...new Set([
       deps.cfg.AA_MONITOR_AGENT_ID,
       deps.cfg.AA_REPORTER_AGENT_ID,
-      ...(mon ? [mon.agentId] : []),
-      ...(rep ? [rep.agentId] : []),
+      ...(mon ? [mon.botId ?? mon.agentId] : []),
+      ...(rep ? [rep.botId ?? rep.agentId] : []),
     ].filter(Boolean))]
 
     const archivedSql = includeArchived ? '' : `AND s.state <> 'archived'`

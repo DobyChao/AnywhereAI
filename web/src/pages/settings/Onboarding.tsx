@@ -213,6 +213,7 @@ export default function Onboarding({
   setupAgentOpenRef.current = setupAgentOpen
   const [setupAgentMode, setSetupAgentMode] = useState<BootstrapAgentMode>('install-remote')
   const [setupAgentEngine, setSetupAgentEngine] = useState<'api' | 'cli'>('api')
+  const [setupAgentReturnSheet, setSetupAgentReturnSheet] = useState<ActiveSheet>(null)
   const [setupAgentCliId, setSetupAgentCliId] = useState<'claude' | 'codex'>('claude')
   const pendingSetupTargetRef = useRef<{
     mode: 'local' | 'remote'
@@ -434,7 +435,8 @@ export default function Onboarding({
     })
   }, [])
 
-  const launchAiAssistant = async (nextAgentMode: BootstrapAgentMode) => {
+  const launchAiAssistant = async (nextAgentMode: BootstrapAgentMode, fromSheet?: ActiveSheet) => {
+    setSetupAgentReturnSheet(fromSheet !== undefined ? fromSheet : sheet)
     setSetupAgentMode(nextAgentMode)
     pendingSetupTargetRef.current = null
     setSheet(null)
@@ -1788,7 +1790,7 @@ export default function Onboarding({
             <button
               type="button"
               className="onb-option-card is-featured"
-              onClick={() => launchAiAssistant('install-remote')}
+              onClick={() => launchAiAssistant('install-remote', 'deploy')}
             >
               <span className="onb-option-icon is-accent" aria-hidden><MessageSquare size={18} /></span>
               <div className="stack gap-1 grow">
@@ -1868,6 +1870,11 @@ export default function Onboarding({
         open={sheet === 'cli'}
         onClose={() => setSheet(null)}
         title={t('first.cliSheet.title')}
+        headerActions={(
+          <Button size="sm" variant="ghost" icon={ArrowLeft} onClick={() => setSheet('deploy')} data-testid="onb-cli-back-btn">
+            {t('common.back')}
+          </Button>
+        )}
       >
         <div className="stack gap-4">
           <div className="stack gap-2">
@@ -2084,7 +2091,7 @@ export default function Onboarding({
               variant="secondary"
               icon={AiMark}
               disabled={busy}
-              onClick={() => launchAiAssistant('setup-local')}
+              onClick={() => launchAiAssistant('setup-local', 'local')}
             >
               {t('first.local.agentBtn')}
             </Button>
@@ -2132,7 +2139,14 @@ export default function Onboarding({
       {/* ================= ROOT-LEVEL QUICK API & BOOTSTRAP AI AGENT MODALS ================= */}
       <QuickApiModal
         open={quickApiOpen}
-        onClose={() => setQuickApiOpen(false)}
+        onBack={() => {
+          setQuickApiOpen(false)
+          if (setupAgentReturnSheet) setSheet(setupAgentReturnSheet)
+        }}
+        onClose={() => {
+          setQuickApiOpen(false)
+          setSetupAgentReturnSheet(null)
+        }}
         onReadyApi={(info) => {
           setModelSaved(true)
           setModelSummary(info.models.length > 1 ? `${info.model} (+${info.models.length - 1})` : info.model)
@@ -2152,9 +2166,22 @@ export default function Onboarding({
         mode={setupAgentMode}
         engine={setupAgentEngine}
         cliId={setupAgentCliId}
+        onBack={() => {
+          setupAgentOpenRef.current = false
+          setSetupAgentOpen(false)
+          const pending = pendingSetupTargetRef.current
+          if (pending) {
+            pendingSetupTargetRef.current = null
+            setSetupAgentReturnSheet(null)
+            enterSetupStage(pending.mode, pending.checked, pending.remoteUrl)
+            return
+          }
+          if (setupAgentReturnSheet) setSheet(setupAgentReturnSheet)
+        }}
         onClose={() => {
           setupAgentOpenRef.current = false
           setSetupAgentOpen(false)
+          setSetupAgentReturnSheet(null)
           const pending = pendingSetupTargetRef.current
           if (pending) {
             pendingSetupTargetRef.current = null

@@ -41,6 +41,7 @@ import { BotExecutorModal } from '../../features/bots/BotExecutorModal'
 import { BotSettingsModal, type BotSettingsTab } from '../../features/bots/BotSettingsModal'
 import { BotCreate } from '../../features/chat/BotCreate'
 import {
+  botRegistryIdOf,
   executorEngineDisplayName,
   isBotCircuitOpen,
   listBotRegistry,
@@ -730,6 +731,77 @@ export function Agents({ go, query }: { go?: PageProps['go']; query?: string }) 
               </div>
             )
           })}
+          {systemBots.length > 0 && (
+            <div className="stack gap-2" style={{ marginTop: 12, paddingTop: 12, borderTop: '1px solid var(--line)' }}>
+              <span className="settings-hint">{t('settings.agents.section.systemBots')}</span>
+              {systemBots.map((a) => {
+                const botRegId = botRegistryIdOf(a)
+                const botReg = botRegistryMap[botRegId]
+                const breakerOpen = isBotCircuitOpen(botReg)
+                const followsChief = botReg?.followChiefConfig ?? a.followChiefConfig === true
+                const hostText = a.deviceName || (botReg?.executionMode === 'local' ? t('settings.botExec.mode.localShort') : t('settings.botExec.mode.serverShort'))
+                const engineKind = botReg?.executorKind ?? a.executorKind
+                const engineVal = botReg?.executorEngine ?? a.executorEngine
+                const engineText = engineKind
+                  ? (engineKind === 'dsh-builtin'
+                    ? t('botExecPicker.builtinEngine')
+                    : executorEngineDisplayName(engineVal, engineKind))
+                  : ''
+                const modelText = (botReg?.model || a.preferences?.model || '').trim()
+                const builtinRuleKey: BuiltinBotKey | null = isMonitorAgent(a, monitorAgentId)
+                  ? 'monitor'
+                  : isReporterAgent(a)
+                    ? 'reporter'
+                    : null
+                return (
+                  <div key={a.id} className="stack gap-2">
+                    <div className="settings-agent-manage">
+                      <AgentTile agent={a} />
+                      <span className="grow stack gap-1" style={{ minWidth: 0 }}>
+                        <span className="row gap-2 wrap" style={{ alignItems: 'center' }}>
+                          <span className="clamp-1">{a.name}</span>
+                          {followsChief && <Pill>{t('settings.botExec.followChief.badge')}</Pill>}
+                          {breakerOpen && <Pill tone="danger">{t('settings.botExec.badge.breakerOpen')}</Pill>}
+                        </span>
+                        <span className="settings-meta-chips">
+                          {hostText && <span className="settings-meta-chip">{hostText}</span>}
+                          {engineText && <span className="settings-meta-chip">{engineText}</span>}
+                          {modelText && modelText !== 'dsh-default' && <span className="settings-meta-chip">{modelText}</span>}
+                        </span>
+                      </span>
+                      <div className="row gap-1" style={{ flexShrink: 0 }}>
+                        {builtinRuleKey && (
+                          <BuiltinBotRuleTriggerButton
+                            botKey={builtinRuleKey}
+                            onClick={() => setRuleModalBot(builtinRuleKey)}
+                          />
+                        )}
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          data-testid={`settings-bot-executor-btn-${botRegId}`}
+                          onClick={() => openBotConfig(a)}
+                        >
+                          {t('wb.info.configureBtn')}
+                        </Button>
+                      </div>
+                    </div>
+                    {breakerOpen && botReg && (
+                      <BotCircuitBreakerBanner
+                        bot={botReg}
+                        compact
+                        onFallbackDone={() => {
+                          void refreshBotRegistry()
+                          void liveAgents.refresh()
+                        }}
+                        onOpenExecutors={() => setExecTarget({ id: botRegId, name: a.name })}
+                      />
+                    )}
+                  </div>
+                )
+              })}
+            </div>
+          )}
         </Card>
 
         <Card className="settings-card">
@@ -818,37 +890,6 @@ export function Agents({ go, query }: { go?: PageProps['go']; query?: string }) 
                   {t('settings.agents.importSessions')}
                 </Button>
               </div>
-              {systemBots.map((a) => {
-                const rawId = mcpWireAgentId(a)
-                const builtinRuleKey: BuiltinBotKey | null = isMonitorAgent(a, monitorAgentId)
-                  ? 'monitor'
-                  : isReporterAgent(a)
-                    ? 'reporter'
-                    : null
-                return (
-                  <div key={a.id} className="settings-agent-manage">
-                    <AgentTile agent={a} />
-                    <span className="grow clamp-1">{a.name}</span>
-                    <div className="row gap-1">
-                      {builtinRuleKey && (
-                        <BuiltinBotRuleTriggerButton
-                          botKey={builtinRuleKey}
-                          onClick={() => setRuleModalBot(builtinRuleKey)}
-                        />
-                      )}
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        icon={Cpu}
-                        data-testid={`settings-bot-executor-btn-${rawId}`}
-                        onClick={() => setExecTarget({ id: rawId, name: a.name })}
-                      >
-                        {t('settings.botExec.openBtn')}
-                      </Button>
-                    </div>
-                  </div>
-                )
-              })}
               <BuiltinBotRulesCard />
               {!hasLocalSetup && <PermissionModeTable />}
             </div>

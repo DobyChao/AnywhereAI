@@ -119,6 +119,7 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
   const [agentModalMode, setAgentModalMode] = useState<BootstrapAgentMode>('manage-server')
   const [agentEngine, setAgentEngine] = useState<'api' | 'cli'>('api')
   const [agentCliId, setAgentCliId] = useState<'claude' | 'codex'>('claude')
+  const [agentReturnSheet, setAgentReturnSheet] = useState<ActiveSheet>(null)
   const { state: updateState, serverSummary } = useAppUpdate()
   const [remoteServerVersion, setRemoteServerVersion] = useState<string | null>(null)
   const effectiveRemoteServerVersion = resolveEffectiveServerVersion(serverSummary) ?? remoteServerVersion
@@ -218,7 +219,8 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
     setSheet('connect')
   }
 
-  const launchBootstrapAgent = async (mode: BootstrapAgentMode) => {
+  const launchBootstrapAgent = async (mode: BootstrapAgentMode, fromSheet?: ActiveSheet) => {
+    setAgentReturnSheet(fromSheet !== undefined ? fromSheet : sheet)
     setAgentModalMode(mode)
     setSheet(null)
     if (!bridge?.bootstrapStart) {
@@ -1040,7 +1042,7 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
             <button
               type="button"
               className="onb-option-card is-featured"
-              onClick={() => launchBootstrapAgent('install-remote')}
+              onClick={() => launchBootstrapAgent('install-remote', 'deploy')}
             >
               <span className="onb-option-icon is-accent" aria-hidden><MessageSquare size={18} /></span>
               <div className="stack gap-1 grow">
@@ -1114,7 +1116,16 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
       </Overlay>
 
       {/* ================= OVERLAY 4: CLI ONE-LINER & EXTERNAL AGENT ================= */}
-      <Overlay open={sheet === 'cli'} onClose={() => setSheet(null)} title={t('first.cliSheet.title')}>
+      <Overlay
+        open={sheet === 'cli'}
+        onClose={() => setSheet(null)}
+        title={t('first.cliSheet.title')}
+        headerActions={(
+          <Button size="sm" variant="ghost" icon={ArrowLeft} onClick={() => setSheet('deploy')} data-testid="server-cli-back-btn">
+            {t('common.back')}
+          </Button>
+        )}
+      >
         <div className="stack gap-4">
           <div className="stack gap-2">
             <span className="onb-sec-label">{t('first.cliSheet.oneLinerLabel')}</span>
@@ -1192,7 +1203,7 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
               variant="secondary"
               icon={AiMark}
               disabled={localBusy}
-              onClick={() => launchBootstrapAgent('setup-local')}
+              onClick={() => launchBootstrapAgent('setup-local', 'local')}
             >
               {t('first.local.agentBtn')}
             </Button>
@@ -1251,7 +1262,14 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
       {/* ================= DESKTOP BOOTSTRAP SETUP AGENT MODALS ================= */}
       <QuickApiModal
         open={quickApiOpen}
-        onClose={() => setQuickApiOpen(false)}
+        onBack={() => {
+          setQuickApiOpen(false)
+          if (agentReturnSheet) setSheet(agentReturnSheet)
+        }}
+        onClose={() => {
+          setQuickApiOpen(false)
+          setAgentReturnSheet(null)
+        }}
         onReadyApi={(info) => {
           setDesktopModelReady(true)
           setDesktopModelCount(info.models.length)
@@ -1271,7 +1289,14 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
         mode={agentModalMode}
         engine={agentEngine}
         cliId={agentCliId}
-        onClose={() => setAgentModalOpen(false)}
+        onBack={() => {
+          setAgentModalOpen(false)
+          if (agentReturnSheet) setSheet(agentReturnSheet)
+        }}
+        onClose={() => {
+          setAgentModalOpen(false)
+          setAgentReturnSheet(null)
+        }}
         onConnected={(nextHub, nextMode, remoteServerUrl) => {
           if (!isSameHubConfig(getHub(), nextHub)) {
             docSync.reset()

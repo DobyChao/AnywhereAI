@@ -42,6 +42,10 @@ export interface ConnectorRuntimeCtx {
   saveState(patch: Partial<ConnectorState>): Promise<ConnectorState>
   /** Merge refreshed OAuth tokens or rotated secrets into encrypted DB storage (never plaintext). */
   updateSecret(patch: Record<string, unknown>): Promise<void>
+  /** Reload the latest encrypted secret from DB into `ctx.secret` (syncs tokens rotated by concurrent syncs). */
+  reloadSecret?(): Promise<Record<string, unknown>>
+  /** Serialize concurrent OAuth token refreshes for this source so single-use refresh tokens are never double-spent. */
+  withSecretLock?<T>(fn: () => Promise<T>): Promise<T>
   /** Update in-memory + DB status badge. */
   setStatus(status: NonNullable<ConnectorState['status']>, message?: string | null): Promise<void>
   /** Reload latest monitoring scope / config from DB (so target toggles apply without restart). */
@@ -55,11 +59,12 @@ export interface ConnectorRuntimeCtx {
 
 export interface CloudConnector {
   readonly provider: string
-  /** Verify credentials and discover initial subject catalog without persisting anything. */
+  /** Verify credentials and discover initial subject catalog without persisting anything (persists rotated OAuth tokens if `onRefresh` is supplied). */
   test(
     config: Record<string, unknown>,
     secret: Record<string, unknown>,
     fetchFn?: typeof fetch,
+    onRefresh?: (patch: Record<string, unknown>) => Promise<void>,
   ): Promise<ConnectorTestResult>
   /** Pull an on-demand catalog + incremental sync pass. */
   syncOnce(ctx: ConnectorRuntimeCtx): Promise<ConnectorSyncResult>

@@ -40,6 +40,7 @@ import { openDocQuickPreview } from '../docs/docQuickPreview'
 import { useSmoothText } from '../chat/useSmoothText'
 import { useElapsedSeconds } from '../chat/OptimisticSend'
 import { Rich } from './OrcaRichText'
+import { sanitizeReceiptMarkdown } from './receiptMarkdown'
 
 export const TurnHeader = memo(function TurnHeader({
   meta,
@@ -1051,6 +1052,10 @@ export const AssistantMsg = memo(function AssistantMsg({
   const device = n.executedOn ? devices.find((d) => d.id === n.executedOn!.deviceId) : undefined
   const DevIcon = device ? platformIcon[device.platform] : null
   const display = useSmoothText(n.text, n.streaming)
+  const renderedDisplay = useMemo(
+    () => (n.executedOn && !n.streaming ? sanitizeReceiptMarkdown(display) : display),
+    [display, n.executedOn, n.streaming],
+  )
   const onBodyClick = useCallback((e: ReactMouseEvent<HTMLDivElement>) => {
     const sel = typeof window !== 'undefined' ? window.getSelection() : null
     if (sel && !sel.isCollapsed && sel.toString().length > 0) return
@@ -1091,7 +1096,7 @@ export const AssistantMsg = memo(function AssistantMsg({
         data-streaming={showStreamCaret ? '' : undefined}
         onClick={onBodyClick}
       >
-        {display ? <Rich text={display} streaming={n.streaming} fileMentions={fileMentions} /> : <span className="faint">{t('chat.thinking')}</span>}
+        {renderedDisplay ? <Rich text={renderedDisplay} streaming={n.streaming} fileMentions={fileMentions} /> : <span className="faint">{t('chat.thinking')}</span>}
         {n.stopped && <span className="chat-stopped"> {t('chat.stoppedMark')}</span>}
       </div>
       {n.executedOn && device && DevIcon && (

@@ -26,7 +26,22 @@ export interface MonitorData {
   enabled: boolean
   configured: boolean
   model: string
-  bot: { deviceId: string; deviceName: string; online: boolean; state: string; model?: string; sessionId?: string } | null
+  bot: {
+    botId?: string
+    agentId?: string
+    deviceId: string
+    deviceName: string
+    online: boolean
+    state: string
+    executionMode?: 'server' | 'local'
+    executorKind?: 'dsh-builtin' | 'local-cli' | 'acp' | 'external-mcp'
+    executorEngine?: 'dsh' | 'claude' | 'codex' | 'antigravity' | 'external' | 'other'
+    followChiefConfig?: boolean
+    inheritedFromChief?: boolean
+    model?: string
+    effort?: string | null
+    sessionId?: string
+  } | null
   queue: { pendingWindows: number; processingWindows: number }
   lastProcessedAt?: number
   lastError?: string
@@ -63,12 +78,27 @@ export function parseMonitor(raw: unknown): MonitorData {
   const r = raw as Record<string, unknown>
   const mode = r['mode'] === 'bot' ? 'bot' : 'worker'
   const botRaw = r['bot']
-  const bot = typeof botRaw === 'object' && botRaw !== null
+  const bot: MonitorData['bot'] = typeof botRaw === 'object' && botRaw !== null
     ? (() => {
         const b = botRaw as Record<string, unknown>
+        const executionMode: 'server' | 'local' | undefined =
+          b['executionMode'] === 'server' || b['executionMode'] === 'local' ? b['executionMode'] : undefined
+        const executorKind: 'dsh-builtin' | 'local-cli' | 'acp' | 'external-mcp' | undefined =
+          b['executorKind'] === 'dsh-builtin' || b['executorKind'] === 'local-cli' || b['executorKind'] === 'acp' || b['executorKind'] === 'external-mcp'
+            ? b['executorKind']
+            : undefined
         return {
+          ...(typeof b['botId'] === 'string' ? { botId: b['botId'] } : {}),
+          ...(typeof b['agentId'] === 'string' ? { agentId: b['agentId'] } : {}),
           deviceId: String(b['deviceId'] ?? ''), deviceName: String(b['deviceName'] ?? ''), online: b['online'] === true, state: String(b['state'] ?? 'idle'),
-          ...(typeof b['model'] === 'string' ? { model: b['model'] } : {}), ...(typeof b['sessionId'] === 'string' ? { sessionId: b['sessionId'] } : {}),
+          ...(executionMode !== undefined ? { executionMode } : {}),
+          ...(executorKind !== undefined ? { executorKind } : {}),
+          ...(typeof b['executorEngine'] === 'string' ? { executorEngine: b['executorEngine'] as 'dsh' | 'claude' | 'codex' | 'antigravity' | 'external' | 'other' } : {}),
+          ...(typeof b['followChiefConfig'] === 'boolean' ? { followChiefConfig: b['followChiefConfig'] } : {}),
+          ...(typeof b['inheritedFromChief'] === 'boolean' ? { inheritedFromChief: b['inheritedFromChief'] } : {}),
+          ...(typeof b['model'] === 'string' ? { model: b['model'] } : {}),
+          ...(typeof b['effort'] === 'string' || b['effort'] === null ? { effort: b['effort'] as string | null } : {}),
+          ...(typeof b['sessionId'] === 'string' ? { sessionId: b['sessionId'] } : {}),
         }
       })()
     : null

@@ -28,6 +28,7 @@ import {
   type OAuthProviderId,
   type PendingOAuthClaim,
   type PendingOAuthSession,
+  type ResolvedOAuthAppConfig,
 } from './oauth.ts'
 import {
   ClawbotLoginStore,
@@ -44,6 +45,7 @@ interface RunnerEntry {
   promise: Promise<void>
   status: NonNullable<ConnectorState['status']>
   message: string | null
+  exited: boolean
 }
 
 interface PendingClawbotClaim {
@@ -75,6 +77,7 @@ export class SourceConnectorManager {
   private readonly runners = new Map<string, RunnerEntry>()
   private readonly activeSyncs = new Map<string, ActiveSyncEntry>()
   private readonly reconcileGen = new Map<string, number>()
+  private readonly secretLocks = new Map<string, Promise<unknown>>()
   private readonly clawbotLogins = new ClawbotLoginStore()
   private readonly clawbotClaims = new Map<string, PendingClawbotClaim>()
   private readonly oauthSessions = new Map<string, PendingOAuthSession>()
@@ -156,9 +159,33 @@ export class SourceConnectorManager {
     }
   }
 
+  /** Serialize concurrent OAuth token refreshes for a single source so single-use refresh tokens are never double-spent. */
+  private async withSecretLock<T>(sourceId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.secretLocks.get(sourceId) ?? Promise.resolve()
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const tail = prev.catch(() => {}).then(() => gate)
+    this.secretLocks.set(sourceId, tail)
+    await prev.catch(() => {})
+    try {
+      return await fn()
+    } finally {
+      release()
+      if (this.secretLocks.get(sourceId) === tail) {
+        this.secretLocks.delete(sourceId)
+      }
+    }
+  }
+
   // ── Cloud connector runner lifecycle ────────────────────────────────────────────────────────────
   private buildCtx(row: SourceRow, signal: AbortSignal): ConnectorRuntimeCtx {
     const secret = this.service.decryptSecret(row)
+    const syncSecretFromRow = (fresh: SourceRow): Record<string, unknown> => {
+      const freshSecret = this.service.decryptSecret(fresh)
+      for (const k of Object.keys(secret)) delete secret[k]
+      Object.assign(secret, freshSecret)
+      return secret
+    }
     let latestState: ConnectorState =
       row.connector_state && typeof row.connector_state === 'object' ? { ...row.connector_state } : {}
     return {
@@ -175,12 +202,12 @@ export class SourceConnectorManager {
       fetchFn: this.fetchFn,
       ingest: async (events) => {
         if (!events.length) return { accepted: 0, duplicates: 0, filtered: 0 }
-        // Chunk by 500 per EventBatch limit
+        // Chunk by 500 per EventBatch limit; managed connectors update edited/renamed events in-place instead of failing on E_CONFLICT.
         let accepted = 0
         let duplicates = 0
         let filtered = 0
         for (let i = 0; i < events.length; i += 500) {
-          const r = await this.service.ingest(row.id, { events: events.slice(i, i + 500) })
+          const r = await this.service.ingest(row.id, { events: events.slice(i, i + 500) }, { onConflict: 'update' })
           accepted += r.accepted
           duplicates += r.duplicates
           filtered += r.filtered
@@ -218,6 +245,11 @@ export class SourceConnectorManager {
           /* source deleted concurrently */
         }
       },
+      reloadSecret: async () => {
+        const fresh = await this.service.getRow(row.id)
+        return syncSecretFromRow(fresh)
+      },
+      withSecretLock: <T>(fn: () => Promise<T>) => this.withSecretLock(row.id, fn),
       setStatus: async (status, message = null) => {
         const entry = this.runners.get(row.id)
         if (entry) {
@@ -230,6 +262,7 @@ export class SourceConnectorManager {
       },
       reload: async () => {
         const fresh = await this.service.getRow(row.id)
+        syncSecretFromRow(fresh)
         latestState =
           fresh.connector_state && typeof fresh.connector_state === 'object' ? { ...fresh.connector_state } : {}
         return {
@@ -263,7 +296,7 @@ export class SourceConnectorManager {
     ])
   }
 
-  private startCloudRunner(row: SourceRow): void {
+  private startCloudRunner(row: SourceRow, initialStatus: NonNullable<ConnectorState['status']> = 'connecting'): void {
     if (this.stopped) return
     const provider = row.provider ?? ''
     const connector = getCloudConnector(provider)
@@ -277,9 +310,10 @@ export class SourceConnectorManager {
     const ctx = this.buildCtx(row, controller.signal)
     const entry: RunnerEntry = {
       controller,
-      status: 'connecting',
+      status: initialStatus,
       message: null,
       promise: Promise.resolve(),
+      exited: false,
     }
     this.runners.set(row.id, entry)
     entry.promise = connector
@@ -294,6 +328,7 @@ export class SourceConnectorManager {
         }
       })
       .finally(() => {
+        entry.exited = true
         if (this.runners.get(row.id) === entry) {
           // Keep terminal auth_required/error status visible until user acts; only clear if aborted cleanly.
           if (controller.signal.aborted) this.runners.delete(row.id)
@@ -413,13 +448,48 @@ export class SourceConnectorManager {
     }
   }
 
+  private async resolveOAuthApp(
+    provider: OAuthProviderId,
+    sourceId?: string,
+  ): Promise<ResolvedOAuthAppConfig | null> {
+    const globalApp = await this.oauthApps.resolve(provider)
+    if (globalApp) return globalApp
+    if (!sourceId) return null
+    try {
+      const existing = await this.service.getRow(sourceId)
+      const sec = this.service.decryptSecret(existing)
+      const clientId = typeof sec.oauthClientId === 'string' ? sec.oauthClientId.trim() : ''
+      const clientSecret = typeof sec.oauthClientSecret === 'string' ? sec.oauthClientSecret.trim() : ''
+      const botToken = typeof sec.botToken === 'string' ? sec.botToken.trim() : undefined
+      if (!clientId || !clientSecret) return null
+      if (OAUTH_SPECS[provider].needsBotToken && !botToken) return null
+      const cfg = (existing.connector_config && typeof existing.connector_config === 'object')
+        ? existing.connector_config as Record<string, unknown>
+        : {}
+      const extraConfig: Record<string, unknown> = {}
+      for (const k of ['authorizeUrl', 'tokenUrl', 'userinfoUrl', 'apiBase'] as const) {
+        if (typeof cfg[k] === 'string' && cfg[k].trim()) extraConfig[k] = cfg[k].trim()
+      }
+      return {
+        provider,
+        clientId,
+        clientSecret,
+        ...(botToken ? { botToken } : {}),
+        extraConfig,
+        source: 'db',
+      }
+    } catch {
+      return null
+    }
+  }
+
   // ── Unified OAuth2 popup authorization flow (Gmail, Outlook, Slack, Feishu/Lark, Discord) ──────
   async startOAuth(
     provider: OAuthProviderId,
     opts: { origin: string; sourceId?: string; scopes?: 'im' | 'calendar' | 'all' | undefined },
   ): Promise<{ sessionId: string; authorizeUrl: string; expiresAt: number }> {
     this.gcClaims()
-    const app = await this.oauthApps.resolve(provider)
+    const app = await this.resolveOAuthApp(provider, opts.sourceId)
     if (!app) {
       throw new ProtocolError(
         'E_CONNECTOR_CONFIG',
@@ -502,7 +572,7 @@ export class SourceConnectorManager {
       }
     }
 
-    const app = await this.oauthApps.resolve(provider)
+    const app = await this.resolveOAuthApp(provider, session.sourceId)
     if (!app) {
       session.status = 'error'
       session.errorCode = 'E_CONNECTOR_CONFIG'
@@ -533,10 +603,16 @@ export class SourceConnectorManager {
       let discoveredSubjects: SourceSubject[] = []
       let accountLabel = exchanged.accountLabel
       if (connector) {
-        const tested = await connector.test(exchanged.config, exchanged.secret, this.fetchFn)
+        const tested = await connector.test(
+          { ...exchanged.config, ...(accountLabel ? { accountLabel } : {}) },
+          exchanged.secret,
+          this.fetchFn,
+        )
         if (tested.ok) {
           discoveredSubjects = tested.subjects
-          if (tested.accountLabel) accountLabel = tested.accountLabel
+          if (tested.accountLabel && tested.accountLabel !== 'Feishu User OAuth') {
+            accountLabel = tested.accountLabel
+          }
         }
       }
       if (provider === 'google' && discoveredSubjects.length === 0) {
@@ -554,9 +630,12 @@ export class SourceConnectorManager {
           },
           connectorSecret: exchanged.secret,
         })
+        if (discoveredSubjects.length > 0 && !existing.paused) {
+          await this.service.publishCatalog(session.sourceId, { subjects: discoveredSubjects }).catch(() => {})
+        }
         await this.service.updateConnectorState(
           session.sourceId,
-          { status: 'connecting', message: null, accountLabel },
+          { status: existing.paused ? 'paused' : 'connecting', message: null, accountLabel },
           { errorCode: null },
         )
         await this.reconcile(session.sourceId)
@@ -772,8 +851,32 @@ export class SourceConnectorManager {
       }
     }
     const mergedConfig = overrides?.config ? { ...storedConfig, ...overrides.config } : storedConfig
-    const mergedSecret = { ...storedSecret, ...overrideSecret }
     const deviceId = overrides?.deviceId ?? row.device_id ?? undefined
+    if (!LOCAL_PROVIDERS.has(provider) && Object.keys(overrideSecret).length === 0) {
+      const connector = getCloudConnector(provider)
+      if (!connector) {
+        return {
+          ok: false,
+          subjects: [],
+          errorCode: 'E_CONNECTOR_CONFIG',
+          detail: `Provider ${provider} does not support direct test`,
+        }
+      }
+      // Serialize with any concurrent sync and persist rotated OAuth refresh tokens so testing never burns a single-use token.
+      return this.withSecretLock(sourceId, async () => {
+        const freshRow = await this.service.getRow(sourceId)
+        const freshSecret = this.service.decryptSecret(freshRow)
+        const onRefresh = async (patch: Record<string, unknown>) => {
+          try {
+            await this.service.patch(sourceId, { connectorSecret: patch })
+          } catch {
+            /* source deleted concurrently */
+          }
+        }
+        return connector.test(mergedConfig, freshSecret, this.fetchFn, onRefresh)
+      })
+    }
+    const mergedSecret = { ...storedSecret, ...overrideSecret }
     return this.testConnection({
       provider,
       ...(deviceId ? { deviceId } : {}),
@@ -839,7 +942,7 @@ export class SourceConnectorManager {
       let duplicates = 0
       let filtered = 0
       if (res.events.length > 0) {
-        const ing = await this.service.ingest(row.id, { events: res.events })
+        const ing = await this.service.ingest(row.id, { events: res.events }, { onConflict: 'update' })
         accepted = ing.accepted
         duplicates = ing.duplicates
         filtered = ing.filtered
@@ -918,6 +1021,15 @@ export class SourceConnectorManager {
       },
       { touchHeartbeat: true, errorCode: null },
     )
+    if (this.autostart && !this.stopped) {
+      const liveNow = this.runners.get(row.id)
+      if (!liveNow || liveNow.exited) {
+        const latestRow = await this.service.getRow(row.id).catch(() => null)
+        if (latestRow && !latestRow.paused && latestRow.placement === 'cloud') {
+          this.startCloudRunner(latestRow, 'connected')
+        }
+      }
+    }
     return { discovered, accepted, duplicates, filtered, subjects: res.subjects }
   }
 
@@ -964,7 +1076,7 @@ export class SourceConnectorManager {
     let duplicates = 0
     let filtered = 0
     if (params.events && params.events.length > 0) {
-      const ing = await this.service.ingest(row.id, { events: params.events })
+      const ing = await this.service.ingest(row.id, { events: params.events }, { onConflict: 'update' })
       accepted = ing.accepted
       duplicates = ing.duplicates
       filtered = ing.filtered

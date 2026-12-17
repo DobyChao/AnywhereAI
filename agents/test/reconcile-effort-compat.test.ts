@@ -1,5 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+// @ts-expect-error production runtime is plain ESM
 import { reconcileBotFromRegistry } from '../runtime/bot-host.mjs'
 
 test('reconcileBotFromRegistry skips unsupported effort for target DSH model (prevents Chief first-refresh crash-loop)', () => {

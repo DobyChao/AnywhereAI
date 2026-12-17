@@ -4986,9 +4986,9 @@ export class DeviceNode {
       const id = p.sessionId ?? `s_${randomUUID()}`
       return this.withSessionOpenLock(id, async () => {
       const agent = this.agent(p.agentId)
-      // A worker conversation is an EXTRA conversation, so only a Bot (`server-bot`) may own one; the hub enforces the
-      // same rule, but the device refuses a bypass instead of silently opening a second Chief/CLI session.
-      if (p.worker === true && agent.kind !== 'server-bot') throw new ProtocolError('E_VALIDATION', 'worker sessions are only available to a server-bot agent', { agentId: p.agentId, kind: agent.kind } as never)
+      // A worker conversation is an EXTRA conversation: permitted for `server-bot` agents OR an isolated
+      // built-in worker Bot (`p.botRuntime`) running on a CLI/ACP executor.
+      if (p.worker === true && agent.kind !== 'server-bot' && p.botRuntime === undefined) throw new ProtocolError('E_VALIDATION', 'worker sessions are only available to a server-bot agent', { agentId: p.agentId, ...(agent.kind !== undefined ? { kind: agent.kind } : {}) } as never)
       if (p.mode !== 'new' && p.engineRef === undefined && p.sessionId === undefined) throw new ProtocolError('E_NO_ENGINE_REF', 'resume/attach needs engineRef or sessionId')
       const existing = p.sessionId !== undefined ? this.recs.get(p.sessionId) : undefined
       if (agent.kind === 'super' && [...this.recs.values()].some(r => r.agent.id === agent.id && r.meta.id !== id && r.meta.state !== 'archived')) throw new ProtocolError('E_CONFLICT', 'Super Agent has one permanent conversation')
@@ -5168,8 +5168,7 @@ export class DeviceNode {
           this.discoveryBaseline.markImported(p.agentId, r.meta.engineRef, r.meta.lastAt)
         }
       }
-      // A Bot model belongs to the isolated session, never the shared CLI defaults.
-      if (!r.botRuntime && (p.model !== undefined || p.effort !== undefined)) {
+      if (!nextBotRuntime && (p.model !== undefined || p.effort !== undefined)) {
         this.recordApplied(p.agentId, { ...(p.model !== undefined ? { model: p.model } : {}), ...(p.effort !== undefined ? { effort: p.effort } : {}) })
       }
       this.persist()
@@ -5182,6 +5181,10 @@ export class DeviceNode {
       })
     }) as never)
     L.handle('node.session.send', (async (p: ParamsOf<'node.session.send'>) => {
+      // Wait for any in-flight `node.session.open` on the same session to finish updating `botRuntime.botToken`
+      // before running the pre-turn live MCP probe, without holding the open lock across the turn execution.
+      const pendingOpen = this.sessionOpenQueues.get(p.sessionId)
+      if (pendingOpen) await pendingOpen.catch(() => undefined)
       const r = this.rec(p.sessionId)
       this.assertBotRuntimeHydrated(r)
       try {

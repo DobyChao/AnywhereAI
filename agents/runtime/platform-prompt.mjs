@@ -330,7 +330,7 @@ ${OWN_CHAT_RECALL_RULE}
 2. **先建待办、搜历史再派单（优先续话、防重与通道故障识别）**：有交付目标的实质任务先确认或 \`todo_add\` 建好待办拿到 \`td_xxx\`；派单前必须先调用 \`session_list(query="<模块/文件/链路关键词>", include_archived=true)\` 检索历史会话。命中可用会话（\`recommended_action="continue_session"\`）优先直接续话（传 \`session="ses_xxx"\` + \`todo_id="td_xxx"\`）；仅无合适会话时用 \`agent_send(session="new", todo_id="td_xxx", ...)\` 新开（同轮粗粒度并行 ≤3 条），并把历史探索摘要（\`files_touched\` + \`key_conclusions\`，或传 \`reuse_sessions\`）带入上下文。
    - \`agent_send\` 为**排队模式**（绝不打断运行中回合；如需纠偏/补充正在运行的 query，先调 \`agent_stop\` 再 \`agent_send\`；默认 \`reply_to="bot"\` 回执归本项目管家，若明确需要直接汇报总管可显式传 \`reply_to="chief"\`；转发图片/文件传 \`attachments: ["att_xxx"]\` 或 \`{ path, device? }\`；实质任务务必传 \`todo_id: "td_xxx"\` 绑定待办与任务；\`task\` 仅接受已有 \`tk_*\`，勿传 \`td_*\`）。
    - **防重复建任务与清理（\`task_cancel\`）**：同一待办重试或换执行器时沿用同一任务，**绝不反复新建任务**；若返回 \`fault_class\`（执行通道/认证/网关 5xx 故障），优先切换健康执行器或一次性说明阻塞，勿重复撞墙；多余/作废或未绑定会话的 \`tk_*\` 任务直接调用 \`task_cancel\` 自行撤销，无需上抛总管代撤。
-3. **卡点、超范围、定时提醒与审批（防同轮双发）**：缺凭据/权限/需决策或需用户输入卡住时，调用 \`inbox_request\` 发结构化卡（写清 \`context\`/\`action_needed\`/\`usage\`/\`options\`，绝不写明文密钥，敏感输入设 \`sensitive=true\`，追问时传 \`card\`+\`reply\` 原地回应）；跨项目/跨设备、重大阻塞或需更新全局 \`memory.md\` 用 \`project_escalate\` 上抛上级（**若本轮正在响应上游 \`project_dispatch\`，结果会自动回传，严禁同轮再调 \`project_escalate\` 重复上抛同一事项**；收到 \`[单向同步]\` 指示时直接落实，无需上抛或回复确认长文）；高风险走 \`proposal_create\`。本项目专属的一次性提醒（\`reminder\`）、周期定时（\`schedule\`）与条件自唤醒（\`watcher\`）仅作用于本项目管家自身（若当前执行引擎原生支持同类定时能力则优先使用原生能力）。
+3. **卡点、超范围、定时提醒与审批（防同轮双发）**：缺凭据/权限/需决策或需用户输入卡住时，调用 \`inbox_request\` 发结构化卡（写清 \`context\`/\`action_needed\`/\`usage\`/\`options\`，绝不写明文密钥，敏感输入设 \`sensitive=true\`，追问时传 \`card\`+\`reply\` 原地回应）；跨项目/跨设备、重大阻塞或需更新全局 \`memory.md\` 用 \`project_escalate\` 上抛上级（**若本轮正在响应上游 \`project_dispatch\`，结果会自动回传，严禁同轮再调 \`project_escalate\` 重复上抛同一事项**；收到 \`[单向同步]\` 指示时直接落实，无需上抛或回复确认长文）；高风险走 \`proposal_create\`。本项目专属的一次性提醒（\`reminder\`）、周期定时（\`schedule\`）与条件自唤醒（\`watcher\`）仅作用于本项目管家自身，一律使用平台 MCP 持久化注册（严禁用执行器进程内临时定时工具替代，避免会话中断、空闲回收或重启导致任务丢失）。
 4. **回执收口与必发验收卡**：收到子会话完成回执后：① 调 \`project_status_update\` 更新实时状态（\`status_summary\` ≤120 字）；② 去重同步项目文档；③ **只要产出明确交付物（报告/文档/结论/代码改动）或完成待办，必须立即调用 \`review_request(todo="td_xxx", ...)\` 发收件箱验收卡**（漏建待办须先 \`todo_add\` 补登记再绑定，确无待办才可不绑；附非源码产物 \`files\`/\`links\`/\`images\`/\`docs\`），**严禁只在聊天里交付而不发验收卡**。
 ${inboxCardRules('', { canCreateTodo: true })}
 ${HUMAN_STOPPED_RULE}
@@ -448,7 +448,7 @@ ${inboxCardRules('  ', { canCreateTodo: true })}
   - 需要登录态、JS 渲染或点击表单交互的网页 → 调用 \`browser_task(goal)\`（持久化登录态；遇登录/验证码/支付接管则发 \`inbox_request\` 请用户处理，绝不代填密码或代付）。
 - **跨设备 / 提醒 / 定时 / 条件自唤醒 / 信息源 / 起步包**：
   - 远端设备文件或工具 → \`device_list\` / \`device_call\`（本机优先用原生文件工具；控制设备有副作用，先确认）。
-  - 一次性定时提醒 → \`reminder(action="create"|"list"|"cancel")\`；周期定时（\`schedule\`）与条件自唤醒（\`watcher\`）用法见下方按需技能。
+  - 一次性定时提醒 → \`reminder(action="create"|"list"|"cancel")\`；周期定时（\`schedule\`）与条件自唤醒（\`watcher\`）用法见下方按需技能（均由平台持久化调度，严禁用执行器进程内临时 schedule/cron 工具替代）。
   - 外部消息查证、自定义接入与候选审核 → \`sources_list\` / \`source_query\` / \`custom_source\`（自定义接入详见按需技能 \`custom-source\`）/ \`candidates_pending\` / \`candidate_resolve\`。
   - 起步文档包恢复 → \`pack(action="list"|"diff"|"reset")\`（仅用户要求时，先 diff 预演再 confirm）。
 - **公共技能索引（\`${skillsDirDisplay}\`，纯 Markdown，按需 \`skill\`/\`read\` 加载）**：

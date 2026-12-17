@@ -63,7 +63,7 @@ registerHooks({
     if (!url.startsWith(STUB_PREFIX)) return nextLoad(url, context)
     const name = decodeURIComponent(url.slice(STUB_PREFIX.length))
     if (name === 'yaml') {
-      return { format: 'module', shortCircuit: true, source: 'export const stringify = (v) => JSON.stringify(v, null, 2);' }
+      return { format: 'module', shortCircuit: true, source: 'export const stringify = (v) => JSON.stringify(v, null, 2); export const parse = (s) => { try { return JSON.parse(s); } catch { return {}; } };' }
     }
     if (name === 'ripgrep-shim') {
       return { format: 'module', shortCircuit: true, source: 'export function ensureRipgrepSupport() { return { ok: true }; } export function attachRipgrepSubprocessFallback() {}' }

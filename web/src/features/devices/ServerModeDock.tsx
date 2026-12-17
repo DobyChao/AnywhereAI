@@ -577,6 +577,10 @@ export function ServerModeDock({ go, onOpenDevicesAdd, onModeChange }: ServerMod
         <>
           <QuickApiModal
             open={quickApiOpen}
+            onBack={() => {
+              setQuickApiOpen(false)
+              setUpgradeOpen(true)
+            }}
             onClose={() => setQuickApiOpen(false)}
             onReadyApi={() => {
               setDesktopModelReady(true)
@@ -596,6 +600,10 @@ export function ServerModeDock({ go, onOpenDevicesAdd, onModeChange }: ServerMod
             mode="install-remote"
             engine={setupAgentEngine}
             cliId={setupAgentCliId}
+            onBack={() => {
+              setSetupAgentOpen(false)
+              setUpgradeOpen(true)
+            }}
             onClose={() => setSetupAgentOpen(false)}
             onConnected={async (nextHub, nextMode, nextRemoteUrl) => {
               try {

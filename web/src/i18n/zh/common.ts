@@ -1,5 +1,6 @@
 export default {
   "common.close": "关闭",
+  "common.back": "返回",
   "common.cancel": "取消",
   "common.undo": "撤销",
   "common.you": "你",

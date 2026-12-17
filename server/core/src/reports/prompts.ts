@@ -89,6 +89,8 @@ export interface BuildReportPromptInput {
   targetDocPath: string
   /** Optional reporter bot agent id for loading `bots/<id>/memory` standing preferences. */
   reporterBotId?: string | undefined
+  /** True when running on a non-DSH isolated CLI/ACP executor that reads/writes Vault via `anywhere-memory` MCP. */
+  disklessMcp?: boolean | undefined
   priorReports?: PriorReportContext[]
   /** Owner-configured custom prompt rules for the built-in reporter bot (trusted instructions). */
   customRules?: string | undefined
@@ -139,19 +141,23 @@ function renderPriorReports(priors: PriorReportContext[] | undefined): string {
   return parts.join('\n\n')
 }
 
-function morningToolNote(): string {
+function morningToolNote(disklessMcp = false): string {
   return [
     '## 工具使用指引（轻查快报）',
-    '- **文档阅读（只读）**：用原生 `read` / `glob` / `grep` 查阅 Vault 文档（`inbox/tasks`、`calendar/*`、昨日/今日日记及关键待办详情），禁止写入或使用 shell。',
+    disklessMcp
+      ? '- **文档阅读（只读）**：通过 `anywhere-memory` MCP（`doc_list` / `doc_read` / `memory_read`）查阅 Vault 文档（`inbox/tasks`、`calendar/*`、昨日/今日日记及关键待办详情），禁止写入文档或使用 shell。'
+      : '- **文档阅读（只读）**：用原生 `read` / `glob` / `grep` 查阅 Vault 文档（`inbox/tasks`、`calendar/*`、昨日/今日日记及关键待办详情），禁止写入或使用 shell。',
     '- **任务与提醒核对**：结合 `chief_board`、`reminder(action="list")`、`candidates_pending` 核对今日待办、提醒与待确认项即可；早间简报**无需**逐一翻查历史会话原文，仅在某条高优阻塞项确实缺少状态结论时按需点查。',
   ].join('\n')
 }
 
-function drilldownNote(): string {
+function drilldownNote(disklessMcp = false): string {
   return [
     '## 工具与下钻指引',
     '- **会话探索与项目折叠规则**：下方会话简报已覆盖本周期全部 Agent 与全部会话——其中带 **`[托管折叠]`** 的托管项目已默认折叠为「项目管家摘要 + 最新实时状态 + 1 行/会话极简清单」（覆盖全部子会话），带 **`[纯目录项目 · 不折叠]`** 的无管家项目不做折叠、直接展示完整 4-tier 摘要。凡标注折叠/压缩或涉及关键细节的会话，可直接调用 `session_list`、`session_outline(session)` 看每轮目录、`session_read(session, turn=..., char_offset=...)` 分页读完整正文或 `session_read(session, call_id=...)` 查工具输入输出、`session_grep(pattern=...)` 跨会话搜索。',
-    '- **文档阅读与写入**：用原生 `read` / `glob` / `grep` 读 Vault 文档；写文档时**只能**用原生 `write` / `edit` / `apply_patch`（限 Vault 内），严禁使用 shell。若托管项目的项目管家已同步更新关联项目文档，注意核对去重，绝不重复写入。',
+    disklessMcp
+      ? '- **文档阅读与写入（通过 `anywhere-memory` MCP）**：必须通过 `anywhere-memory` MCP 的 `doc_list` / `doc_read` / `memory_read` 读 Vault 文档，通过 `doc_write` / `memory_write` 写入 `journal/**` 与自身记忆目录（严禁写本地临时路径代替文档库，严禁使用 shell）。若托管项目的项目管家已同步更新关联项目文档，注意核对去重，绝不重复写入。'
+      : '- **文档阅读与写入**：用原生 `read` / `glob` / `grep` 读 Vault 文档；写文档时**只能**用原生 `write` / `edit` / `apply_patch`（限 Vault 内），严禁使用 shell。若托管项目的项目管家已同步更新关联项目文档，注意核对去重，绝不重复写入。',
     '- **任务与待办核对**：可结合 `chief_board`、`reminder(action="list")`、`candidates_pending`、`source_windows_list` 补充上下文。',
   ].join('\n')
 }
@@ -176,7 +182,7 @@ function deliverRequirement(runId: string, reportKind: ReportKind, targetDocPath
 }
 
 export async function buildReportWorkerPrompt(input: BuildReportPromptInput): Promise<string> {
-  const { db, runId, reportKind, date, timezone, periodKey, targetDocPath, reporterBotId, priorReports, customRules } = input
+  const { db, runId, reportKind, date, timezone, periodKey, targetDocPath, reporterBotId, disklessMcp = false, priorReports, customRules } = input
   const customRulesLines = renderCustomReportRules(customRules)
   const memoryLines = await loadReportMemoryLines(db, reporterBotId)
 
@@ -202,7 +208,7 @@ export async function buildReportWorkerPrompt(input: BuildReportPromptInput): Pr
       '   - 若有待用户拍板事项单独列出（最多 3 条，一条一行）；',
       '   - 今日无会无提醒用一句话带过，不要罗列所有无截止琐事、不要复述昨日已完成细节或整周历史、不要编造逐小时时间表；若今天确实轻松无紧要事，2–3 句轻量说明即可。',
       '',
-      morningToolNote(),
+      morningToolNote(disklessMcp),
       ...memoryLines,
       ...customRulesLines,
       '',
@@ -262,7 +268,7 @@ export async function buildReportWorkerPrompt(input: BuildReportPromptInput): Pr
       '   - `## 收尾与明日`：只留两小项（不重复复述正文）——`待拍板`（仅真正需用户拍板的 **≤ 3 条**，一行一条，标明归属项目与截止时间；无则省略）与 `明日第一步`（**1–2 句**，点明明天最先动哪一件事）。',
       '4. **同步更新项目文档（严格去重，宁缺毋滥）**：仅当今日会话对某个已有项目有**实质性推进**（里程碑、关键代码/方案/实验结论、核心决策、解决阻塞或完成项目待办）时才更新；修改前必须原生 `read` `projects/AGENTS.md` 与对应项目文档全文，逐条核对 `## 近期日志` / `## 下一步` / `## 待办`，**已有记录绝不重复追加**，状态变更优先原地更新。没有实质推进就不改项目文档。',
       '',
-      drilldownNote(),
+      drilldownNote(disklessMcp),
       ...memoryLines,
       ...customRulesLines,
       '',
@@ -322,7 +328,7 @@ export async function buildReportWorkerPrompt(input: BuildReportPromptInput): Pr
       '3. 若本周对关键项目有明确阶段性成果或状态变化且项目文档漏记，可严格核对去重后顺手同步更新对应项目文档；已记录的绝不重复写入。',
       '4. 避免把 7 天日记机械拼接成流水账：按主题/项目提炼因果、进度变化、未决风险与下周最关键的 3–5 步动作。',
       '',
-      drilldownNote(),
+      drilldownNote(disklessMcp),
       ...memoryLines,
       ...customRulesLines,
       '',

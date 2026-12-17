@@ -14,17 +14,14 @@
  * - Code & Plain Text (`CodeBlock` with line numbers, wrap toggle, and line highlight/scroll when opened at `:line`)
  * - Non-previewable Binaries (metadata card + Download)
  */
-import { Suspense, lazy, memo, useEffect, useMemo, useRef, type MouseEvent as ReactMouseEvent } from 'react'
+import { Suspense, lazy, memo, useEffect, useMemo, useRef } from 'react'
 import { Loader2 } from 'lucide-react'
-import { CodeBlock, MarkdownDelegateProvider, MarkdownText } from '@deepseek-ai/dsh-client-ui-primitives'
+import { CodeBlock } from '@deepseek-ai/dsh-client-ui-primitives'
 import { languageForPath } from '@deepseek-ai/dsh-util-code-language'
 import { useT } from '../../../lib/i18n'
-import { dirnameOfPath, normalizeMarkdownFileLinks, resolveChatFilePath } from '../../chat/fileLinks'
-import { normalizeMarkdownBareUrls } from '../../chat/urlLinks'
-import { docPathFromHref, encodeInternalMarkdownLinks, linkifyDocRefs, workerSessionFromHref } from '../../chat/wikilinks'
-import { openWorkerDrawer } from '../../../lib/api/reports'
 import { isBinaryText } from '../model'
 import { classifyFileKind, hasSourceToggle, type ViewerKind } from './fileKind'
+import type { FileApiTarget } from './fileLoader'
 import type { PdfRangeSource } from './PdfViewer'
 import { ImageViewer } from './ImageViewer'
 import { MediaViewer } from './MediaViewer'
@@ -33,6 +30,7 @@ import { IpynbViewer } from './IpynbViewer'
 import { HtmlViewer, type ResolvedLocalTextFile } from './HtmlViewer'
 import { JsonViewer } from './JsonViewer'
 import { BinaryViewer, type BinaryDownloadState } from './BinaryViewer'
+import { MarkdownViewer } from './MarkdownViewer'
 
 const PdfViewer = lazy(() => import('./PdfViewer'))
 const MermaidViewer = lazy(() => import('./MermaidViewer'))
@@ -59,6 +57,9 @@ export interface RichFilePreviewProps {
   onOpenDownloaded?: () => void
   onOpenLinkedFile?: (req: { path: string; line?: number }) => void
   onOpenExternalUrl?: (url: string) => void
+  reloadVersion?: number
+  imageTarget?: FileApiTarget
+  imageScopeKey?: string
   resolveHtmlLocalImage?: (rawSrc: string) => Promise<string | null>
   resolveHtmlLocalText?: (rawRef: string, baseDir?: string) => Promise<ResolvedLocalTextFile | null>
   onShowSource?: () => void
@@ -146,6 +147,9 @@ export const RichFilePreview = memo(function RichFilePreview({
   onOpenDownloaded,
   onOpenLinkedFile,
   onOpenExternalUrl,
+  reloadVersion,
+  imageTarget,
+  imageScopeKey,
   resolveHtmlLocalImage,
   resolveHtmlLocalText,
   onShowSource,
@@ -256,41 +260,19 @@ export const RichFilePreview = memo(function RichFilePreview({
   }
 
   if (effectiveKind === 'markdown') {
-    const clipped = truncated || text.length > MAX_CODE_PREVIEW
-    const rawShown = text.length > MAX_CODE_PREVIEW ? text.slice(0, MAX_CODE_PREVIEW) : text
-    const shown = normalizeMarkdownBareUrls(normalizeMarkdownFileLinks(encodeInternalMarkdownLinks(linkifyDocRefs(rawShown))))
-    const baseDir = dirnameOfPath(path)
-    const handleMdOpenFile = onOpenLinkedFile
-      ? (targetPath: string, options?: { line?: number }) => {
-          const resolved = resolveChatFilePath(targetPath, { baseDir })
-          onOpenLinkedFile({ path: resolved.path, ...(options?.line ?? resolved.line ? { line: options?.line ?? resolved.line } : {}) })
-        }
-      : undefined
-    const handleMdClick = (e: ReactMouseEvent<HTMLDivElement>) => {
-      if (e.defaultPrevented) return
-      const anchor = (e.target as HTMLElement | null)?.closest?.('a') as HTMLAnchorElement | null
-      const href = anchor?.getAttribute('href') ?? null
-      if (!href) return
-      const workerId = workerSessionFromHref(href)
-      if (workerId !== undefined) {
-        e.preventDefault()
-        openWorkerDrawer(workerId, { title: anchor?.textContent?.trim() || undefined })
-        return
-      }
-      const docPath = docPathFromHref(href)
-      if (docPath !== undefined) {
-        e.preventDefault()
-        const encoded = docPath.split('/').map((s) => encodeURIComponent(s)).join('/')
-        window.location.hash = `#/docs/${encoded}`
-      }
-    }
     return (
-      <div className="cx-file-md orca-fe-md" data-preview="markdown" onClick={handleMdClick}>
-        <MarkdownDelegateProvider openFile={handleMdOpenFile} openExternalLink={onOpenExternalUrl}>
-          <MarkdownText text={shown} streaming={!eof} labels={labels} />
-        </MarkdownDelegateProvider>
-        {clipped && <p className="orca-fe-notice">{t('insp.files.previewTruncated')}</p>}
-      </div>
+      <MarkdownViewer
+        path={path}
+        text={text}
+        eof={eof}
+        truncated={truncated}
+        labels={labels}
+        reloadVersion={reloadVersion}
+        imageTarget={imageTarget}
+        imageScopeKey={imageScopeKey}
+        onOpenLinkedFile={onOpenLinkedFile}
+        onOpenExternalUrl={onOpenExternalUrl}
+      />
     )
   }
 

@@ -746,19 +746,20 @@ test('enforceChiefPolicy falls back to vault projects/**/config.md for 3-tier wr
   }
 })
 
-test('Adaptive MCP tool exclusion honors nativeCapabilities, excludedMcpTools, and omittedAdaptiveTools (bare or prefixed)', async () => {
-  // Chief pure predicate checks
+test('Adaptive MCP tool exclusion retains durable schedule/watcher/reminder despite native flags while honoring explicit excludedMcpTools/omittedAdaptiveTools', async () => {
+  // Chief pure predicate checks: Hub-persisted schedule/watcher/reminder stay allowed even when nativeSchedule/nativeMonitor/nativeReminder are true
   assert.equal(isChiefToolAllowed('mcp__anywhere__schedule'), true)
   assert.equal(isChiefToolAllowed('mcp__anywhere__watcher'), true)
   assert.equal(isChiefToolAllowed('mcp__anywhere__reminder'), true)
-  assert.equal(isChiefToolAllowed('mcp__anywhere__schedule', { nativeCapabilities: { nativeSchedule: true } }), false)
-  assert.equal(isChiefToolAllowed('mcp__anywhere__watcher', { nativeCapabilities: { nativeMonitor: true } }), false)
-  assert.equal(isChiefToolAllowed('mcp__anywhere__reminder', { nativeCapabilities: { nativeReminder: true } }), false)
+  assert.equal(isChiefToolAllowed('mcp__anywhere__schedule', { nativeCapabilities: { nativeSchedule: true } }), true)
+  assert.equal(isChiefToolAllowed('mcp__anywhere__watcher', { nativeCapabilities: { nativeMonitor: true } }), true)
+  assert.equal(isChiefToolAllowed('mcp__anywhere__reminder', { nativeCapabilities: { nativeReminder: true } }), true)
   assert.equal(isChiefToolAllowed('mcp__anywhere__schedule', { omittedAdaptiveTools: ['schedule'] }), false)
   assert.equal(isChiefToolAllowed('mcp__anywhere__watcher', { excludedMcpTools: new Set(['watcher']) }), false)
   assert.equal(isChiefToolAllowed('mcp__anywhere__chief_board', { nativeCapabilities: { nativeSchedule: true, nativeMonitor: true, nativeReminder: true } }), true)
 
-  // Live enforceChiefPolicy denies adaptively omitted tools at pre-execute while keeping non-overlapping tools allowed
+  // Live enforceChiefPolicy keeps durable schedule/watcher/reminder allowed even with nativeCapabilities flags,
+  // while still honoring explicit excludedMcpTools / omittedAdaptiveTools
   let preExec: any
   const agent = {
     id: 'chief_adapt',
@@ -774,10 +775,12 @@ test('Adaptive MCP tool exclusion honors nativeCapabilities, excludedMcpTools, a
     agent,
     contractText: 'chief',
     nativeCapabilities: { nativeSchedule: true, nativeMonitor: true },
+    excludedMcpTools: ['pack'],
   })
   const nextAllow = async () => ({ kind: 'allow' })
-  assert.equal((await preExec({ name: 'mcp__anywhere__schedule', input: {} }, nextAllow)).kind, 'deny')
-  assert.equal((await preExec({ name: 'mcp__anywhere__watcher', input: {} }, nextAllow)).kind, 'deny')
+  assert.deepEqual(await preExec({ name: 'mcp__anywhere__schedule', input: {} }, nextAllow), { kind: 'allow' })
+  assert.deepEqual(await preExec({ name: 'mcp__anywhere__watcher', input: {} }, nextAllow), { kind: 'allow' })
   assert.deepEqual(await preExec({ name: 'mcp__anywhere__reminder', input: {} }, nextAllow), { kind: 'allow' })
+  assert.equal((await preExec({ name: 'mcp__anywhere__pack', input: {} }, nextAllow)).kind, 'deny')
   assert.deepEqual(await preExec({ name: 'mcp__anywhere__chief_board', input: {} }, nextAllow), { kind: 'allow' })
 })

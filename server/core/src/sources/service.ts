@@ -407,6 +407,7 @@ export class SourcesService {
   async ingest(
     id: string,
     raw: unknown,
+    opts?: { onConflict?: 'error' | 'update' },
   ): Promise<{
     accepted: number
     duplicates: number
@@ -415,6 +416,7 @@ export class SourcesService {
     receivedAt: number
   }> {
     const a = EventBatch.parse(raw)
+    const onConflict = opts?.onConflict ?? 'error'
     const receivedAt = Date.now()
     return this.db.tx(async (c) => {
       const source = (
@@ -453,7 +455,7 @@ export class SourcesService {
       // Set-based ingest (one statement per table instead of 2-3 round trips per event); batch order is kept so
       // source_events ids still follow the bridge's order. Duplicate and conflict semantics match the per-row version.
       type Kept = { e: (typeof a.events)[number]; h: string; at: number }
-      const kept: Kept[] = []
+      let kept: Kept[] = []
       for (const e of a.events) {
         if (monitoring.mode === 'selected' && active.get(e.subject!.id) !== e.subject!.kind) {
           filtered++
@@ -461,6 +463,27 @@ export class SourcesService {
         }
         const { subject: _subject, ...payload } = e
         kept.push({ e, h: hash(JSON.stringify(payload)), at: Date.parse(e.occurredAt) })
+      }
+      if (onConflict === 'update' && kept.length > 1) {
+        // Collapse duplicate externalIds within the same connector batch (last-write-wins) so an edited or
+        // duplicated message across paginated pages never fails the batch with E_CONFLICT.
+        const lastIdxById = new Map<string, number>()
+        for (let i = 0; i < kept.length; i++) {
+          lastIdxById.set(kept[i]!.e.externalId, i)
+        }
+        if (lastIdxById.size < kept.length) {
+          const deduped: Kept[] = []
+          for (let i = 0; i < kept.length; i++) {
+            const k = kept[i]!
+            if (lastIdxById.get(k.e.externalId) === i) {
+              deduped.push(k)
+            } else {
+              duplicates++
+              last = Math.max(last, k.at)
+            }
+          }
+          kept = deduped
+        }
       }
       if (kept.length > 0) {
         const claimedRows = (await c.query<{ external_id: string }>(
@@ -478,6 +501,8 @@ export class SourcesService {
           if (claimable.delete(k.e.externalId)) fresh.push(k)
           else repeat.push(k)
         }
+        const receiptUpdates: Kept[] = []
+        const eventUpdates: Kept[] = []
         if (repeat.length > 0) {
           const stored = new Map((await c.query<{ external_id: string; payload_hash: string; subject_id: string | null }>(
             'SELECT external_id,payload_hash,subject_id FROM source_event_receipts WHERE source_id=$1 AND external_id = ANY($2::text[])',
@@ -485,8 +510,18 @@ export class SourcesService {
           )).rows.map((r) => [r.external_id, r]))
           for (const k of repeat) {
             const row = stored.get(k.e.externalId)
-            if (row?.payload_hash !== k.h || (row?.subject_id && row.subject_id !== k.e.subject?.id)) {
-              throw new ProtocolError('E_CONFLICT', 'external event id has different content', { externalId: k.e.externalId })
+            const subjectMismatch = Boolean(row?.subject_id && row.subject_id !== k.e.subject?.id)
+            const hashMismatch = row?.payload_hash !== k.h
+            if (hashMismatch || subjectMismatch) {
+              if (onConflict === 'error') {
+                throw new ProtocolError('E_CONFLICT', 'external event id has different content', { externalId: k.e.externalId })
+              }
+              // Managed connector sync: tolerate edits, card updates, chat renames, or multi-label duplicates.
+              // Update content in-place only when the subject matches (or was null); keep original attribution on cross-subject duplicates.
+              if (hashMismatch && !subjectMismatch) {
+                receiptUpdates.push(k)
+                eventUpdates.push(k)
+              }
             }
             duplicates++
             last = Math.max(last, k.at)
@@ -517,10 +552,57 @@ export class SourcesService {
           for (const k of fresh) {
             if (inserted.has(k.e.externalId)) accepted++
             else if (storedEvents.get(k.e.externalId) !== k.h) {
-              throw new ProtocolError('E_CONFLICT', 'external event id has different content', { externalId: k.e.externalId })
+              if (onConflict === 'error') {
+                throw new ProtocolError('E_CONFLICT', 'external event id has different content', { externalId: k.e.externalId })
+              }
+              eventUpdates.push(k)
+              duplicates++
             } else duplicates++
             last = Math.max(last, k.at)
           }
+        }
+        if (receiptUpdates.length > 0) {
+          await c.query(
+            `UPDATE source_event_receipts r
+                SET payload_hash = x.payload_hash,
+                    subject_id = COALESCE(r.subject_id, x.subject_id)
+               FROM unnest($2::text[], $3::text[], $4::text[]) AS x(external_id, payload_hash, subject_id)
+              WHERE r.source_id = $1 AND r.external_id = x.external_id`,
+            [
+              id,
+              receiptUpdates.map((k) => k.e.externalId),
+              receiptUpdates.map((k) => k.h),
+              receiptUpdates.map((k) => k.e.subject?.id ?? null),
+            ],
+          )
+        }
+        if (eventUpdates.length > 0) {
+          await c.query(
+            `UPDATE source_events e
+                SET payload_hash = x.payload_hash,
+                    kind = x.kind,
+                    actor = x.actor,
+                    conversation = x.conversation,
+                    title = x.title,
+                    text = x.text,
+                    subject_kind = COALESCE(x.subject_kind, e.subject_kind),
+                    subject_label = COALESCE(x.subject_label, e.subject_label)
+               FROM unnest($2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::text[], $9::text[], $10::text[])
+                    AS x(external_id, payload_hash, kind, actor, conversation, title, text, subject_kind, subject_label)
+              WHERE e.source_id = $1 AND e.external_id = x.external_id`,
+            [
+              id,
+              eventUpdates.map((k) => k.e.externalId),
+              eventUpdates.map((k) => k.h),
+              eventUpdates.map((k) => k.e.kind),
+              eventUpdates.map((k) => k.e.actor),
+              eventUpdates.map((k) => k.e.conversation),
+              eventUpdates.map((k) => k.e.title),
+              eventUpdates.map((k) => k.e.text),
+              eventUpdates.map((k) => k.e.subject?.kind ?? null),
+              eventUpdates.map((k) => k.e.subject?.label ?? null),
+            ],
+          )
         }
       }
       await c.query(

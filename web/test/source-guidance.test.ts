@@ -21,6 +21,7 @@ import {
   isInboxSubject,
   isLegacyOAuthProvider,
   isMailSource,
+  oauthProviderForSource,
   providerGuideSteps,
   secretUpdateLabelKey,
   supportsAllMode,
@@ -120,6 +121,14 @@ test('sourceGuidance exposes direct official links and valid i18n keys for all p
   assert.equal(isLegacyOAuthProvider('discord_oauth'), true)
   assert.equal(isLegacyOAuthProvider('imap'), false)
   assert.equal(isLegacyOAuthProvider('feishu_app'), false)
+  assert.equal(oauthProviderForSource({ provider: 'feishu_oauth' }), 'feishu')
+  assert.equal(oauthProviderForSource({ provider: 'feishu_oauth', connectorConfig: { region: 'lark' } }), 'lark')
+  assert.equal(oauthProviderForSource({ provider: 'gmail_oauth' }), 'google')
+  assert.equal(oauthProviderForSource({ provider: 'outlook_oauth' }), 'microsoft')
+  assert.equal(oauthProviderForSource({ provider: 'slack_oauth' }), 'slack')
+  assert.equal(oauthProviderForSource({ provider: 'discord_oauth' }), 'discord')
+  assert.equal(oauthProviderForSource({ provider: 'feishu_app' }), null)
+  assert.equal(oauthProviderForSource({ provider: 'imap' }), null)
   assert.ok(providerGuideSteps('feishu_app').some((s) => s.copyValues?.includes('im:message.group_msg')))
   assert.ok(providerGuideSteps('slack_socket').some((s) => s.copyValues?.includes('channels:history')))
   assert.ok(providerGuideSteps('telegram_bot').some((s) => s.copyValues?.includes('/setprivacy')))

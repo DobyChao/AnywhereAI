@@ -1,5 +1,6 @@
 export default {
   "common.close": "Close",
+  "common.back": "Back",
   "common.cancel": "Cancel",
   "common.undo": "Undo",
   "common.you": "You",

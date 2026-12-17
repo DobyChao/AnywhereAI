@@ -92,6 +92,18 @@ export async function registerSourceRoutes(
     }
   }
 
+  /**
+   * Resolve the OAuth callback origin: prefer an explicit non-loopback UI origin hint (e.g. behind a reverse proxy),
+   * but ignore a loopback desktop-shell hint when the Hub request itself arrived on a non-loopback public host.
+   */
+  const oauthOrigin = (req: FastifyRequest, hint?: string): string => {
+    const reqOrigin = requestOrigin(req)
+    if (!hint) return reqOrigin
+    const hintOrigin = requestOrigin(req, hint)
+    if (isLoopbackOrigin(hintOrigin) && !isLoopbackOrigin(reqOrigin)) return reqOrigin
+    return hintOrigin
+  }
+
   const oauthProviderOf = (req: FastifyRequest): OAuthProviderId => {
     const raw = (req.params as { provider?: string } | undefined)?.provider ?? ''
     if (!isOAuthProviderId(raw)) {
@@ -103,7 +115,7 @@ export async function registerSourceRoutes(
   // ── Provider capability catalogue & connector onboarding helpers ────────────────────────────────
   app.get('/api/v1/sources/providers', async (req) => {
     await client(req)
-    const origin = requestOrigin(req, typeof (req.query as any)?.origin === 'string' ? (req.query as any).origin : undefined)
+    const origin = oauthOrigin(req, typeof (req.query as any)?.origin === 'string' ? (req.query as any).origin : undefined)
     const oauthApps = await mgr.oauthApps.listStatuses(origin)
     return { ...getProviderCatalog(), oauthApps }
   })
@@ -111,7 +123,7 @@ export async function registerSourceRoutes(
   // ── OAuth2 popup authorization & app credential management ─────────────────────────────────────
   app.get('/api/v1/sources/oauth/apps', async (req) => {
     await client(req)
-    const origin = requestOrigin(req, typeof (req.query as any)?.origin === 'string' ? (req.query as any).origin : undefined)
+    const origin = oauthOrigin(req, typeof (req.query as any)?.origin === 'string' ? (req.query as any).origin : undefined)
     return { apps: await mgr.oauthApps.listStatuses(origin) }
   })
 
@@ -133,7 +145,7 @@ export async function registerSourceRoutes(
     const { origin: originHint, ...appInput } = body
     await mgr.oauthApps.save(provider, appInput)
     await hub.auth.audit(p, 'source.oauth_app.update', 'oauth_app', provider, {})
-    const origin = requestOrigin(req, originHint)
+    const origin = oauthOrigin(req, originHint)
     const apps = await mgr.oauthApps.listStatuses(origin)
     return { app: apps.find((a) => a.provider === provider)! }
   })
@@ -159,10 +171,11 @@ export async function registerSourceRoutes(
     )
     const qScopes = z.enum(['im', 'calendar', 'all']).optional().safeParse((req.query as Record<string, unknown> | undefined)?.scopes)
     const scopes = body.scopes ?? (qScopes.success ? qScopes.data : undefined)
-    const origin = requestOrigin(req, body.origin)
+    const reqOrigin = requestOrigin(req)
+    const origin = oauthOrigin(req, body.origin)
     // A desktop shell serves its UI from a random loopback port: that origin can never be registered
     // as an OAuth redirect URL, so refuse with an actionable message instead of a dead callback.
-    if (!hub.cfg.AA_PUBLIC_URL && origin !== requestOrigin(req) && isLoopbackOrigin(origin)) {
+    if (!hub.cfg.AA_PUBLIC_URL && origin !== reqOrigin && isLoopbackOrigin(origin)) {
       throw new ProtocolError(
         'E_CONNECTOR_CONFIG',
         '登录回调需要一个固定公网地址：请让服务器管理员在 core.env 中设置 AA_PUBLIC_URL（例如 https://你的域名）后重启中枢，或在浏览器里直接打开中枢地址再登录。',

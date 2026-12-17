@@ -80,6 +80,8 @@ export interface Agent {
   hostAgentId?: string | null
   primarySessionId?: string | null
   runtimeHealth?: 'healthy' | 'degraded' | 'circuit_open'
+  followChiefConfig?: boolean
+  inheritedFromChief?: boolean
 }
 
 export type TaskState = 'queued' | 'running' | 'paused' | 'manual' | 'waiting_user' | 'waiting_device' | 'review' | 'done' | 'failed' | 'cancelled'

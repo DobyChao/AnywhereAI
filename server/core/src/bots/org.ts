@@ -265,8 +265,8 @@ export class BotOrgService {
         if (!id || id === CHIEF_BOT_ID || deletedBotIds.has(id)) continue
         const reg = regById.get(id)
         const proj = projectByBotId.get(id)
-        const isMonitor = id === monitorBot?.agentId || isBuiltinMonitorBotName(reg?.name ?? a.name)
-        const isReporter = id === reporterBot?.agentId || isBuiltinReporterBotName(reg?.name ?? a.name)
+        const isMonitor = id === (monitorBot?.botId ?? monitorBot?.agentId) || isBuiltinMonitorBotName(reg?.name ?? a.name)
+        const isReporter = id === (reporterBot?.botId ?? reporterBot?.agentId) || isBuiltinReporterBotName(reg?.name ?? a.name)
         const kind: BotOrgKind = proj
           ? 'project-bot'
           : isMonitor

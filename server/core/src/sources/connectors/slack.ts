@@ -449,10 +449,10 @@ async function syncSlackRest(
 export const slackConnector: CloudConnector = {
   provider: 'slack_socket',
 
-  async test(config, secret, fetchFn = fetch): Promise<ConnectorTestResult> {
+  async test(config, secret, fetchFn = fetch, onRefresh): Promise<ConnectorTestResult> {
     const apiBase = apiBaseOf(config)
-    const token = str(secret.botToken) || str(secret.userToken)
-    if (!token) {
+    const workingSecret = { ...secret }
+    if (!str(workingSecret.botToken) && !str(workingSecret.userToken) && !str(workingSecret.refreshToken)) {
       return {
         ok: false,
         subjects: [],
@@ -461,15 +461,35 @@ export const slackConnector: CloudConnector = {
       }
     }
     try {
-      const auth = await slackApi<{ ok?: boolean; error?: string; team?: string; user?: string }>(
-        apiBase,
-        token,
-        'auth.test',
-        undefined,
-        'POST',
-        undefined,
-        fetchFn,
-      )
+      let token = await resolveSlackToken(config, workingSecret, undefined, fetchFn, onRefresh)
+      let auth: { ok?: boolean; error?: string; team?: string; user?: string }
+      try {
+        auth = await slackApi<{ ok?: boolean; error?: string; team?: string; user?: string }>(
+          apiBase,
+          token,
+          'auth.test',
+          undefined,
+          'POST',
+          undefined,
+          fetchFn,
+        )
+      } catch (err) {
+        if (err instanceof ProtocolError && err.code === 'E_CONNECTOR_AUTH' && str(workingSecret.refreshToken)) {
+          workingSecret.expiresAt = 1
+          token = await resolveSlackToken(config, workingSecret, undefined, fetchFn, onRefresh)
+          auth = await slackApi<{ ok?: boolean; error?: string; team?: string; user?: string }>(
+            apiBase,
+            token,
+            'auth.test',
+            undefined,
+            'POST',
+            undefined,
+            fetchFn,
+          )
+        } else {
+          throw err
+        }
+      }
       const users = await fetchUserMap(apiBase, token, undefined, fetchFn)
       const subjects = await listSlackSubjects(apiBase, token, users, undefined, fetchFn)
       const label = [auth.team, auth.user].filter(Boolean).join(' / ') || 'Slack Workspace'

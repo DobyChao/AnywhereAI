@@ -1470,8 +1470,8 @@ export class ToolRouter {
    * - Built-in Chief (`botKind === 'chief'` or admin): `CHIEF_TOOL_SET` (excludes worker-only tools).
    * - Custom/External subordinate Bot (`botKind === 'custom' | 'external'`): `CUSTOM_BOT_DEFAULT_TOOL_SET` (11 tools + conditional `project_dispatch`).
    * - Bound Bot (Monitor / Reporter / Project Bot): explicit `agent_tool_policies` rows (fail closed).
-   * - Adaptive capability filtering omits overlapping platform scheduling/monitoring/reminder tools when the Bot's
-   *   executor declares native equivalents (`nativeSchedule` / `nativeMonitor` / `nativeReminder`). */
+   * - Durable control-plane tools (including Hub-persisted `schedule`, `watcher`, and `reminder`) are always
+   *   retained regardless of ephemeral executor-native timer/cron flags. */
   async listFor(principal: Principal, opts?: { skipAdaptiveFilter?: boolean }): Promise<ToolInfo[]> {
     const skipAdaptive = opts?.skipAdaptiveFilter === true
       || (principal.kind === 'token' && principal.tokenId.startsWith('tok_injection_'))
@@ -1934,7 +1934,7 @@ export class ToolRouter {
       resolveMonitorBot(this.hub.db, this.hub, this.d.cfg).catch(() => null),
       resolveReporterBot(this.hub.db, this.hub, this.d.cfg).catch(() => null),
     ])
-    return clean === mon?.agentId || clean === rep?.agentId
+    return clean === (mon?.botId ?? mon?.agentId) || clean === (rep?.botId ?? rep?.agentId)
   }
 
   /**
@@ -2529,13 +2529,15 @@ export class ToolRouter {
       resolveMonitorBot(this.hub.db, this.hub, this.d.cfg).catch(() => null),
       resolveReporterBot(this.hub.db, this.hub, this.d.cfg).catch(() => null),
     ])
+    const monId = resolvedMonitor?.botId ?? resolvedMonitor?.agentId
+    const repId = resolvedReporter?.botId ?? resolvedReporter?.agentId
     const builtinWorkerIds = new Set<string>([
       BUILTIN_MONITOR_AGENT_ID,
       BUILTIN_REPORTER_AGENT_ID,
       this.d.cfg.AA_MONITOR_AGENT_ID,
       this.d.cfg.AA_REPORTER_AGENT_ID,
-      ...(resolvedMonitor?.agentId ? [resolvedMonitor.agentId] : []),
-      ...(resolvedReporter?.agentId ? [resolvedReporter.agentId] : []),
+      ...(monId ? [monId] : []),
+      ...(repId ? [repId] : []),
     ])
 
     const out: Record<string, unknown>[] = []

@@ -168,13 +168,18 @@ test('Bug #1: ClientEventStream sets connectTimeoutMs, auto-recovers stalled soc
       },
     })
 
+    const waitUntil = async (cond: () => boolean, timeoutMs = 1_500) => {
+      const deadline = Date.now() + timeoutMs
+      while (!cond() && Date.now() < deadline) await flush(15)
+    }
+
     stream.start()
-    await flush(25)
+    await waitUntil(() => stream.state === 'live')
     assert.equal(stream.state, 'live')
     assert.equal(seenOpts[0]?.connectTimeoutMs, 12_000, 'connectTimeoutMs must be forwarded to openSse')
 
     // Stall watchdog fires when no bytes/heartbeats arrive for staleTimeoutMs -> reconnects automatically
-    await flush(90)
+    await waitUntil(() => seenOpts.length >= 2 && stream.state === 'live')
     assert.ok(seenOpts.length >= 2, `expected stall watchdog to reopen SSE (attempts=${seenOpts.length})`)
     assert.equal(stream.state, 'live')
 
@@ -182,12 +187,12 @@ test('Bug #1: ClientEventStream sets connectTimeoutMs, auto-recovers stalled soc
     failMode = true
     stream.onNetworkChange()
     stream.kick()
-    await flush(25)
+    await waitUntil(() => stream.state === 'reconnecting')
     assert.equal(stream.state, 'reconnecting')
     const attemptsBeforeWake = seenOpts.length
     failMode = false
     stream.notifyReachable()
-    await flush(25)
+    await waitUntil(() => seenOpts.length > attemptsBeforeWake && stream.state === 'live')
     assert.ok(seenOpts.length > attemptsBeforeWake, 'notifyReachable should trigger an immediate reconnect')
     assert.equal(stream.state, 'live')
 

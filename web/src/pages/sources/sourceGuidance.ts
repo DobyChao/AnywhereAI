@@ -1,7 +1,7 @@
 /**
  * Pure guidance, domain auto-detection, and default-monitoring helpers for information source setup and management.
  */
-import type { ImapPreset, MonitorTarget, SourceKind, SourceProvider } from '../../lib/api/sources'
+import type { ImapPreset, MonitorTarget, OAuthProviderId, SourceKind, SourceProvider } from '../../lib/api/sources'
 
 export interface GuideStepLink {
   url: string
@@ -164,6 +164,28 @@ const LEGACY_OAUTH_PROVIDERS = new Set<string>([
 
 export function isLegacyOAuthProvider(provider?: string): boolean {
   return Boolean(provider && LEGACY_OAUTH_PROVIDERS.has(provider))
+}
+
+export function oauthProviderForSource(source: {
+  provider?: string
+  connectorConfig?: Record<string, unknown>
+}): OAuthProviderId | null {
+  switch (source.provider) {
+    case 'gmail_oauth':
+      return 'google'
+    case 'outlook_oauth':
+      return 'microsoft'
+    case 'slack_oauth':
+      return 'slack'
+    case 'discord_oauth':
+      return 'discord'
+    case 'feishu_oauth':
+      return source.connectorConfig?.region === 'lark' || source.connectorConfig?.oauthProvider === 'lark'
+        ? 'lark'
+        : 'feishu'
+    default:
+      return null
+  }
 }
 
 const ALL_MODE_PROVIDERS = new Set<string>([

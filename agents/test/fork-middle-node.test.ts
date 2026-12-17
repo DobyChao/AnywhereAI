@@ -9,8 +9,11 @@ import { mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+// @ts-expect-error production runtime is plain ESM
 import { resolveDshForkAtSeq } from '../runtime/fork-boundary.mjs'
+// @ts-expect-error production runtime is plain ESM
 import { createDshAdapter } from '../runtime/adapter.mjs'
+// @ts-expect-error production runtime is plain ESM
 import { HostChannel } from '../runtime/channel.mjs'
 import { DraftEmitter } from '../../node/src/adapters/emitter.ts'
 
@@ -101,7 +104,7 @@ registerHooks({
     if (!url.startsWith('stub:///')) return nextLoad(url, context)
     const spec = decodeURIComponent(url.slice('stub:///'.length))
     if (spec === 'yaml') {
-      return { format: 'module', shortCircuit: true, source: 'export const stringify = (v) => JSON.stringify(v, null, 2)' }
+      return { format: 'module', shortCircuit: true, source: 'export const stringify = (v) => JSON.stringify(v, null, 2); export const parse = (s) => { try { return JSON.parse(s) } catch { return {} } }' }
     }
     if (spec === 'ripgrep-shim') {
       return { format: 'module', shortCircuit: true, source: 'export const ensureRipgrepSupport = () => ({ ok: true }); export const attachRipgrepSubprocessFallback = () => {}' }

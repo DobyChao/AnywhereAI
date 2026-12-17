@@ -502,14 +502,22 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
     const st = await d.worker?.status()
     const resolved = st ? st.bot : await resolveMonitorBot(hub.db, hub, cfg)
     const isBotMode = st ? st.mode === 'bot' : (cfg.AA_MONITOR_MODE === 'bot' || (cfg.AA_MONITOR_MODE === 'auto' && resolved !== null))
-    const agentId = isBotMode ? (resolved?.agentId ?? (cfg.AA_MONITOR_MODE === 'bot' ? cfg.AA_MONITOR_AGENT_ID : null)) : null
+    const agentId = isBotMode ? (resolved?.botId ?? resolved?.agentId ?? (cfg.AA_MONITOR_MODE === 'bot' ? cfg.AA_MONITOR_AGENT_ID : null)) : null
     const bot = isBotMode && resolved !== null
       ? {
+          ...(resolved.botId ? { botId: resolved.botId } : {}),
+          agentId: resolved.agentId,
           deviceId: resolved.deviceId,
           deviceName: resolved.deviceName,
           online: resolved.online,
           state: resolved.state,
+          ...(resolved.executionMode ? { executionMode: resolved.executionMode } : {}),
+          ...(resolved.executorKind ? { executorKind: resolved.executorKind } : {}),
+          ...(resolved.executorEngine ? { executorEngine: resolved.executorEngine } : {}),
+          ...(resolved.followChiefConfig !== undefined ? { followChiefConfig: resolved.followChiefConfig } : {}),
+          ...(resolved.inheritedFromChief !== undefined ? { inheritedFromChief: resolved.inheritedFromChief } : {}),
           ...(resolved.model !== undefined ? { model: resolved.model } : {}),
+          ...(resolved.effort !== undefined ? { effort: resolved.effort } : {}),
           ...(resolved.sessionId !== undefined ? { sessionId: resolved.sessionId } : {}),
         }
       : null

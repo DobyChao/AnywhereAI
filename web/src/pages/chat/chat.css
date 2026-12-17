@@ -178,7 +178,7 @@
 .chat-stopped { font-size: var(--fs-xs); color: var(--text-3); }
 
 /* informational attachments = one grey line each, no box */
-.chat-line { display: flex; align-items: center; gap: var(--s2); font-size: var(--fs-sm); color: var(--text-2); min-height: 24px; }
+.chat-line { display: flex; align-items: center; gap: var(--s2); font-size: var(--fs-sm); color: var(--text-2); min-height: 24px; min-width: 0; max-width: 100%; overflow-wrap: anywhere; word-break: break-word; }
 .chat-line > svg { flex: none; color: var(--text-3); }
 .chat-line-btn { text-align: left; border-radius: var(--r-control); margin-left: -4px; padding: 0 4px; min-height: 30px; }
 .chat-line-btn:hover { color: var(--text); }

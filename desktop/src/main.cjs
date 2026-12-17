@@ -23,6 +23,261 @@ const ALLOWED_DEEP_PAGES = new Set(['today', 'inbox', 'chat', 'calendar', 'docs'
 const CONNECT_CODE_RE = /^[A-Za-z0-9-]{4,64}$/
 
 // ---------- pure shell helpers (exported for unit tests; zero Electron dependency) ----------
+const NULL_BODY_STATUSES = new Set([101, 204, 205, 304])
+
+function toFetchHeaders(rawHeaders, fallbackLocation) {
+  const headers = new Headers()
+  if (rawHeaders && typeof rawHeaders === 'object') {
+    for (const [key, val] of Object.entries(rawHeaders)) {
+      if (!key || val == null) continue
+      if (Array.isArray(val)) {
+        for (const item of val) {
+          if (item != null) {
+            try { headers.append(key, String(item)) } catch { /* ignore invalid header */ }
+          }
+        }
+      } else {
+        try { headers.append(key, String(val)) } catch { /* ignore invalid header */ }
+      }
+    }
+  }
+  if (typeof fallbackLocation === 'string' && fallbackLocation && !headers.get('location')) {
+    try { headers.set('location', fallbackLocation) } catch { /* ignore */ }
+  }
+  return headers
+}
+
+function makeAbortError(signal) {
+  const reason = signal?.reason
+  if (reason instanceof Error) return reason
+  const err = new Error(typeof reason === 'string' && reason ? reason : 'The operation was aborted')
+  err.name = 'AbortError'
+  return err
+}
+
+// Node's global fetch (undici) ignores the OS system proxy, so updater downloads
+// crawl or fail on proxied networks (e.g. Windows system proxy). Electron's
+// `net.request` goes through Chromium's network stack (honouring system proxy /
+// PAC / WPAD) AND exposes HTTP redirects via its `'redirect'` event — unlike
+// `net.fetch(..., { redirect: 'manual' })`, which throws `Redirect was cancelled`
+// on 302 responses (e.g. GitHub Releases asset downloads) in Electron 44.
+// Wrap `net.request` as the fetchImpl the updaters already accept; fall back to
+// global fetch when `net` is unavailable or before Electron `app.isReady()`.
+function createSystemProxyFetch(netModule, fallbackFetch = globalThis.fetch, opts = {}) {
+  if (!netModule || typeof netModule.request !== 'function') return fallbackFetch
+  const isReady = typeof opts?.isReady === 'function' ? opts.isReady : null
+
+  return (input, init = {}) => {
+    if (isReady && !isReady()) return fallbackFetch(input, init)
+
+    const url = typeof input === 'string' ? input : String(input?.url ?? input ?? '')
+    const method = String(init?.method || 'GET').toUpperCase()
+    const redirect = init?.redirect || 'follow'
+    const signal = init?.signal
+    if (signal?.aborted) return Promise.reject(makeAbortError(signal))
+
+    const reqHeaders = {}
+    if (init?.headers) {
+      try {
+        new Headers(init.headers).forEach((value, key) => {
+          reqHeaders[key] = value
+        })
+      } catch { /* ignore malformed headers */ }
+    }
+
+    return new Promise((resolve, reject) => {
+      let settled = false
+      let streamController = null
+      let streamClosed = false
+
+      let req
+      try {
+        const reqOpts = {
+          method,
+          url,
+          redirect,
+          // Update artifacts are public downloads: never attach session cookies,
+          // and never let a custom protocol handler intercept the request.
+          credentials: 'omit',
+          useSessionCookies: false,
+          bypassCustomProtocolHandlers: true,
+        }
+        if (Object.keys(reqHeaders).length > 0) reqOpts.headers = reqHeaders
+        if (typeof init?.cache === 'string') reqOpts.cache = init.cache
+        req = netModule.request(reqOpts)
+      } catch (err) {
+        reject(err)
+        return
+      }
+
+      const detachAbort = () => {
+        if (signal && typeof signal.removeEventListener === 'function') {
+          try { signal.removeEventListener('abort', onAbort) } catch { /* ignore */ }
+        }
+      }
+
+      const safeAbortReq = () => {
+        try { req.abort() } catch { /* ignore */ }
+      }
+
+      const failStream = (err) => {
+        if (streamClosed) return
+        streamClosed = true
+        detachAbort()
+        try { streamController?.error(err) } catch { /* ignore */ }
+      }
+
+      const closeStream = () => {
+        if (streamClosed) return
+        streamClosed = true
+        detachAbort()
+        try { streamController?.close() } catch { /* ignore */ }
+      }
+
+      const onAbort = () => {
+        const err = makeAbortError(signal)
+        safeAbortReq()
+        if (!settled) {
+          settled = true
+          streamClosed = true
+          detachAbort()
+          reject(err)
+        } else {
+          failStream(err)
+        }
+      }
+
+      if (signal && typeof signal.addEventListener === 'function') {
+        signal.addEventListener('abort', onAbort, { once: true })
+      }
+
+      req.on('redirect', (statusCode, _redirectMethod, redirectUrl, responseHeaders) => {
+        if (settled) return
+        if (redirect === 'manual') {
+          settled = true
+          streamClosed = true
+          detachAbort()
+          const status = Number(statusCode)
+          if (!Number.isInteger(status) || status < 300 || status > 399) {
+            safeAbortReq()
+            reject(new Error(`Invalid redirect status: ${statusCode}`))
+            return
+          }
+          const headers = toFetchHeaders(responseHeaders, redirectUrl)
+          safeAbortReq()
+          resolve(new Response(null, { status, headers }))
+          return
+        }
+        if (redirect === 'error') {
+          settled = true
+          streamClosed = true
+          detachAbort()
+          safeAbortReq()
+          reject(new TypeError('Redirect blocked'))
+          return
+        }
+        try {
+          req.followRedirect()
+        } catch (err) {
+          settled = true
+          streamClosed = true
+          detachAbort()
+          reject(err)
+        }
+      })
+
+      req.on('response', (response) => {
+        if (settled) return
+        settled = true
+        const status = Number(response?.statusCode)
+        if (!Number.isInteger(status) || status < 200 || status > 599) {
+          streamClosed = true
+          detachAbort()
+          safeAbortReq()
+          reject(new Error(`Invalid HTTP status: ${response?.statusCode}`))
+          return
+        }
+        const statusText = typeof response?.statusMessage === 'string' ? response.statusMessage : ''
+        const headers = toFetchHeaders(response?.headers)
+
+        if (method === 'HEAD' || NULL_BODY_STATUSES.has(status)) {
+          streamClosed = true
+          detachAbort()
+          resolve(new Response(null, { status, statusText, headers }))
+          return
+        }
+
+        const body = new ReadableStream({
+          start(controller) {
+            streamController = controller
+            // Electron IncomingMessage requires 'end' to be attached before 'data'.
+            response.on('end', () => {
+              closeStream()
+            })
+            response.on('error', (err) => {
+              failStream(err instanceof Error ? err : new Error(String(err || 'Response stream error')))
+            })
+            response.on('aborted', () => {
+              failStream(signal?.aborted ? makeAbortError(signal) : new Error('Response stream aborted'))
+            })
+            response.on('data', (chunk) => {
+              if (streamClosed) return
+              try {
+                controller.enqueue(chunk instanceof Uint8Array ? chunk : Buffer.from(chunk))
+              } catch (err) {
+                failStream(err instanceof Error ? err : new Error(String(err)))
+                safeAbortReq()
+              }
+            })
+          },
+          cancel() {
+            streamClosed = true
+            detachAbort()
+            safeAbortReq()
+          },
+        })
+
+        resolve(new Response(body, { status, statusText, headers }))
+      })
+
+      req.on('error', (err) => {
+        const errorObj = err instanceof Error ? err : new Error(String(err || 'Network request failed'))
+        if (!settled) {
+          settled = true
+          streamClosed = true
+          detachAbort()
+          reject(errorObj)
+        } else {
+          failStream(errorObj)
+        }
+      })
+
+      req.on('abort', () => {
+        if (!settled) {
+          settled = true
+          streamClosed = true
+          detachAbort()
+          reject(makeAbortError(signal))
+        } else {
+          failStream(signal?.aborted ? makeAbortError(signal) : new Error('Network request aborted'))
+        }
+      })
+
+      try {
+        if (init?.body != null) req.write(init.body)
+        req.end()
+      } catch (err) {
+        if (!settled) {
+          settled = true
+          streamClosed = true
+          detachAbort()
+          reject(err)
+        }
+      }
+    })
+  }
+}
+
 function parseWindowState(raw) {
   let obj = raw
   if (typeof raw === 'string') {
@@ -665,7 +920,7 @@ function createQuitCoordinator({
 }
 
 function startDesktopShell() {
-  const { app, BrowserWindow, Menu, Notification, Tray, globalShortcut, ipcMain, nativeImage, nativeTheme, powerMonitor, screen, shell, session, dialog, safeStorage, clipboard, systemPreferences, desktopCapturer, utilityProcess } = require('electron')
+  const { app, BrowserWindow, Menu, Notification, Tray, globalShortcut, ipcMain, nativeImage, nativeTheme, net, powerMonitor, screen, shell, session, dialog, safeStorage, clipboard, systemPreferences, desktopCapturer, utilityProcess } = require('electron')
   const { registerDeviceIpc } = require('./device-node.cjs')
   const { createSetupRuntime } = require('./setup.cjs')
   const { createBootstrapAgentManager } = require('./bootstrap-agent.cjs')
@@ -1065,9 +1320,14 @@ function startDesktopShell() {
 
   let appUpdater = null
   const enableWebHotUpdater = (!DEV && app.isPackaged) || process.env.AA_ENABLE_WEB_HOT_UPDATE === '1'
+  // Updater downloads must honour the OS system proxy (see createSystemProxyFetch).
+  const updaterFetch = createSystemProxyFetch(net, globalThis.fetch, {
+    isReady: () => (typeof app.isReady === 'function' ? app.isReady() : true),
+  })
   const webHotUpdater = enableWebHotUpdater
     ? createWebHotUpdater({
         app,
+        fetchImpl: updaterFetch,
         builtinWebDir: path.dirname(WEB_INDEX),
         onReloadWindow: () => {
           try { win?.webContents?.reloadIgnoringCache?.() } catch { /* window closed */ }
@@ -1212,6 +1472,7 @@ function startDesktopShell() {
   let serverUpdater = null
   appUpdater = createAppUpdater({
     app,
+    fetchImpl: updaterFetch,
     openExternal,
     webHotUpdater,
     autoDownload: process.env.AA_DISABLE_AUTO_UPDATE_DOWNLOAD !== '1',
@@ -1604,5 +1865,6 @@ module.exports = {
   shouldHideMainWindowOnClose,
   buildAppMenuTemplate,
   buildEditableContextMenuTemplate,
+  createSystemProxyFetch,
   startDesktopShell,
 }

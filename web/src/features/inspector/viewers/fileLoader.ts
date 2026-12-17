@@ -306,9 +306,9 @@ export async function fetchSessionFileBytes(
   if (!canDedupe) return run
 
   inflightRawRequests.set(dedupeKey, run)
-  run.finally(() => {
+  void run.finally(() => {
     if (inflightRawRequests.get(dedupeKey) === run) inflightRawRequests.delete(dedupeKey)
-  })
+  }).catch(() => undefined)
   if (!signal) return run
   if (signal.aborted) throw new DOMException('Aborted', 'AbortError')
   return new Promise<RawFileBytesResult>((resolve, reject) => {

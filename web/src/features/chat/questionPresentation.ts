@@ -11,7 +11,7 @@ export function answerLabel(question: QuestionNode['questions'][number], value: 
 }
 
 export function isQuestionTool(name: string): boolean {
-  return /(?:ask[_-]?user(?:[_-]?question)?|requestUserInput|user[_-]?questions|questionnaire)/i.test(name)
+  return /(?:ask[_-]?(?:user(?:[_-]?question)?|question)|requestUserInput|user[_-]?questions|questionnaire)/i.test(name)
 }
 
 export function questionToolDetails(input: unknown): { text: string; options: string[] }[] {
@@ -35,6 +35,13 @@ export function questionToolDetails(input: unknown): { text: string; options: st
 }
 
 export function recommendedOption(label: string): { label: string; recommended: boolean } {
-  const clean = label.replace(/\s*[（(](?:recommended|推荐|建議|建议)[）)]\s*$/i, '')
-  return { label: clean, recommended: clean !== label }
+  const withoutSuffix = label.replace(/\s*[（(](?:recommended|推荐|建議|建议)[）)]\s*$/i, '')
+  if (withoutSuffix !== label && withoutSuffix.trim().length > 0) {
+    return { label: withoutSuffix, recommended: true }
+  }
+  const withoutPrefix = label.replace(/^\s*[（(](?:recommended|推荐|建議|建议)[）)]\s*/i, '')
+  if (withoutPrefix !== label && withoutPrefix.trim().length > 0) {
+    return { label: withoutPrefix, recommended: true }
+  }
+  return { label, recommended: false }
 }

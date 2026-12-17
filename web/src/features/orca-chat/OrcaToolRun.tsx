@@ -650,9 +650,9 @@ export const PlanRow = memo(function PlanRow({ n }: { n: Extract<TNode, { k: 'pl
 
 function SubStatus({ n }: { n: TNode }) {
   const t = useT()
-  if (n.k === 'notice') return <div className={cx('cx-notice', n.tone === 'error' && 'is-error')} role="status"><AlertCircle size={14} aria-hidden />{n.tone === 'stopped' ? t('cx.notice.stopped') : n.tone === 'overflow' ? t('cx.notice.overflow') : n.text || t('cx.notice.info')}</div>
-  if (n.k === 'retry') return <div className="cx-notice" role="status"><AlertCircle size={14} aria-hidden />{t('cx.retry', { n: n.attempt })}{n.reason ? ` · ${n.reason}` : ''}</div>
-  if (n.k === 'input') return <div className={cx('cx-notice', (n.state === 'dropped' || n.state === 'withdrawn') && 'is-error')} role="status"><AlertCircle size={14} aria-hidden />{t(`cx.input.${n.state}`)}{n.reason ? ` · ${n.reason}` : ''}</div>
+  if (n.k === 'notice') return <div className={cx('cx-notice', n.tone === 'error' && 'is-error')} role="status"><AlertCircle size={14} aria-hidden /><span className="cx-notice-text">{n.tone === 'stopped' ? t('cx.notice.stopped') : n.tone === 'overflow' ? t('cx.notice.overflow') : n.text || t('cx.notice.info')}</span></div>
+  if (n.k === 'retry') return <div className="cx-notice" role="status"><AlertCircle size={14} aria-hidden /><span className="cx-notice-text">{t('cx.retry', { n: n.attempt })}{n.reason ? ` ${n.reason}` : ''}</span></div>
+  if (n.k === 'input') return <div className={cx('cx-notice', (n.state === 'dropped' || n.state === 'withdrawn') && 'is-error')} role="status"><AlertCircle size={14} aria-hidden /><span className="cx-notice-text">{t(`cx.input.${n.state}`)}{n.reason ? ` ${n.reason}` : ''}</span></div>
   if (n.k === 'compaction') return <div className="cx-divider"><span>{n.status === 'started' ? t('cx.compact.running') : n.status === 'done' ? t('cx.compact.done') : t('cx.compact.failed')}</span></div>
   if (n.k === 'unknown') return <UnknownRow name={n.name} />
   return null

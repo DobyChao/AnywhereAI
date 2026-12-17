@@ -19,6 +19,7 @@ import type { SecretVault } from '../sources/secrets.ts'
 import { KeyedQueue } from '../util/sync.ts'
 import { TurnFold, type TurnEvent } from './capture.ts'
 import { SummaryWorker, compressText, headTail, truncateText, type Summarizer } from './summarize.ts'
+import { boundMarkdownText } from './markdown-bound.ts'
 import { scrubText } from './scrub.ts'
 import type { SessionRow } from '../store/rows.ts'
 import { SUPER_AGENT_BRIEF_MAX_CHARS } from '../chief/board.ts'
@@ -531,7 +532,9 @@ export class DigestService {
     const q = clean(raw.queryText ?? '')
     const rt = clean(raw.replyText ?? '')
     const qCap = headTail(q, Math.min(L.queryText, DB_QUERY_TEXT_MAX), 0.3)
-    const rCap = headTail(rt, L.replyText, 0.2)
+    const rCap = rt.length <= L.replyText
+      ? { text: rt, truncated: false }
+      : { text: boundMarkdownText(rt, L.replyText, { tailShare: 0.2 }), truncated: true }
     const qs = raw.querySummary !== undefined ? { text: truncateText(clean(raw.querySummary), L.querySummary), degraded: false } : await this.worker.run(q, L.querySummary)
     const rs = raw.replySummary !== undefined ? { text: truncateText(clean(raw.replySummary), L.replySummary), degraded: false }
       : rt === '' ? { text: raw.filesTouched && raw.filesTouched.total > 0 ? `(no text reply; touched ${String(raw.filesTouched.total)} file(s))` : '(no text reply)', degraded: false } : await this.worker.run(rt, L.replySummary)

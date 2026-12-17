@@ -9,7 +9,7 @@
  *  - sub-agent text, tool counts, and `turn_ended` never leak into the root digest
  */
 import { LIMITS, nativeQuestionReply } from '@anywhereai/protocol'
-import { headTail } from './summarize.ts'
+import { boundMarkdownHeadTailParts, boundMarkdownText } from './markdown-bound.ts'
 
 export interface TurnEvent { seq: number; kind: string; payload: Record<string, unknown>; agentPath: string[]; receivedAt: number }
 
@@ -25,12 +25,13 @@ class TextCollector {
     if (this.head.length < TextCollector.HEAD) this.head += s.slice(0, TextCollector.HEAD - this.head.length)
     this.tail = (this.tail + s).slice(-TextCollector.TAIL)
   }
-  /** The text capped at `max` characters (first 75% + `…` + last part when longer). */
+  /** The text capped at `max` characters using Markdown-safe line/block boundaries. */
   value(max: number): { text: string; truncated: boolean } {
-    if (this.len <= TextCollector.HEAD) return headTail(this.head, max)
-    const keepTail = Math.min(TextCollector.TAIL, Math.floor((max - 1) * 0.2))
-    const keepHead = max - 1 - keepTail
-    return { text: this.head.slice(0, keepHead) + '…' + this.tail.slice(this.tail.length - keepTail), truncated: true }
+    if (this.len <= TextCollector.HEAD) {
+      if (this.head.length <= max) return { text: this.head, truncated: false }
+      return { text: boundMarkdownText(this.head, max, { tailShare: 0.2 }), truncated: true }
+    }
+    return { text: boundMarkdownHeadTailParts(this.head, this.tail, max), truncated: true }
   }
 }
 
