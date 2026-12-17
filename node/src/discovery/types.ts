@@ -13,6 +13,17 @@ export interface DiscoveredSession extends EngineSessionMeta {
   format: string
 }
 
+export interface SkippedBackgroundPluginSession {
+  engineRef: string
+  title: string
+  cwd?: string | undefined
+  lastAt?: number | undefined
+  createdAt?: number | undefined
+  file: string
+  backgroundPlugin: string
+  backgroundPluginReason: string
+}
+
 export interface ScanOptions {
   /** Explicit root. There is NO default: the real ~/.claude / ~/.codex is only scanned when the caller passes it. */
   root: string
@@ -27,6 +38,10 @@ export interface ScanOptions {
   maxFiles?: number
   /** Whether to include subagent/sidechain transcripts in the result (default true). */
   includeSubagents?: boolean
+  /** Whether to include background plugin observer sessions (e.g. claude-mem). Defaults to false for store scans and true for explicit `files` lookups. */
+  includeBackgroundPlugins?: boolean
+  /** Optional callback invoked for each background plugin observer session skipped when `includeBackgroundPlugins` is false. */
+  onSkippedBackgroundPlugin?: (session: SkippedBackgroundPluginSession) => void
   /** Parse exactly these transcript files (already located) instead of walking the store. */
   files?: string[]
 }

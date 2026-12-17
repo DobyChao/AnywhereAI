@@ -1,6 +1,7 @@
 // Device-local workspace routes (2026-11-22 workspace round): the hub only forwards; the device owns the paths.
 import { test, after, before } from 'node:test'
 import assert from 'node:assert/strict'
+import { WORKSPACE_DRIVES_ROOT } from '@anywhereai/protocol'
 import { makeEnv, TestDevice, type Env } from './helpers.ts'
 
 let env: Env, dev: TestDevice, devId: string
@@ -12,6 +13,19 @@ before(async () => {
   dev.handlers.set('node.workspace.browse', (params: unknown) => {
     seen.push({ method: 'browse', params })
     const p = params as { path?: string; showHidden?: boolean }
+    if (p.path === WORKSPACE_DRIVES_ROOT) {
+      return {
+        path: WORKSPACE_DRIVES_ROOT,
+        kind: 'drives',
+        drivesRoot: WORKSPACE_DRIVES_ROOT,
+        home: 'C:\\Users\\alice',
+        crumbs: [],
+        entries: [
+          { name: 'C:\\', path: 'C:\\', kind: 'drive' },
+          { name: 'D:\\', path: 'D:\\', kind: 'drive' },
+        ],
+      }
+    }
     return { path: p.path ?? '/w/root', home: '/home/device', parent: '/w', crumbs: [{ name: 'root', path: '/w/root' }], entries: [{ name: 'a', path: '/w/root/a' }] }
   })
   dev.handlers.set('node.workspace.create', (params: unknown) => {
@@ -56,4 +70,18 @@ test('browse refuses a non-string path and unknown devices', async () => {
   const missing = await env.http('GET', '/api/v1/devices/dev_nope/workspaces')
   assert.equal(missing.status, 503, JSON.stringify(missing.body))
   assert.equal(missing.body.error.code, 'E_DEVICE_OFFLINE')
+})
+
+test('browse forwards Windows drives root sentinel and returns drives listing verbatim', async () => {
+  seen.length = 0
+  const r = await env.http('GET', `/api/v1/devices/${devId}/workspaces/browse?path=${encodeURIComponent(WORKSPACE_DRIVES_ROOT)}&showHidden=1`)
+  assert.equal(r.status, 200, JSON.stringify(r.body))
+  assert.deepEqual(seen, [{ method: 'browse', params: { path: WORKSPACE_DRIVES_ROOT, showHidden: true } }])
+  assert.equal(r.body.path, WORKSPACE_DRIVES_ROOT)
+  assert.equal(r.body.kind, 'drives')
+  assert.equal(r.body.drivesRoot, WORKSPACE_DRIVES_ROOT)
+  assert.deepEqual(r.body.entries, [
+    { name: 'C:\\', path: 'C:\\', kind: 'drive' },
+    { name: 'D:\\', path: 'D:\\', kind: 'drive' },
+  ])
 })

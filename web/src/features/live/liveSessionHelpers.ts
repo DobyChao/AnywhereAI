@@ -81,3 +81,17 @@ export function patchCachedSessionMeta(hk: string, rawMeta: SessionMeta, persist
   put(key, next, persistTarget)
   return true
 }
+
+/** Optimistically remove a permanently deleted session from `live:<hk>:sessions` and its persisted snapshot. */
+export function removeCachedSession(hk: string, sessionId: string, persistKey?: string): boolean {
+  const key = `live:${hk}:sessions`
+  const persistTarget: boolean | string = persistKey ?? true
+  const cur = snapshot<SessionMeta[]>(key, persistKey)
+  if (!cur) return false
+  const idx = cur.value.findIndex((s) => s.id === sessionId)
+  if (idx < 0) return false
+  const next = cur.value.slice()
+  next.splice(idx, 1)
+  put(key, next, persistTarget)
+  return true
+}

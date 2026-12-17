@@ -963,6 +963,181 @@ export class ProjectsService {
     return { project: this.toView(row, stats) }
   }
 
+  /**
+   * Permanently delete a project record from Hub DB (works for active, paused, and already-archived projects; idempotent).
+   * - Cleans up any managed Project Bot (runtime, Bot Registry tombstone, org doc, MCP bindings, tool policies, tokens,
+   *   pending wakes, and the Bot's conversation) so no orphan Bot remains.
+   * - Child sessions are safely detached to standalone by default (`deleteSessions = false`), or permanently deleted when
+   *   `deleteSessions = true`.
+   * - NEVER deletes local workspace code files or Vault documents (`projects/<slug>/*`).
+   */
+  async delete(
+    id: string,
+    principal: Principal,
+    opts?: { deleteSessions?: boolean | undefined },
+  ): Promise<{
+    deleted: true
+    alreadyDeleted?: boolean
+    projectId: string
+    deletedSessionIds: string[]
+    detachedSessionIds: string[]
+  }> {
+    return this.lanes.run(id, () => this.deleteInternal(id, principal, opts))
+  }
+
+  private async deleteInternal(
+    id: string,
+    principal: Principal,
+    opts?: { deleteSessions?: boolean | undefined },
+  ): Promise<{
+    deleted: true
+    alreadyDeleted?: boolean
+    projectId: string
+    deletedSessionIds: string[]
+    detachedSessionIds: string[]
+  }> {
+    const cur = await this.getRow(id)
+    if (!cur) {
+      return {
+        deleted: true,
+        alreadyDeleted: true,
+        projectId: id,
+        deletedSessionIds: [],
+        detachedSessionIds: [],
+      }
+    }
+
+    const linkedBots = (
+      await this.db.query<{
+        id: string
+        host_device_id: string | null
+        primary_session_id: string | null
+        status: string
+      }>(
+        `SELECT id, host_device_id, primary_session_id, status FROM bots WHERE project_id = $1`,
+        [id],
+      )
+    ).rows
+
+    const botIdsToClean = new Set<string>()
+    const botSessionIdsToDelete = new Set<string>()
+    if (cur.bot_agent_id) botIdsToClean.add(cur.bot_agent_id)
+    if (cur.bot_session_id) botSessionIdsToDelete.add(cur.bot_session_id)
+    for (const b of linkedBots) {
+      botIdsToClean.add(b.id)
+      if (b.primary_session_id) botSessionIdsToDelete.add(b.primary_session_id)
+    }
+
+    if (botIdsToClean.size > 0) {
+      const botSessRows = (
+        await this.db.query<{ id: string }>(
+          `SELECT id FROM sessions WHERE bot_id = ANY($1::text[])`,
+          [[...botIdsToClean]],
+        )
+      ).rows
+      for (const r of botSessRows) botSessionIdsToDelete.add(r.id)
+    }
+
+    if (cur.bot_agent_id) {
+      await this.disableBotInternal(cur)
+    }
+    for (const b of linkedBots) {
+      if (b.id === cur.bot_agent_id) continue
+      if (b.status !== 'deleted') {
+        await this.disableBotInternal({
+          ...cur,
+          bot_agent_id: b.id,
+          bot_device_id: b.host_device_id,
+          bot_session_id: b.primary_session_id,
+        })
+      } else {
+        await this.hub.botOrg?.removeBot(b.id).catch(() => undefined)
+        await this.hub.mcp?.cleanupAgentBindings(b.id).catch(() => undefined)
+        await this.db.query(`DELETE FROM agent_tool_policies WHERE agent_id = $1`, [b.id]).catch(() => undefined)
+      }
+    }
+    await this.hub.auth.revokeProjectBotTokens(id, 'project_deleted')
+
+    if (botIdsToClean.size > 0) {
+      await this.db
+        .query(
+          `DELETE FROM chief_wakes WHERE target_agent_id = ANY($1::text[]) AND status = 'pending'`,
+          [[...botIdsToClean]],
+        )
+        .catch(() => undefined)
+    }
+
+    const deleteSessions = opts?.deleteSessions === true
+    const deletedSessionIds: string[] = []
+    if (deleteSessions) {
+      const childRows = (
+        await this.db.query<{ id: string }>(
+          `SELECT id FROM sessions WHERE project_id = $1 AND worker = false AND bot_id IS NULL ORDER BY id`,
+          [id],
+        )
+      ).rows
+      for (const row of childRows) {
+        if (botSessionIdsToDelete.has(row.id)) continue
+        try {
+          const res = await this.hub.deleteSession(row.id, { by: 'human', emitProjectUpdated: false })
+          if (res.deleted) deletedSessionIds.push(row.id)
+        } catch (err) {
+          this.log.warn(
+            { projectId: id, sessionId: row.id, err: err instanceof Error ? err.message : String(err) },
+            'failed to delete child session during project deletion; falling back to detach',
+          )
+        }
+      }
+    }
+
+    for (const botSid of botSessionIdsToDelete) {
+      await this.hub
+        .deleteSession(botSid, { allowBotSession: true, by: 'system', emitProjectUpdated: false })
+        .catch((err: unknown) => {
+          this.log.warn(
+            { projectId: id, botSessionId: botSid, err: err instanceof Error ? err.message : String(err) },
+            'failed to delete project bot session during project deletion',
+          )
+        })
+    }
+
+    const now = this.now()
+    const detachedSessionIds = await this.db.tx(async (c) => {
+      // Strict `projects -> sessions` lock order prevents AB-BA deadlocks with session updates.
+      const locked = (await c.query<{ id: string }>(`SELECT id FROM projects WHERE id = $1 FOR UPDATE`, [id])).rows[0]
+      if (!locked) return [] as string[]
+      const sRows = (
+        await c.query<{ id: string }>(
+          `UPDATE sessions SET project_id = NULL, project_pin = 'auto' WHERE project_id = $1 RETURNING id`,
+          [id],
+        )
+      ).rows
+      await c.query(`UPDATE session_digest_head SET project_id = NULL WHERE project_id = $1`, [id])
+      await c.query(`DELETE FROM projects WHERE id = $1`, [id])
+      return sRows.map((r) => r.id)
+    })
+
+    for (const sid of detachedSessionIds) {
+      const meta = await this.hub.store.getMeta(sid)
+      if (meta) this.hub.fanout.publish(sid, { type: 'meta', session: meta })
+    }
+    this.hub.fanout.publishGlobal({ type: 'project_deleted', projectId: id, at: now })
+    await this.hub.auth.audit(principal, 'project.delete', 'project', id, {
+      name: cur.name,
+      slug: cur.slug,
+      previousStatus: cur.status,
+      deleteSessions,
+      deletedSessions: deletedSessionIds.length,
+      detachedSessions: detachedSessionIds.length,
+    })
+    return {
+      deleted: true,
+      projectId: id,
+      deletedSessionIds,
+      detachedSessionIds,
+    }
+  }
+
   private async disableBotInternal(cur: ProjectDbRow): Promise<void> {
     if (cur.bot_agent_id) {
       try {

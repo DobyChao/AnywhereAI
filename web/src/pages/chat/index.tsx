@@ -42,6 +42,7 @@ import { Transcript } from '../../features/chat/Transcript'
 import { OrcaBackgroundTasksStrip, OrcaDockedTaskList } from '../../features/orca-chat'
 import { Composer } from '../../features/chat/Composer'
 import { DraftSession, type DraftAgentSwitchCarry, type DraftStart } from '../../features/chat/DraftSession'
+import { matchesProjectDefaultAgent } from '../../features/chat/agentConfig'
 import type { PendingSend } from '../../features/chat/OptimisticSend'
 import { WorkspaceControl } from '../../features/chat/WorkspaceControl'
 import { deepLinkProjectIdOf, draftAgentOf, draftParamOf, draftProjectOf, projectIdOfParam, projectParamOf, resolveImplicitDraftAgent } from '../../features/chat/workspaces'
@@ -59,6 +60,7 @@ import { bindChiefToLocalAgent, findReadyChiefLocalOptions, type ReadyChiefLocal
 import { ChiefStarterPrompts, findReadyLocalWorkAgent } from '../../features/chat/ChiefStarterPrompts'
 import { ImportSessionModal, type ImportSessionLaunchOpts } from '../../features/chat/ImportSession'
 import { ProjectModal } from '../../features/chat/ProjectModal'
+import { DeleteProjectDialog } from '../../features/chat/DeleteProjectDialog'
 import { ProjectContextBar } from '../../features/chat/ProjectContextBar'
 import { canDisconnectWorkAgent, collectProjectKeepers, computeFloatingMenuPosition, computeFoldedWorkAgentsModel, computeProjectSidebarModel, computeProjectsTabBadge, DESKTOP_KEEPER_PREVIEW_LIMIT, DESKTOP_PROJECT_VISIBLE_LIMIT, findProjectBotAgent, parseSidebarViewPref, readDesktopChatTab, resolveBotDisplayState, resolveDesktopTabForTarget, resolveDeviceGroupPresence, selectArchivedProjects, sliceProjectKeepers, sliceProjectSessions, writeDesktopChatTab, type DesktopChatTab, type ProjectKeeperEntry, type SidebarFilterMode, type SidebarGroupMode } from '../../features/chat/projectSidebar'
 import { DevicesAgentsModal } from '../../features/devices/DevicesAgentsModal'
@@ -123,13 +125,13 @@ import { ServerRequiredState } from '../../features/live/ServerRequiredState'
 import { toWireAttachments } from '../../lib/api/attachments'
 import { isApiError } from '../../lib/api/client'
 import { clientStream } from '../../lib/api/clientStream'
-import { useLiveAgents, useLiveDevices, useLiveProjects, useLiveSessions, useLiveSession, openLiveSession, fetchLiveSessionMeta, patchAgentPreferences, patchCachedSessionMeta, markLiveSessionRead, recheckAgentAuth, removeCachedBotAgent, type LiveSendOptions } from '../../features/live/useLive'
+import { useLiveAgents, useLiveDevices, useLiveProjects, useLiveSessions, useLiveSession, openLiveSession, fetchLiveSessionMeta, patchAgentPreferences, patchCachedSessionMeta, markLiveSessionRead, recheckAgentAuth, removeCachedBotAgent, removeCachedProject, removeCachedSession, type LiveSendOptions } from '../../features/live/useLive'
 import { apiErrorText, deferredConfigToastText, useDeferredSessionPatch } from '../../features/chat/sessionConfigure'
 import { setupValue, type ScanAgent, type SshRelayStatus } from '../../lib/setup'
 import { useMonitor } from '../../lib/api/monitor'
 import { ConnBadge } from '../../features/live/ConnBadge'
 import { installLiveIngest } from '../../features/live/liveIngest'
-import { prefetchSession, prefetchSessions, prehydrateCachedSessions, ensureSnapshot, resolveEffectiveModeId, storeGet, storePatchMeta, storeSetMeta } from '../../features/live/sessionStore'
+import { prefetchSession, prefetchSessions, prehydrateCachedSessions, ensureSnapshot, resolveEffectiveModeId, storeDropSession, storeGet, storePatchMeta, storeSetMeta } from '../../features/live/sessionStore'
 import { errText } from '../../features/live/errors'
 import { Inspector } from '../../features/inspector/Inspector'
 import { BotInfoTab } from '../../features/inspector/BotInfoTab'
@@ -178,6 +180,8 @@ function ChatPageInner({ param, go }: PageProps) {
   const hub = useHub()
   const liveDevices = useLiveDevices(), liveAgents = useLiveAgents(), liveSessions = useLiveSessions(), liveProjects = useLiveProjects({ status: 'all', includeStats: true })
   const [demoArchivedProjIds, setDemoArchivedProjIds] = useState<string[]>([])
+  const [demoDeletedProjIds, setDemoDeletedProjIds] = useState<string[]>([])
+  const [demoDeletedIds, setDemoDeletedIds] = useState<string[]>([])
   const activeDevices = useMemo(
     () => (liveOn && liveDevices.data.length > 0 ? liveDevices.data : devices),
     [liveOn, liveDevices.data, devices],
@@ -188,6 +192,7 @@ function ChatPageInner({ param, go }: PageProps) {
     const macDev = devices.find((d) => d.id === 'dv_mac')
     const macName = macDev?.name ?? (zh ? '我的 MacBook Pro' : 'My MacBook Pro')
     const archSet = new Set(demoArchivedProjIds)
+    const delSet = new Set(demoDeletedProjIds)
     const baseList: ProjectView[] = [
       {
         id: 'prj_demo_paper',
@@ -244,8 +249,10 @@ function ChatPageInner({ param, go }: PageProps) {
         hasBot: false,
       },
     ]
-    return baseList.map((p) => (archSet.has(p.id) ? { ...p, status: 'archived' as const, archivedAt: Date.now() } : p))
-  }, [liveOn, lang, devices, demoArchivedProjIds])
+    return baseList
+      .filter((p) => !delSet.has(p.id))
+      .map((p) => (archSet.has(p.id) ? { ...p, status: 'archived' as const, archivedAt: Date.now() } : p))
+  }, [liveOn, lang, devices, demoArchivedProjIds, demoDeletedProjIds])
   const allProjects = liveOn ? liveProjects.data : demoProjects
   const projects = useMemo(() => allProjects.filter((p) => p.status !== 'archived'), [allProjects])
   const archivedProjects = useMemo(() => selectArchivedProjects(allProjects), [allProjects])
@@ -399,6 +406,9 @@ function ChatPageInner({ param, go }: PageProps) {
   }
   const [projectModal, setProjectModal] = useState<{ open: boolean; mode: 'create' | 'edit'; project?: ProjectView; initialEnableBot?: boolean }>({ open: false, mode: 'create' })
   const [archiveProjTarget, setArchiveProjTarget] = useState<ProjectView | null>(null)
+  const [deleteProjTarget, setDeleteProjTarget] = useState<ProjectView | null>(null)
+  const [deletingProj, setDeletingProj] = useState(false)
+  const [deleteSessionTarget, setDeleteSessionTarget] = useState<Session | null>(null)
   const [disableKeeperTarget, setDisableKeeperTarget] = useState<ProjectView | null>(null)
   const [deleteBotTarget, setDeleteBotTarget] = useState<Agent | null>(null)
   const [disconnectWorkAgentTarget, setDisconnectWorkAgentTarget] = useState<Agent | null>(null)
@@ -439,7 +449,7 @@ function ChatPageInner({ param, go }: PageProps) {
     }
   }, [leftTab])
   const [revealProject, setRevealProject] = useState<{ id: string; seq: number } | null>(null)
-  const [draftSwitchCarry, setDraftSwitchCarry] = useState<(DraftAgentSwitchCarry & { targetAgentId: string; targetProjectId?: string }) | null>(null)
+  const [draftSwitchCarry, setDraftSwitchCarry] = useState<(DraftAgentSwitchCarry & { sourceParam?: string; targetAgentId: string; targetProjectId?: string }) | null>(null)
   const [draftTargetProject, setDraftTargetProject] = useState<{ key: string; projectId: string | null } | null>(null)
   const [devicesModal, setDevicesModal] = useState<{ open: boolean; tab: 'list' | 'add' }>({ open: false, tab: 'list' })
   const openDevicesModal = useCallback((tab: 'list' | 'add' = 'list') => {
@@ -562,7 +572,7 @@ function ChatPageInner({ param, go }: PageProps) {
   useEffect(() => {
     if (!draftSwitchCarry) return
     const carryParam = draftParamOf(draftSwitchCarry.targetAgentId, draftSwitchCarry.targetProjectId)
-    if (param !== carryParam) {
+    if (param !== carryParam && param !== draftSwitchCarry.sourceParam) {
       setDraftSwitchCarry(null)
     }
   }, [param, draftSwitchCarry])
@@ -646,22 +656,25 @@ function ChatPageInner({ param, go }: PageProps) {
     return m
   }, [runs.data.events])
   const pendingLiveArchiveSet = useMemo(() => new Set(pendingLiveArchives), [pendingLiveArchives])
+  const demoDeletedSet = useMemo(() => new Set(demoDeletedIds), [demoDeletedIds])
   const sessions = useMemo(
     () => (liveOn
       ? (pendingLiveArchiveSet.size > 0
         ? allSessions.map((s) => (pendingLiveArchiveSet.has(s.id) ? { ...s, state: 'archived' as const } : s))
         : allSessions)
-      : allSessions.map((s) => ({
-          ...s,
-          lastAt: activity[s.id] ?? s.lastAt,
-          ...(runState[s.id] ? { state: runState[s.id] } : runs.data.events[s.id] && s.state === 'running' ? { state: 'idle' as const } : {}),
-          ...(archived.includes(s.id)
-            ? { state: 'archived' as const }
-            : demoUnarchived.includes(s.id) && s.state === 'archived'
-              ? { state: 'idle' as const }
-              : {}),
-        }))),
-    [allSessions, archived, demoUnarchived, activity, runState, runs.data.events, liveOn, pendingLiveArchiveSet],
+      : allSessions
+          .filter((s) => !demoDeletedSet.has(s.id))
+          .map((s) => ({
+            ...s,
+            lastAt: activity[s.id] ?? s.lastAt,
+            ...(runState[s.id] ? { state: runState[s.id] } : runs.data.events[s.id] && s.state === 'running' ? { state: 'idle' as const } : {}),
+            ...(archived.includes(s.id)
+              ? { state: 'archived' as const }
+              : demoUnarchived.includes(s.id) && s.state === 'archived'
+                ? { state: 'idle' as const }
+                : {}),
+          }))),
+    [allSessions, archived, demoUnarchived, demoDeletedSet, activity, runState, runs.data.events, liveOn, pendingLiveArchiveSet],
   )
   const superAgent = useMemo(() => ordered.find((a) => a.kind === 'super'), [ordered])
   const chiefSession = useMemo(
@@ -898,6 +911,11 @@ function ChatPageInner({ param, go }: PageProps) {
     if (!activePage || !liveOn || !implicitDraftAgent) return
     go('chat', draftParamOf(implicitDraftAgent.id), { replace: true })
   }, [activePage, liveOn, implicitDraftAgent, go])
+  const selectedSessionProject = useMemo(
+    () => (selected?.projectId ? projects.find((p) => p.id === selected.projectId && p.status !== 'archived') : undefined)
+      ?? (selected ? projects.find((p) => p.status !== 'archived' && p.botSessionId === selected.id) : undefined),
+    [selected, projects],
+  )
   const newSessionAgent = ordered.find((a) => a.id === selectedAgentId) ?? ordered[0]
   const { markRead } = runs
   const selId = selected?.id
@@ -906,15 +924,16 @@ function ChatPageInner({ param, go }: PageProps) {
   const isDraftRef = useRef(isDraft)
   isDraftRef.current = isDraft
   const quickNewRef = useRef<(a?: Agent) => void>(() => {})
+  const openNewShortcutRef = useRef<() => void>(() => {})
   useEffect(() => {
     if (!activePage) return
     const openNew = () => {
       if (isDraftRef.current) { document.querySelector<HTMLTextAreaElement>('.chat-draft textarea')?.focus(); return }
-      quickNewRef.current(newSessionAgent)
+      openNewShortcutRef.current()
     }
     window.addEventListener('anywhereai:new-chat', openNew)
     return () => window.removeEventListener('anywhereai:new-chat', openNew)
-  }, [activePage, newSessionAgent])
+  }, [activePage])
 
 
   // One click = a new session in the agent's device default workspace. Live & Demo open the unsaved draft composer for
@@ -1387,6 +1406,80 @@ function ChatPageInner({ param, go }: PageProps) {
     })
     if (selected?.id === id) go('chat', nextParam)
   }, [sessions, agents, archiving, liveOn, scheduleLiveArchive, toast, t, selected, go, tl])
+  const unpinSessionIds = useCallback((ids: ReadonlySet<string>) => {
+    if (ids.size === 0) return
+    setPinnedIds((cur) => {
+      const next = cur.filter((x) => !ids.has(x))
+      if (next.length === cur.length) return cur
+      try { localStorage.setItem('aa.pinned.v1', JSON.stringify(next)) } catch { /* storage blocked */ }
+      return next
+    })
+  }, [])
+  const confirmDeleteSession = useCallback(async () => {
+    const target = deleteSessionTarget
+    if (!target) return
+    const id = target.id
+    const targetAgent = agents.find((agent) => agent.id === target.agentId)
+    if (isBot(targetAgent ?? ({} as Agent)) || Boolean(target.botId)) {
+      setDeleteSessionTarget(null)
+      return
+    }
+    const timer = pendingArchiveTimersRef.current.get(id)
+    if (timer !== undefined) {
+      window.clearTimeout(timer)
+      pendingArchiveTimersRef.current.delete(id)
+    }
+    setPendingLiveArchives((cur) => cur.filter((x) => x !== id))
+
+    const nextSibling = sessions
+      .filter((s) => s.agentId === target.agentId && s.id !== id && s.state !== 'archived')
+      .sort((a, b) => b.lastAt.localeCompare(a.lastAt))[0]
+    const nextParam = nextSibling?.id
+      ?? (targetAgent && !isBot(targetAgent) && (!liveOn || targetAgent.deviceId) ? draftParamOf(targetAgent.id, target.projectId ?? undefined) : undefined)
+    const wasSelected = selected?.id === id || param === id
+
+    if (!liveOn) {
+      setDeleteSessionTarget(null)
+      setDemoDeletedIds((cur) => (cur.includes(id) ? cur : [...cur, id]))
+      setCreated((cur) => cur.filter((s) => s.id !== id))
+      setArchived((cur) => cur.filter((x) => x !== id))
+      setDemoUnarchived((cur) => cur.filter((x) => x !== id))
+      unpinSessionIds(new Set([id]))
+      toast(t('chat.deleted.toast'), { tone: 'ok' })
+      if (wasSelected) {
+        if (phone) go('chat')
+        else go('chat', nextParam)
+      }
+      return
+    }
+
+    try {
+      await hubClient.delete(`/api/v1/sessions/${encodeURIComponent(id)}`, { timeoutMs: 30_000 })
+      setDeleteSessionTarget(null)
+      const curHub = getHub()
+      if (curHub) {
+        const hk = hubKey(curHub)
+        removeCachedSession(hk, id, `live:${stableHubKey(curHub)}:sessions`)
+        storeDropSession(hk, id)
+      }
+      setCreatedPending((cur) => (cur?.id === id ? null : cur))
+      setHydratedSessions((cur) => {
+        if (!cur[id]) return cur
+        const copy = { ...cur }
+        delete copy[id]
+        return copy
+      })
+      unpinSessionIds(new Set([id]))
+      await Promise.all([liveSessions.refresh(), liveProjects.refresh()]).catch(() => undefined)
+      toast(t('chat.deleted.toast'), { tone: 'ok' })
+      if (wasSelected) {
+        if (phone) go('chat')
+        else go('chat', nextParam)
+      }
+    } catch (e) {
+      toast(apiErrorText(t, e), { tone: 'danger' })
+    }
+  }, [deleteSessionTarget, agents, sessions, liveOn, selected?.id, param, phone, unpinSessionIds, liveSessions, liveProjects, go, toast, t])
   /** Native session fork: the device forks its engine session, the hub opens a new conversation bound to the fork. */
   const forkSession = useCallback(async (target: Session, targetAgent: Agent | undefined, upToAt?: number, upToSeq?: number) => {
     if (forkingRef.current) return
@@ -1680,17 +1773,20 @@ function ChatPageInner({ param, go }: PageProps) {
     go('chat', projectParamOf(entry.project.id))
   }
 
-  const openNewProjectSession = useCallback((project: ProjectView) => {
+  const openNewProjectSession = useCallback((project: ProjectView, preferredAgent?: Agent) => {
     const dev = activeDevices.find((d) => d.id === project.deviceId)
     if (dev?.state === 'offline' || project.deviceOnline === false) {
       toast(errText(t, 'E_DEVICE_OFFLINE'), { tone: 'danger' })
       return
     }
     const candidates = ordered.filter((a) => isDeviceExecutionAgent(a, project.deviceId, projectBotIds))
-    const preferred = project.defaultAgentId
-      ? candidates.find((a) => a.id === project.defaultAgentId || a.id === uiAgentId(project.deviceId, project.defaultAgentId!))
+    const explicitPreferred = preferredAgent
+      ? candidates.find((a) => a.id === preferredAgent.id)
       : undefined
-    const target = preferred ?? candidates[0]
+    const defaultPreferred = project.defaultAgentId
+      ? candidates.find((a) => matchesProjectDefaultAgent(a.id, project.defaultAgentId) || a.id === uiAgentId(project.deviceId, project.defaultAgentId!))
+      : undefined
+    const target = explicitPreferred ?? defaultPreferred ?? candidates[0]
     if (!target) {
       toast(t('projects.modal.noDeviceAgents'), { tone: 'danger' })
       return
@@ -1703,6 +1799,13 @@ function ChatPageInner({ param, go }: PageProps) {
     }
     goChatSession(draftParamOf(target.id, project.id))
   }, [activeDevices, ordered, projectBotIds, phone, setLeftTab, goChatSession, toast, t])
+  openNewShortcutRef.current = () => {
+    if (selectedSessionProject) {
+      openNewProjectSession(selectedSessionProject, selAgentRegistered && selAgent && !isBot(selAgent) ? selAgent : undefined)
+      return
+    }
+    quickNewRef.current(newSessionAgent)
+  }
 
   const openCreateProjectModal = useCallback((enableBot = true) => {
     if (!liveOn) {
@@ -1893,6 +1996,84 @@ function ChatPageInner({ param, go }: PageProps) {
     }
   }, [archiveProjTarget, liveOn, liveProjects, liveSessions, liveAgents, selected?.id, selected?.projectId, param, deepLinkProjId, go, toast, t])
 
+  const confirmDeleteProject = useCallback(async (opts: { deleteSessions: boolean }) => {
+    const target = deleteProjTarget
+    if (!target || deletingProj) return
+    if (!liveOn) {
+      const childIds = opts.deleteSessions
+        ? sessions
+            .filter((s) => s.projectId === target.id && s.id !== target.botSessionId && !s.botId)
+            .map((s) => s.id)
+        : []
+      setDemoDeletedProjIds((cur) => (cur.includes(target.id) ? cur : [...cur, target.id]))
+      setDemoArchivedProjIds((cur) => cur.filter((x) => x !== target.id))
+      if (childIds.length > 0) {
+        setDemoDeletedIds((cur) => [...new Set([...cur, ...childIds])])
+        unpinSessionIds(new Set(childIds))
+      }
+      setDeleteProjTarget(null)
+      toast(t('projects.modal.deletedToast', { name: target.name }), { tone: 'ok' })
+      if (
+        selected?.id === target.botSessionId
+        || selected?.projectId === target.id
+        || (selected && childIds.includes(selected.id))
+        || projectIdOfParam(param) === target.id
+        || deepLinkProjId === target.id
+      ) {
+        go('chat')
+      }
+      return
+    }
+    setDeletingProj(true)
+    try {
+      const res = await projectsApi.remove(target.id, { deleteSessions: opts.deleteSessions })
+      setDeleteProjTarget(null)
+      removeCachedProject(target.id)
+      if (target.botAgentId) removeCachedBotAgent(target.botAgentId, target.botDeviceId)
+      const dropIds = new Set<string>(res.deletedSessionIds)
+      if (target.botSessionId) dropIds.add(target.botSessionId)
+      const curHub = getHub()
+      if (curHub && dropIds.size > 0) {
+        const hk = hubKey(curHub)
+        const persistKey = `live:${stableHubKey(curHub)}:sessions`
+        for (const sid of dropIds) {
+          removeCachedSession(hk, sid, persistKey)
+          storeDropSession(hk, sid)
+        }
+      }
+      if (dropIds.size > 0) {
+        setHydratedSessions((cur) => {
+          let changed = false
+          const next: Record<string, Session> = {}
+          for (const [k, s] of Object.entries(cur)) {
+            if (dropIds.has(k) || dropIds.has(s.id)) {
+              changed = true
+              continue
+            }
+            next[k] = s
+          }
+          return changed ? next : cur
+        })
+        unpinSessionIds(dropIds)
+      }
+      await Promise.all([liveProjects.refresh(), liveSessions.refresh(), liveAgents.refresh()]).catch(() => undefined)
+      toast(t('projects.modal.deletedToast', { name: target.name }), { tone: 'ok' })
+      if (
+        selected?.id === target.botSessionId
+        || selected?.projectId === target.id
+        || (selected && dropIds.has(selected.id))
+        || projectIdOfParam(param) === target.id
+        || deepLinkProjId === target.id
+      ) {
+        go('chat')
+      }
+    } catch (e) {
+      toast(isApiError(e) ? errText(t, e.code, { ...(typeof e.details === 'object' && e.details ? e.details as Record<string, unknown> : {}), scope: 'project' }, e.message) : errText(t, 'E_NETWORK'), { tone: 'danger' })
+    } finally {
+      setDeletingProj(false)
+    }
+  }, [deleteProjTarget, deletingProj, liveOn, sessions, unpinSessionIds, liveProjects, liveSessions, liveAgents, selected, param, deepLinkProjId, go, toast, t])
+
   const restoreProjectById = useCallback(async (project: ProjectView) => {
     if (!liveOn) {
       setDemoArchivedProjIds((cur) => cur.filter((id) => id !== project.id))
@@ -1944,6 +2125,7 @@ function ChatPageInner({ param, go }: PageProps) {
   const handleSwitchDraftAgent = useCallback((nextAgent: Agent, carry: DraftAgentSwitchCarry) => {
     setDraftSwitchCarry({
       ...carry,
+      sourceParam: paramRef.current,
       targetAgentId: nextAgent.id,
       ...(carry.matchedProjectId ? { targetProjectId: carry.matchedProjectId } : {}),
     })
@@ -2158,7 +2340,13 @@ function ChatPageInner({ param, go }: PageProps) {
           openInfoSeq={botInfoOpenReq && (botInfoOpenReq.targetId === selected.id || botInfoOpenReq.targetId === selAgent.id || botInfoOpenReq.targetId === selected.projectId) ? botInfoOpenReq.seq : 0}
           canUnarchive={canUnarchiveSession(selected)}
           onUnarchive={() => unarchiveSessionById(selected.id)}
-          onNew={() => quickNew(selAgentRegistered ? selAgent : newSessionAgent)}
+          onNew={() => {
+            if (selectedSessionProject) {
+              openNewProjectSession(selectedSessionProject, selAgentRegistered && !isBot(selAgent) ? selAgent : undefined)
+              return
+            }
+            quickNew(selAgentRegistered ? selAgent : newSessionAgent)
+          }}
           onNewProjectSession={openNewProjectSession}
           onOpenProjectSettings={(p) => setProjectModal({ open: true, mode: 'edit', project: p })}
           onEditBot={(tab) => openBotSettings(selAgent, tab)}
@@ -2297,6 +2485,24 @@ function ChatPageInner({ param, go }: PageProps) {
         await Promise.all([liveProjects.refresh(), liveSessions.refresh(), liveAgents.refresh()])
         if (selected?.projectId === pid || selected?.id === projectModal.project?.botSessionId || projectIdOfParam(param) === pid || deepLinkProjId === pid) go('chat')
       }}
+      onDeleted={async (pid, deletedSessionIds = []) => {
+        const dropIds = new Set<string>(deletedSessionIds)
+        if (projectModal.project?.botSessionId) dropIds.add(projectModal.project.botSessionId)
+        if (dropIds.size > 0) {
+          setHydratedSessions((cur) => {
+            let changed = false
+            const next: Record<string, Session> = {}
+            for (const [k, s] of Object.entries(cur)) {
+              if (dropIds.has(k) || dropIds.has(s.id)) { changed = true; continue }
+              next[k] = s
+            }
+            return changed ? next : cur
+          })
+          unpinSessionIds(dropIds)
+        }
+        await Promise.all([liveProjects.refresh(), liveSessions.refresh(), liveAgents.refresh()]).catch(() => undefined)
+        if (selected?.projectId === pid || selected?.id === projectModal.project?.botSessionId || (selected && dropIds.has(selected.id)) || projectIdOfParam(param) === pid || deepLinkProjId === pid) go('chat')
+      }}
     />
   ) : null
   const devicesModalEl = (
@@ -2351,6 +2557,39 @@ function ChatPageInner({ param, go }: PageProps) {
       onClose={() => setArchiveProjTarget(null)}
     />
   ) : null
+  const deleteProjChildCount = useMemo(() => {
+    if (!deleteProjTarget) return 0
+    return sessions.filter(
+      (s) => s.projectId === deleteProjTarget.id && s.id !== deleteProjTarget.botSessionId && !s.botId,
+    ).length
+  }, [deleteProjTarget, sessions])
+  const deleteProjDialog = deleteProjTarget ? (
+    <DeleteProjectDialog
+      open={true}
+      project={deleteProjTarget}
+      childSessionCount={deleteProjChildCount}
+      busy={deletingProj}
+      onConfirm={(opts) => void confirmDeleteProject(opts)}
+      onClose={() => { if (!deletingProj) setDeleteProjTarget(null) }}
+    />
+  ) : null
+  const deleteSessionDialog = deleteSessionTarget ? (() => {
+    const isRunning = deleteSessionTarget.state === 'running'
+      || deleteSessionTarget.state === 'waiting_user'
+      || deleteSessionTarget.state === 'queued'
+    const label = sessionTitle(deleteSessionTarget.title, t)
+    return (
+      <ConfirmDialog
+        open={true}
+        danger
+        title={t('chat.delete.title', { title: label })}
+        body={t(isRunning ? 'chat.delete.bodyRunning' : 'chat.delete.body')}
+        confirmLabel={t('chat.delete.confirm')}
+        onConfirm={() => void confirmDeleteSession()}
+        onClose={() => setDeleteSessionTarget(null)}
+      />
+    )
+  })() : null
   const disableKeeperDialog = disableKeeperTarget ? (
     <ConfirmDialog
       open={true}
@@ -2581,6 +2820,19 @@ function ChatPageInner({ param, go }: PageProps) {
             danger: true,
             onSelect: () => setDisableKeeperTarget(proj),
           },
+          {
+            id: 'archive-project',
+            label: t('projects.menu.archive'),
+            icon: <Archive size={15} aria-hidden />,
+            onSelect: () => setArchiveProjTarget(proj),
+          },
+          {
+            id: 'delete-project',
+            label: t('projects.menu.delete'),
+            icon: <Trash2 size={15} aria-hidden />,
+            danger: true,
+            onSelect: () => setDeleteProjTarget(proj),
+          },
         )
       }
       setPhoneCtxMenu({
@@ -2630,7 +2882,7 @@ function ChatPageInner({ param, go }: PageProps) {
           onSelect: () => void forkSession(s, a),
         }] : []),
       ]
-      if (!isBot(a ?? ({} as Agent))) {
+      if (!isBot(a ?? ({} as Agent)) && !s.botId) {
         items.push(
           { kind: 'separator' },
           isArchived
@@ -2644,9 +2896,15 @@ function ChatPageInner({ param, go }: PageProps) {
                 id: 'archive',
                 label: t('chat.menu.archive'),
                 icon: <Archive size={15} aria-hidden />,
-                danger: true,
                 onSelect: () => void archiveSessionById(s.id),
               },
+          {
+            id: 'delete',
+            label: t('chat.menu.delete'),
+            icon: <Trash2 size={15} aria-hidden />,
+            danger: true,
+            onSelect: () => setDeleteSessionTarget(s),
+          },
         )
       }
       setPhoneCtxMenu({
@@ -2692,8 +2950,14 @@ function ChatPageInner({ param, go }: PageProps) {
           id: 'archive',
           label: t('projects.menu.archive'),
           icon: <Archive size={15} aria-hidden />,
-          danger: true,
           onSelect: () => setArchiveProjTarget(p),
+        },
+        {
+          id: 'delete',
+          label: t('projects.menu.delete'),
+          icon: <Trash2 size={15} aria-hidden />,
+          danger: true,
+          onSelect: () => setDeleteProjTarget(p),
         },
       )
       setPhoneCtxMenu({
@@ -2721,6 +2985,16 @@ function ChatPageInner({ param, go }: PageProps) {
           onSelect: () => go('docs', p.docPath!),
         })
       }
+      items.push(
+        { kind: 'separator' },
+        {
+          id: 'delete',
+          label: t('projects.menu.delete'),
+          icon: <Trash2 size={15} aria-hidden />,
+          danger: true,
+          onSelect: () => setDeleteProjTarget(p),
+        },
+      )
       setPhoneCtxMenu({
         title: p.name,
         subtitle: p.rootPath,
@@ -2872,6 +3146,7 @@ function ChatPageInner({ param, go }: PageProps) {
             onPickPlainProject={handlePickPlainProject}
             onLongPressProject={openPhoneProjectMenu}
             onRestoreProject={(p) => void restoreProjectById(p)}
+            onDeleteArchivedProject={(p) => setDeleteProjTarget(p)}
             onLongPressArchivedProject={openPhoneArchivedProjectMenu}
             onPickDeviceAgent={handlePickDeviceAgent}
             onLongPressDeviceAgent={openPhoneWorkAgentMenu}
@@ -2920,6 +3195,7 @@ function ChatPageInner({ param, go }: PageProps) {
               onEditProject={() => setProjectModal({ open: true, mode: 'edit', project: pushedProject })}
               onOpenDoc={pushedProject.docPath ? (docPath) => go('docs', docPath) : undefined}
               onArchiveProject={() => setArchiveProjTarget(pushedProject)}
+              onDeleteProject={() => setDeleteProjTarget(pushedProject)}
             />
           </PhonePush>
         ) : pushed ? (
@@ -2955,12 +3231,13 @@ function ChatPageInner({ param, go }: PageProps) {
                   },
                 },
                 { label: t('chat.menu.filesDrawer'), onClick: () => setPhoneFilesOpenReq((cur) => ({ sid: selected.id, seq: cur.seq + 1 })) },
-                ...(!isBot(selAgent) ? [{ label: t('chat.new.button'), onClick: () => (activeSessionProject ? openNewProjectSession(activeSessionProject) : quickNew(selAgent)) }] : []),
-                ...(!isBot(selAgent)
+                ...(!isBot(selAgent) ? [{ label: t('chat.new.button'), onClick: () => (activeSessionProject ? openNewProjectSession(activeSessionProject, selAgentRegistered ? selAgent : undefined) : quickNew(selAgent)) }] : []),
+                ...(!isBot(selAgent) && !selected.botId
                   ? [
                       selected.state === 'archived'
                         ? { label: t('chat.menu.unarchive'), onClick: () => unarchiveSessionById(selected.id) }
-                        : { label: t('chat.menu.archive'), onClick: () => void archiveSelected(), danger: true },
+                        : { label: t('chat.menu.archive'), onClick: () => void archiveSelected() },
+                      { label: t('chat.menu.delete'), onClick: () => setDeleteSessionTarget(selected), danger: true },
                     ]
                   : []),
               ] : undefined}
@@ -3029,6 +3306,8 @@ function ChatPageInner({ param, go }: PageProps) {
           onPickPlainProject={handlePickPlainProject}
           onLongPressProject={openPhoneProjectMenu}
           onRestoreProject={(p) => void restoreProjectById(p)}
+          onDeleteArchivedProject={(p) => setDeleteProjTarget(p)}
+          onLongPressArchivedProject={openPhoneArchivedProjectMenu}
           onPickDeviceAgent={handlePickDeviceAgent}
           onLongPressDeviceAgent={openPhoneWorkAgentMenu}
         />
@@ -3039,6 +3318,8 @@ function ChatPageInner({ param, go }: PageProps) {
         {importModal}
         {projectModalEl}
         {archiveProjDialog}
+        {deleteProjDialog}
+        {deleteSessionDialog}
         {disableKeeperDialog}
         {deleteBotDialog}
         {loginModalEl}
@@ -3055,7 +3336,7 @@ function ChatPageInner({ param, go }: PageProps) {
       </WindowBarContent>}
       {windowAgent && !isBot(windowAgent) && !isDraft && <WindowBarContent slot="primary">
         <IconButton className="strip-action" size={18} icon={Plus} label={t('chat.new.button')}
-          disabled={creating} onClick={() => quickNew(windowAgent)} />
+          disabled={creating} onClick={() => (selectedSessionProject ? openNewProjectSession(selectedSessionProject, selAgentRegistered && selAgent && !isBot(selAgent) ? selAgent : undefined) : quickNew(windowAgent))} />
       </WindowBarContent>}
       {(desktop ? true : !phone ? !chatSideCollapsed : (!inView || showNavigation)) && (
         <>
@@ -3096,6 +3377,7 @@ function ChatPageInner({ param, go }: PageProps) {
           onOpenProjectDoc={(docPath) => go('docs', docPath)}
           onRenameProject={(p, next) => void renameProjectById(p, next)}
           onArchiveProject={(p) => setArchiveProjTarget(p)}
+          onDeleteProject={(p) => setDeleteProjTarget(p)}
           onRestoreProject={(p) => void restoreProjectById(p)}
           onSetSessionProject={(sid, pid) => void assignSessionProject(sid, pid)}
           onImportExternal={liveOn ? () => openImportModal() : undefined}
@@ -3105,6 +3387,7 @@ function ChatPageInner({ param, go }: PageProps) {
           onRename={(id, title) => void renameSession(id, title)}
           onArchive={(id) => void archiveSessionById(id)}
           onUnarchive={(id) => unarchiveSessionById(id)}
+          onDelete={(s) => setDeleteSessionTarget(s)}
           canUnarchiveSession={canUnarchiveSession}
           liveOn={liveOn}
           onOpenBotInfo={openBotInfoPanel}
@@ -3227,6 +3510,8 @@ function ChatPageInner({ param, go }: PageProps) {
       {importModal}
       {projectModalEl}
       {archiveProjDialog}
+      {deleteProjDialog}
+      {deleteSessionDialog}
       {disableKeeperDialog}
       {deleteBotDialog}
       {disconnectWorkAgentDialog}
@@ -3284,6 +3569,7 @@ export const SessionList = memo(function SessionList({
   onOpenProjectDoc,
   onRenameProject,
   onArchiveProject,
+  onDeleteProject,
   onRestoreProject,
   onSetSessionProject,
   onImportExternal,
@@ -3293,6 +3579,7 @@ export const SessionList = memo(function SessionList({
   onRename,
   onArchive,
   onUnarchive,
+  onDelete,
   canUnarchiveSession,
   liveOn = false,
   onOpenBotInfo,
@@ -3355,6 +3642,7 @@ export const SessionList = memo(function SessionList({
   onOpenProjectDoc: (docPath: string) => void
   onRenameProject: (project: ProjectView, name: string) => void
   onArchiveProject: (project: ProjectView) => void
+  onDeleteProject?: (project: ProjectView) => void
   onRestoreProject?: (project: ProjectView) => void
   onSetSessionProject?: (sessionId: string, projectId: string | null) => void
   onImportExternal?: () => void
@@ -3364,6 +3652,7 @@ export const SessionList = memo(function SessionList({
   onRename: (id: string, title: string) => void
   onArchive: (id: string) => void
   onUnarchive?: (id: string) => void
+  onDelete?: (session: Session) => void
   canUnarchiveSession?: (session: Session) => boolean
   liveOn?: boolean
   onOpenBotInfo?: (agent: Agent) => void
@@ -3855,7 +4144,7 @@ export const SessionList = memo(function SessionList({
           onSelect: () => copyId(session.id),
         },
       )
-      if (!isBot(agent ?? ({} as Agent))) {
+      if (!isBot(agent ?? ({} as Agent)) && !session.botId) {
         items.push({ kind: 'separator' })
         if (isArchived) {
           if (canUnarchive && onUnarchive) {
@@ -3871,8 +4160,16 @@ export const SessionList = memo(function SessionList({
             id: 'archive',
             label: t('chat.menu.archive'),
             icon: <Archive size={13} aria-hidden />,
-            danger: true,
             onSelect: () => onArchive(session.id),
+          })
+        }
+        if (onDelete) {
+          items.push({
+            id: 'delete',
+            label: t('chat.menu.delete'),
+            icon: <Trash2 size={13} aria-hidden />,
+            danger: true,
+            onSelect: () => onDelete(session),
           })
         }
       }
@@ -5070,10 +5367,16 @@ export const SessionList = memo(function SessionList({
                         {
                           id: 'archive',
                           label: t('projects.menu.archive'),
-                          icon: <Trash2 size={13} aria-hidden />,
-                          danger: true,
+                          icon: <Archive size={13} aria-hidden />,
                           onSelect: () => onArchiveProject(p),
                         },
+                        ...(onDeleteProject ? [{
+                          id: 'delete',
+                          label: t('projects.menu.delete'),
+                          icon: <Trash2 size={13} aria-hidden />,
+                          danger: true,
+                          onSelect: () => onDeleteProject(p),
+                        }] : []),
                       )
                       return items
                     }
@@ -5445,6 +5748,16 @@ export const SessionList = memo(function SessionList({
                                   icon: <FileText size={13} aria-hidden />,
                                   onSelect: () => onOpenProjectDoc(ap.docPath!),
                                 }] : []),
+                                ...(onDeleteProject ? [
+                                  { kind: 'separator' as const },
+                                  {
+                                    id: 'delete-project',
+                                    label: t('projects.menu.delete'),
+                                    icon: <Trash2 size={13} aria-hidden />,
+                                    danger: true,
+                                    onSelect: () => onDeleteProject(ap),
+                                  },
+                                ] : []),
                               ]
                               return (
                                 <li

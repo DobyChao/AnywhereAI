@@ -702,8 +702,15 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
       cwd: z.string().max(4_096).optional(),
       query: z.string().max(500).optional(),
       limit: z.coerce.number().int().min(1).max(500).optional(),
+      includeBackgroundPlugins: z.string().optional(),
     }), req.query ?? {})
-    return hub.discoverExternalSessions(id, q)
+    return hub.discoverExternalSessions(id, {
+      ...(q.agentId !== undefined ? { agentId: q.agentId } : {}),
+      ...(q.cwd !== undefined ? { cwd: q.cwd } : {}),
+      ...(q.query !== undefined ? { query: q.query } : {}),
+      ...(q.limit !== undefined ? { limit: q.limit } : {}),
+      ...(q.includeBackgroundPlugins === '1' || q.includeBackgroundPlugins === 'true' ? { includeBackgroundPlugins: true } : {}),
+    })
   })
   app.patch('/api/v1/devices/:id', async (req) => {
     const p = await clientAuth(req, 'write')
@@ -1987,6 +1994,16 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
     const { id } = parse(IdParam, req.params)
     await hub.auth.audit(p, 'session.unarchive', 'session', id, {})
     return hub.unarchiveSession(id)
+  })
+  app.delete('/api/v1/sessions/:id', async (req) => {
+    const p = await clientAuth(req, 'write')
+    const { id } = parse(IdParam, req.params)
+    const res = await hub.deleteSession(id)
+    await hub.auth.audit(p, 'session.delete', 'session', id, {
+      alreadyDeleted: res.alreadyDeleted === true,
+      projectId: res.projectId ?? null,
+    })
+    return res
   })
   app.get('/api/v1/sessions/:id/human-lease', async (req) => {
     await clientAuth(req)

@@ -1119,6 +1119,76 @@ test("ops/server-upgrader-daemon.mjs: privilege-separated Unix socket authentica
     } finally {
       await daemon2.stop();
     }
+
+    // 8. Reconcile persisted stale 'applying' -> 'done' and stale 'error' -> 'idle' when installed version >= targetVersion
+    fs.writeFileSync(
+      daemon.stateFilePath,
+      JSON.stringify({
+        phase: "applying",
+        targetVersion: "0.2.0",
+        currentVersion: "0.1.0",
+        updatedAt: Date.now(),
+      }),
+    );
+    const daemonReconcileApply = mod.createUpgraderDaemon({
+      installRoot: fx.rootDir,
+      stateDir: fx.stateDir,
+      dataDir: fx.dataDir,
+      backupDir: fx.backupDir,
+      runDir: sockDir,
+      logDir: fx.logDir,
+      socketPath,
+      manifestUrl,
+      upgradeScriptPath: UPGRADE_SCRIPT,
+      serviceCtlHook: fx.hookPath,
+      skipNativeCheck: true,
+      allowLoopbackHttp: true,
+      healthTimeoutSeconds: 4,
+    });
+    try {
+      await daemonReconcileApply.start();
+      const recApplySnap = await sockCall("GET", "/status");
+      assert.equal(recApplySnap.status, 200);
+      assert.equal(recApplySnap.data.phase, "done", "persisted applying must reconcile to done once currentVersion >= targetVersion");
+      assert.equal(recApplySnap.data.lastResult?.ok, true);
+      assert.equal(recApplySnap.data.lastResult?.toVersion, "0.2.0");
+    } finally {
+      await daemonReconcileApply.stop();
+    }
+
+    fs.writeFileSync(
+      daemon.stateFilePath,
+      JSON.stringify({
+        phase: "error",
+        targetVersion: "0.2.0",
+        error: { code: "E_SERVER_UPGRADE_FAILED", message: "stale failure" },
+        updatedAt: Date.now(),
+      }),
+    );
+    const daemonReconcileErr = mod.createUpgraderDaemon({
+      installRoot: fx.rootDir,
+      stateDir: fx.stateDir,
+      dataDir: fx.dataDir,
+      backupDir: fx.backupDir,
+      runDir: sockDir,
+      logDir: fx.logDir,
+      socketPath,
+      manifestUrl,
+      upgradeScriptPath: UPGRADE_SCRIPT,
+      serviceCtlHook: fx.hookPath,
+      skipNativeCheck: true,
+      allowLoopbackHttp: true,
+      healthTimeoutSeconds: 4,
+    });
+    try {
+      await daemonReconcileErr.start();
+      const recErrSnap = await sockCall("GET", "/status");
+      assert.equal(recErrSnap.status, 200);
+      assert.equal(recErrSnap.data.phase, "idle", "stale error for already-installed version must clear to idle on boot");
+      assert.equal(recErrSnap.data.error, null);
+    } finally {
+      await daemonReconcileErr.stop();
+    }
   } finally {
     await daemon.stop().catch(() => {});
     await new Promise((r) => bundleSrv.close(r));

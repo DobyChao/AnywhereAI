@@ -983,11 +983,23 @@ button.docs-live-status:hover { text-decoration: underline; }
   flex-direction: column;
   background: var(--surface);
 }
+.app:has(.docs-html-stage.is-fullscreen) > .topstrip {
+  pointer-events: none;
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+}
 .docs-html-stage.is-fullscreen {
   position: fixed;
   inset: 0;
   z-index: 105;
+  padding-top: var(--safe-top, 0px);
+  padding-bottom: var(--safe-bottom, 0px);
   background: var(--surface);
+}
+.docs-html-stage.is-fullscreen .docs-html-bar {
+  min-height: max(var(--strip-h, 38px), 38px);
+  padding-left: calc(max(var(--strip-inset-left, 0px), env(titlebar-area-x, 0px)) + 10px);
+  padding-right: calc(var(--strip-inset-right, 0px) + 10px);
 }
 .docs-html-bar {
   display: flex;

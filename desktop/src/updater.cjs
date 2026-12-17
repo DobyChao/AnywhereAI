@@ -54,8 +54,11 @@ const {
 } = require("./release-config.cjs");
 
 const EXPECTED_MAC_BUNDLE_ID = "app.anywhereai.desktop";
-const CHECK_INTERVAL_MS = 4 * 60 * 60 * 1000; // 4 hours
+const CHECK_INTERVAL_MS = 30 * 60 * 1000; // 30 minutes
 const INITIAL_CHECK_DELAY_MS = 12_000;
+const ACTIVITY_CHECK_COOLDOWN_MS = 15 * 60 * 1000; // 15 minutes throttle for window focus / OS wake
+const WAKE_CHECK_DELAY_MS = 3_000; // brief settle delay after OS wake so network/DNS recovers
+const MIN_ENV_CHECK_INTERVAL_MS = 60_000;
 const DOWNLOAD_TIMEOUT_MS = 15 * 60 * 1000;
 const DOWNLOAD_CONNECT_TIMEOUT_MS = 20_000;
 const DOWNLOAD_STALL_TIMEOUT_MS = 30_000;
@@ -1271,6 +1274,10 @@ function createAppUpdater(deps = {}) {
     connectTimeoutMs = DOWNLOAD_CONNECT_TIMEOUT_MS,
     stallTimeoutMs = DOWNLOAD_STALL_TIMEOUT_MS,
     downloadTimeoutMs = DOWNLOAD_TIMEOUT_MS,
+    checkIntervalMs: explicitCheckIntervalMs,
+    initialCheckDelayMs: explicitInitialCheckDelayMs,
+    activityCheckCooldownMs: explicitActivityCheckCooldownMs,
+    wakeCheckDelayMs: explicitWakeCheckDelayMs,
     nowFn = () => Date.now(),
   } = deps;
 
@@ -1327,6 +1334,30 @@ function createAppUpdater(deps = {}) {
   let canceledAutoDownloadVersion = null;
   let checkTimer = null;
   let initialTimer = null;
+  let activityCheckTimer = null;
+  let lastCheckAttemptAt = 0;
+
+  const envIntervalMs = Number(env.AA_UPDATE_CHECK_INTERVAL_MS);
+  const effectiveCheckIntervalMs =
+    typeof explicitCheckIntervalMs === "number" && Number.isFinite(explicitCheckIntervalMs) && explicitCheckIntervalMs > 0
+      ? explicitCheckIntervalMs
+      : Number.isFinite(envIntervalMs) && envIntervalMs >= MIN_ENV_CHECK_INTERVAL_MS
+        ? envIntervalMs
+        : CHECK_INTERVAL_MS;
+  const effectiveInitialDelayMs =
+    typeof explicitInitialCheckDelayMs === "number" && Number.isFinite(explicitInitialCheckDelayMs) && explicitInitialCheckDelayMs > 0
+      ? explicitInitialCheckDelayMs
+      : Number(env.AA_UPDATE_INITIAL_DELAY_MS) > 0
+        ? Number(env.AA_UPDATE_INITIAL_DELAY_MS)
+        : INITIAL_CHECK_DELAY_MS;
+  const effectiveActivityCooldownMs =
+    typeof explicitActivityCheckCooldownMs === "number" && Number.isFinite(explicitActivityCheckCooldownMs) && explicitActivityCheckCooldownMs >= 0
+      ? explicitActivityCheckCooldownMs
+      : ACTIVITY_CHECK_COOLDOWN_MS;
+  const effectiveWakeDelayMs =
+    typeof explicitWakeCheckDelayMs === "number" && Number.isFinite(explicitWakeCheckDelayMs) && explicitWakeCheckDelayMs >= 0
+      ? explicitWakeCheckDelayMs
+      : WAKE_CHECK_DELAY_MS;
 
   const isAutoDownloadEnabled = () => Boolean(autoDownload && prefs.autoDownload !== false);
 
@@ -1776,6 +1807,11 @@ function createAppUpdater(deps = {}) {
 
     const prevPhase = state.phase;
     const isSilent = opts.silent === true;
+    lastCheckAttemptAt = nowFn();
+    if (activityCheckTimer) {
+      clearTimeout(activityCheckTimer);
+      activityCheckTimer = null;
+    }
     if (!isSilent && prevPhase !== "downloaded") {
       state.phase = "checking";
       state.error = null;
@@ -1793,11 +1829,16 @@ function createAppUpdater(deps = {}) {
         }
         return pub;
       } catch (err) {
-        if (isSilent && (prevPhase === "idle" || prevPhase === "up-to-date")) {
-          // Silent background check failures must not disrupt the user with noisy errors
+        const isSigErr = err?.code === "E_UPDATE_SIGNATURE_INVALID";
+        if (
+          isSilent &&
+          !isSigErr &&
+          (prevPhase === "idle" || prevPhase === "up-to-date" || prevPhase === "available" || prevPhase === "downloaded")
+        ) {
+          // Silent background check failures must not disrupt the user with noisy errors or clobber a staged update
           state.phase = prevPhase;
         } else {
-          const errCode = err?.code === "E_UPDATE_SIGNATURE_INVALID" ? "E_UPDATE_SIGNATURE_INVALID" : "E_UPDATE_CHECK_FAILED";
+          const errCode = isSigErr ? "E_UPDATE_SIGNATURE_INVALID" : "E_UPDATE_CHECK_FAILED";
           state.phase = "error";
           state.error = {
             code: errCode,
@@ -2534,18 +2575,67 @@ function createAppUpdater(deps = {}) {
     return getPublicState();
   }
 
+  function maybeCheckOnActivity(opts = {}) {
+    if (env.AA_DISABLE_AUTO_UPDATE_CHECK === "1") {
+      return { scheduled: false, reason: "disabled" };
+    }
+    if (state.phase === "downloading" || state.phase === "verifying" || state.phase === "installing") {
+      return { scheduled: false, reason: "busy" };
+    }
+    if (activeCheckPromise) {
+      return { scheduled: false, reason: "in_flight" };
+    }
+    if (initialTimer) {
+      return { scheduled: false, reason: "initial_pending" };
+    }
+    const cooldownMs =
+      typeof opts.minGapMs === "number" && Number.isFinite(opts.minGapMs) && opts.minGapMs >= 0
+        ? opts.minGapMs
+        : effectiveActivityCooldownMs;
+    const lastAt = Math.max(lastCheckAttemptAt, state.checkedAt || 0);
+    if (lastAt > 0 && nowFn() - lastAt < cooldownMs) {
+      return { scheduled: false, reason: "cooldown" };
+    }
+    const reason = typeof opts.reason === "string" && opts.reason ? opts.reason : "focus";
+    const delayMs =
+      typeof opts.delayMs === "number" && Number.isFinite(opts.delayMs) && opts.delayMs >= 0
+        ? opts.delayMs
+        : reason === "wake"
+          ? effectiveWakeDelayMs
+          : 0;
+    if (delayMs > 0) {
+      if (activityCheckTimer) {
+        return { scheduled: true, delayed: true, reason };
+      }
+      activityCheckTimer = setTimeout(() => {
+        activityCheckTimer = null;
+        if (env.AA_DISABLE_AUTO_UPDATE_CHECK === "1") return;
+        if (activeCheckPromise || state.phase === "downloading" || state.phase === "verifying" || state.phase === "installing") return;
+        const curLast = Math.max(lastCheckAttemptAt, state.checkedAt || 0);
+        if (curLast > 0 && nowFn() - curLast < cooldownMs) return;
+        void check({ silent: true, autoStage: true }).catch(() => undefined);
+      }, delayMs);
+      activityCheckTimer.unref?.();
+      return { scheduled: true, delayed: true, reason };
+    }
+    void check({ silent: true, autoStage: true }).catch(() => undefined);
+    return { scheduled: true, delayed: false, reason };
+  }
+
   function startAutoCheck() {
     if (env.AA_DISABLE_AUTO_UPDATE_CHECK === "1") return;
     stopAutoCheck();
-    const initialMs = Number(env.AA_UPDATE_INITIAL_DELAY_MS) > 0 ? Number(env.AA_UPDATE_INITIAL_DELAY_MS) : INITIAL_CHECK_DELAY_MS;
     initialTimer = setTimeout(() => {
       initialTimer = null;
       void check({ silent: true, autoStage: true }).catch(() => undefined);
-    }, initialMs);
+    }, effectiveInitialDelayMs);
     initialTimer.unref?.();
+    const minPeriodicGap = Math.min(effectiveActivityCooldownMs, Math.floor(effectiveCheckIntervalMs * 0.5));
     checkTimer = setInterval(() => {
+      const lastAt = Math.max(lastCheckAttemptAt, state.checkedAt || 0);
+      if (minPeriodicGap > 0 && lastAt > 0 && nowFn() - lastAt < minPeriodicGap) return;
       void check({ silent: true, autoStage: true }).catch(() => undefined);
-    }, CHECK_INTERVAL_MS);
+    }, effectiveCheckIntervalMs);
     checkTimer.unref?.();
   }
 
@@ -2557,6 +2647,10 @@ function createAppUpdater(deps = {}) {
     if (checkTimer) {
       clearInterval(checkTimer);
       checkTimer = null;
+    }
+    if (activityCheckTimer) {
+      clearTimeout(activityCheckTimer);
+      activityCheckTimer = null;
     }
     if (activeDownloadAbort) {
       activeDownloadAbort.abort();
@@ -2573,6 +2667,7 @@ function createAppUpdater(deps = {}) {
     getState: getPublicState,
     getLatestManifest: () => latestManifest,
     check,
+    maybeCheckOnActivity,
     download,
     cancelDownload,
     installAndRestart,
@@ -2594,6 +2689,10 @@ function createAppUpdater(deps = {}) {
 
 module.exports = {
   EXPECTED_MAC_BUNDLE_ID,
+  CHECK_INTERVAL_MS,
+  INITIAL_CHECK_DELAY_MS,
+  ACTIVITY_CHECK_COOLDOWN_MS,
+  WAKE_CHECK_DELAY_MS,
   REMINDER_BACKOFF_MS,
   parseSemver,
   compareSemver,

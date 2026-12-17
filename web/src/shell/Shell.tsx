@@ -12,7 +12,7 @@ import { useWidgetSync } from '../lib/useWidgetSync'
 import { useDesktopPetSync } from '../lib/useDesktopPetSync'
 import { useT } from '../lib/i18n'
 import { AutoGrowTextarea, Badge, BrandIcon, Button, Kbd, Overlay, Toasts, createImeGuard, cx, isImeEvent, type ImeGuard } from '../ui'
-import { isFullscreen, kind, nativePlatform, onNativeCapture, onNativeKeyboard, onNativeNavigate, onNativeNotificationClick, scheduleReminders, setActiveQuietHours, setBadge, setStatusBarDark, triggerHaptic, type Reminder } from '../lib/native'
+import { isFullscreen, kind, nativePlatform, onFullscreenChange, onNativeCapture, onNativeKeyboard, onNativeNavigate, onNativeNotificationClick, scheduleReminders, setActiveQuietHours, setBadge, setStatusBarDark, triggerHaptic, type Reminder } from '../lib/native'
 import { formatShortcut, isApplePlatform } from '../lib/platform'
 import { ShellNotificationProvider } from './ShellNotificationContext'
 import { DEFAULT_QUIET_CATEGORIES, detectLocalTimezone, normalizeQuietHours, shouldSilenceInQuietHours, type ProactivitySettingsView, type QuietHoursConfig } from '../pages/settings/quietHours'
@@ -51,6 +51,16 @@ export function scrollActivePhonePageToTop(): boolean {
     }
   }
   return scrolled
+}
+
+/** Reactive desktop fullscreen state — keeps `.topstrip.is-fullscreen` and narrow desktop chrome synchronized with OS transitions. */
+export function useFullscreen(): boolean {
+  const [fs, setFs] = useState(() => isFullscreen())
+  useEffect(() => {
+    setFs(isFullscreen())
+    return onFullscreenChange((on) => setFs(Boolean(on)))
+  }, [])
+  return fs
 }
 
 /** Determine whether a double-click on the desktop title strip hit empty draggable space (Linux maximize). */
@@ -329,10 +339,12 @@ export function Shell({ page, param, go, onSelectPage, children, detail }: {
     return () => window.removeEventListener('anywhereai:toggle-sidebar', onToggle)
   }, [sidebarScope])
   const railCollapsed = sidebarScope === 'rail' && sidebarCollapsed
+  const fullscreen = useFullscreen()
   const strip = (
     <TopStrip
       page={page}
       phone={bp === 'phone'}
+      fullscreen={fullscreen}
       sidebarOpen={!sidebarCollapsed}
       onToggleSidebar={() => toggleSidebarCollapsed(sidebarScope)}
       suppressArrival={suppressInAppArrival}
@@ -359,6 +371,11 @@ export function Shell({ page, param, go, onSelectPage, children, detail }: {
     const immersive = phoneImmersive(page, param, { layout: mobileLayoutStyle, directPushed })
     const ownBar = !immersive && phoneOwnBar(page, param, { layout: mobileLayoutStyle })
     const directChatRoot = page === 'chat' && mobileLayoutStyle === 'direct' && !immersive
+    const desktopPhoneChrome = typeof window !== 'undefined' && Boolean(window.aaNative) && !fullscreen && (immersive || ownBar)
+    const onStripDblClick = (e: React.MouseEvent) => {
+      if (!isStripEmptyDoubleClickTarget(e.target)) return
+      if (window.aaNative?.platform === 'linux') window.aaNative.toggleMaximize?.()
+    }
     const tab = phoneTabOf(page, mobileLayoutStyle)
     const primaryTabs = phoneTabsFor(mobileLayoutStyle)
     const handlePhoneTabTap = (targetId: PageId, isActiveTab: boolean) => {
@@ -375,11 +392,12 @@ export function Shell({ page, param, go, onSelectPage, children, detail }: {
     }
     return (
       <ShellNotificationProvider value={notifCtxValue}>
-      <WindowBarProvider value={windowBar.value}><div className={cx('app app-phone', page === 'chat' && 'app-chat', immersive && 'is-immersive', ownBar && 'has-own-bar', directChatRoot && 'is-direct-chat', keyboard && 'kb-open')} data-page={page} data-mobile-layout={mobileLayoutStyle}>
+      <WindowBarProvider value={windowBar.value}><div className={cx('app app-phone', page === 'chat' && 'app-chat', immersive && 'is-immersive', ownBar && 'has-own-bar', desktopPhoneChrome && 'has-desktop-chrome', directChatRoot && 'is-direct-chat', keyboard && 'kb-open')} data-page={page} data-mobile-layout={mobileLayoutStyle}>
         {!immersive && !ownBar ? (
           <PhoneTopBar
             page={page}
             param={param}
+            fullscreen={fullscreen}
             go={go}
             onOpenCommand={() => setCommandOpen(true)}
             refs={windowBar.refs}
@@ -388,14 +406,24 @@ export function Shell({ page, param, go, onSelectPage, children, detail }: {
             suppressArrival={suppressInAppArrival}
           />
         ) : (
-          <TopBarNotifications
-            center={reminderCenter}
-            go={go}
-            panelWidth={0}
-            externalOverlayOpen={commandOpen || captureOpen || guideOpen}
-            suppressArrival={suppressInAppArrival}
-            floatingOnly
-          />
+          <>
+            {desktopPhoneChrome && (
+              <header
+                className="topstrip desktop-phone-chrome"
+                data-platform={window.aaNative?.platform ?? 'web'}
+                onDoubleClick={onStripDblClick}
+                aria-hidden="true"
+              />
+            )}
+            <TopBarNotifications
+              center={reminderCenter}
+              go={go}
+              panelWidth={0}
+              externalOverlayOpen={commandOpen || captureOpen || guideOpen}
+              suppressArrival={suppressInAppArrival}
+              floatingOnly
+            />
+          </>
         )}
         <GlobalConnectionBar go={go} />
         <main className="main" id="main">{children}</main>
@@ -475,6 +503,7 @@ function SidebarToggleIcon({ open, size = 16 }: { open: boolean; size?: number }
 function TopStrip({
   page,
   phone,
+  fullscreen,
   sidebarOpen,
   onToggleSidebar,
   suppressArrival,
@@ -488,6 +517,7 @@ function TopStrip({
 }: {
   page: PageId
   phone: boolean
+  fullscreen: boolean
   sidebarOpen: boolean
   onToggleSidebar: () => void
   suppressArrival: boolean
@@ -508,7 +538,7 @@ function TopStrip({
     if (window.aaNative?.platform === 'linux') window.aaNative.toggleMaximize?.()
   }
   return (
-    <header className={cx('topstrip', isFullscreen() && 'is-fullscreen')} onDoubleClick={onDblClick}
+    <header className={cx('topstrip', fullscreen && 'is-fullscreen')} onDoubleClick={onDblClick}
       data-platform={window.aaNative?.platform ?? 'web'} data-panel-open={panelWidth > 0 ? 'on' : 'off'}
       style={{ '--strip-panel-width': `${panelWidth}px` } as CSSProperties}>
       <div className="strip-left">
@@ -673,9 +703,10 @@ function usePhoneKeyboard(enabled: boolean): boolean {
  * button; a page can replace the title or put its own controls in the navigation / primary slots.
  */
 const MORE_TAB = { id: 'settings' as PageId, icon: Ellipsis, primary: false, group: 'system' as NavGroup }
-function PhoneTopBar({ page, param, go, onOpenCommand, refs, reminderCenter, externalOverlayOpen, suppressArrival = false }: {
+function PhoneTopBar({ page, param, fullscreen = false, go, onOpenCommand, refs, reminderCenter, externalOverlayOpen, suppressArrival = false }: {
   page: PageId
   param?: string
+  fullscreen?: boolean
   go: (p: PageId, param?: string) => void
   onOpenCommand: () => void
   refs: ReturnType<typeof useWindowBarHost>['refs']
@@ -688,6 +719,10 @@ function PhoneTopBar({ page, param, go, onOpenCommand, refs, reminderCenter, ext
   const back = phoneBackOf(page, param)
   const [scrolled, setScrolled] = useState(false)
   const bar = useRef<HTMLElement>(null)
+  const onDblClick = (e: React.MouseEvent) => {
+    if (!isStripEmptyDoubleClickTarget(e.target)) return
+    if (window.aaNative?.platform === 'linux') window.aaNative.toggleMaximize?.()
+  }
   useEffect(() => {
     const main = document.getElementById('main')
     if (!main) return
@@ -698,7 +733,7 @@ function PhoneTopBar({ page, param, go, onOpenCommand, refs, reminderCenter, ext
     return () => main.removeEventListener('scroll', on, { capture: true })
   }, [page, param])
   return (
-    <header ref={bar} className={cx('topstrip phone-bar', (!large || scrolled) && 'show-title', scrolled && 'is-scrolled')} data-platform={window.aaNative?.platform ?? 'web'}>
+    <header ref={bar} className={cx('topstrip phone-bar', fullscreen && 'is-fullscreen', (!large || scrolled) && 'show-title', scrolled && 'is-scrolled')} onDoubleClick={onDblClick} data-platform={window.aaNative?.platform ?? 'web'}>
       <div className="phone-bar-side">
         {back && <button type="button" className="phone-back" onClick={() => go(back.page, back.param)}><ChevronLeft size={26} strokeWidth={2.2} aria-hidden /><span>{t(back.label)}</span></button>}
         <div className="strip-slot strip-navigation" ref={refs.navigation} />

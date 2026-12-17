@@ -20,6 +20,26 @@ export interface ExternalSessionRow {
   matchedProjectId?: string
   matchedProjectName?: string
   canImportHistory?: boolean
+  isBackgroundPlugin?: boolean
+  backgroundPlugin?: string
+}
+
+export interface ExternalSessionsQueryInput {
+  agentFilter?: string
+  query?: string
+  limit: number
+  includeBackgroundPlugins?: boolean
+}
+
+/** Build query parameters for `GET /api/v1/devices/:id/external-sessions`. */
+export function buildExternalSessionsQuery(input: ExternalSessionsQueryInput): Record<string, string> {
+  const trimmed = input.query?.trim() ?? ''
+  return {
+    ...(input.agentFilter ? { agentId: input.agentFilter } : {}),
+    ...(trimmed ? { query: trimmed } : {}),
+    ...(input.includeBackgroundPlugins ? { includeBackgroundPlugins: '1' } : {}),
+    limit: String(input.limit),
+  }
 }
 
 export const rowKeyOf = (row: Pick<ExternalSessionRow, 'agentId' | 'engineRef'>) => `${row.agentId}\u0000${row.engineRef}`

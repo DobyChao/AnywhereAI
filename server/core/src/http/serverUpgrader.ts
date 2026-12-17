@@ -16,7 +16,7 @@ import { normalizeMirrorPrefix, type ManifestTrust } from './updateManifest.ts'
 const DEFAULT_UPGRADER_SOCKET = '/var/lib/anywhereai/run/upgrader/upgrader.sock'
 const DEFAULT_SOCKET_TIMEOUT_MS = 5_000
 const DEFAULT_INITIAL_STAGE_DELAY_MS = 90_000
-const DEFAULT_STAGE_INTERVAL_MS = 4 * 60 * 60 * 1000 // 4 hours
+const DEFAULT_STAGE_INTERVAL_MS = 30 * 60 * 1000 // 30 minutes (backed by updateManifestProxy 10m cache)
 
 export type ServerSelfUpgradePhase = 'idle' | 'staging' | 'staged' | 'applying' | 'done' | 'error'
 
@@ -247,12 +247,12 @@ export function createServerUpgrader(opts: ServerUpgraderOptions) {
   ): ServerSelfUpgradeStatus {
     if (!raw || raw['available'] !== true) return makeUnsupportedStatus(activeSessionsCount)
     const rawPhase = String(raw['phase'] || 'idle')
-    const phase: ServerSelfUpgradePhase =
+    let phase: ServerSelfUpgradePhase =
       rawPhase === 'staging' || rawPhase === 'staged' || rawPhase === 'applying' || rawPhase === 'done' || rawPhase === 'error'
         ? rawPhase
         : 'idle'
     const rawStaged = raw['staged'] && typeof raw['staged'] === 'object' ? (raw['staged'] as Record<string, unknown>) : null
-    const staged: ServerSelfUpgradeStagedInfo | null = rawStaged && typeof rawStaged['version'] === 'string'
+    let staged: ServerSelfUpgradeStagedInfo | null = rawStaged && typeof rawStaged['version'] === 'string'
       ? {
           version: rawStaged['version'],
           sha256: typeof rawStaged['sha256'] === 'string' ? rawStaged['sha256'] : null,
@@ -262,7 +262,7 @@ export function createServerUpgrader(opts: ServerUpgraderOptions) {
         }
       : null
     const rawProg = raw['progress'] && typeof raw['progress'] === 'object' ? (raw['progress'] as Record<string, unknown>) : null
-    const progress: ServerSelfUpgradeProgress | null = rawProg && typeof rawProg['phase'] === 'string'
+    let progress: ServerSelfUpgradeProgress | null = rawProg && typeof rawProg['phase'] === 'string'
       ? {
           phase: rawProg['phase'],
           percent: Number(rawProg['percent']) || 0,
@@ -270,20 +270,46 @@ export function createServerUpgrader(opts: ServerUpgraderOptions) {
         }
       : null
     const rawErr = raw['error'] && typeof raw['error'] === 'object' ? (raw['error'] as Record<string, unknown>) : null
-    const error = rawErr && typeof rawErr['code'] === 'string'
+    let error = rawErr && typeof rawErr['code'] === 'string'
       ? {
           code: rawErr['code'],
           message: typeof rawErr['message'] === 'string' ? rawErr['message'] : rawErr['code'],
           ...(includeDiagnostics && typeof rawErr['detail'] === 'string' && rawErr['detail'] ? { detail: rawErr['detail'] } : {}),
         }
       : null
-    const lastResult = sanitizeLastResult(raw['lastResult'], includeDiagnostics)
+    let lastResult = sanitizeLastResult(raw['lastResult'], includeDiagnostics)
+    const targetVersion = typeof raw['targetVersion'] === 'string' ? raw['targetVersion'] : null
+
+    const curParsed = parseSemver(opts.currentVersion)
+    const targetSatisfied = Boolean(
+      curParsed && targetVersion && parseSemver(targetVersion) && compareSemver(curParsed.raw, targetVersion) >= 0,
+    )
+    const stagedSatisfied = Boolean(
+      curParsed && staged?.version && parseSemver(staged.version) && compareSemver(curParsed.raw, staged.version) >= 0,
+    )
+    if (phase === 'applying' && targetSatisfied) {
+      phase = 'done'
+      staged = null
+      error = null
+      progress = { phase: 'done', percent: 100, message: `Upgraded server to v${opts.currentVersion}` }
+      if (!lastResult || !lastResult.ok) {
+        lastResult = { ok: true, toVersion: opts.currentVersion }
+      }
+    } else if ((phase === 'staged' || phase === 'staging') && (stagedSatisfied || (!staged && targetSatisfied))) {
+      phase = 'idle'
+      staged = null
+      progress = null
+    } else if (phase === 'error' && targetSatisfied) {
+      phase = 'idle'
+      error = null
+      progress = null
+    }
 
     return {
       supported: true,
       phase,
       currentVersion: opts.currentVersion,
-      targetVersion: typeof raw['targetVersion'] === 'string' ? raw['targetVersion'] : null,
+      targetVersion,
       stagedVersion: staged?.version ?? null,
       staged,
       progress,

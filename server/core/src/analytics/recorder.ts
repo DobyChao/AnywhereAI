@@ -1876,7 +1876,7 @@ export class AnalyticsRecorder {
 
   // ── 7) Session lifecycle, Chief MCP tools & periodic reports ──────────────────────────────────────────────
   recordSessionLifecycle(input: {
-    eventType: 'session.opened' | 'session.forked' | 'session.stopped' | 'session.archived' | 'session.imported'
+    eventType: 'session.opened' | 'session.forked' | 'session.stopped' | 'session.archived' | 'session.deleted' | 'session.imported'
     actorKind: 'user' | 'chief' | 'system'
     sessionId: string
     deviceId?: string | null | undefined

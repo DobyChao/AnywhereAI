@@ -4,7 +4,7 @@
  * sends is ever interpreted as a command line.
  */
 import { randomUUID } from 'node:crypto'
-import { join, isAbsolute, dirname, basename, sep } from 'node:path'
+import { join, isAbsolute, basename, sep } from 'node:path'
 import { existsSync, mkdirSync, readdirSync, statSync, watch, type Dirent, type FSWatcher } from 'node:fs'
 import { z } from 'zod'
 import {
@@ -44,6 +44,12 @@ import { DigestLedger } from './digest.ts'
 import { scanClaudeSessions } from './discovery/claude.ts'
 import { scanCodexSessions } from './discovery/codex.ts'
 import {
+  classifyBackgroundPluginSession,
+  matchesExternalSessionQuery,
+  parseExternalSessionQuery,
+} from './discovery/external-filter.ts'
+import type { SkippedBackgroundPluginSession } from './discovery/types.ts'
+import {
   findClaudeTranscriptFile,
   findCodexRolloutFile,
   findNativeAcpTranscriptFile,
@@ -76,6 +82,17 @@ import { LocalSourceManager } from './sources/manager.ts'
 import { ensureSharedSkillsDir, resolveSharedSkillsDir } from './skills.ts'
 import { probeStdioMcpServer } from './mcp.ts'
 import { readLocalFileChunk, resolveDeviceFilePath, statLocalFile } from './file-access.ts'
+import {
+  WORKSPACE_DRIVES_ROOT,
+  canonicalWorkspacePathKey,
+  dedupeWorkspaceDirEntries,
+  listWindowsDrives,
+  normalizeWinDriveInput,
+  normalizeWinDriveLetter,
+  workspaceCrumbsFor,
+  workspaceParentFor,
+  type RawWorkspaceDirEntry,
+} from './workspace-browse.ts'
 
 export interface DiscoveryRoots {
   claude?: string
@@ -1663,7 +1680,9 @@ export class DeviceNode {
   /** Browse external sessions across all native stores + live adapter `listSessions` (on-demand for UI import modal). */
   async discoverExternalSessions(p: ParamsOf<'node.session.discover'>): Promise<ResultOf<'node.session.discover'>> {
     const d = this.o.discovery
+    const includeBackgroundPlugins = p.includeBackgroundPlugins === true
     const byKey = new Map<string, ResultOf<'node.session.discover'>['sessions'][number]>()
+    const hiddenBackgroundByKey = new Map<string, ResultOf<'node.session.discover'>['sessions'][number]>()
     const defaultCwd = normalizeImportedCwd(this.o.locations.workspace.path)
     const addItem = (item: ResultOf<'node.session.discover'>['sessions'][number]): void => {
       const normItemCwd = normalizeImportedCwd(item.cwd)
@@ -1672,6 +1691,30 @@ export class DeviceNode {
       if (p.agentId && normalizedItem.agentId !== p.agentId) return
       if (p.cwd && normalizedItem.cwd !== normalizeImportedCwd(p.cwd)) return
       const key = `${normalizedItem.agentId}\u0000${normalizedItem.engineRef}`
+      const bgMatch = normalizedItem.isBackgroundPlugin
+        ? { plugin: normalizedItem.backgroundPlugin ?? 'observer' }
+        : classifyBackgroundPluginSession({
+            engine: normalizedItem.engine,
+            cwd: normItemCwd ?? item.cwd,
+            title: normalizedItem.title,
+          })
+      if (bgMatch) {
+        normalizedItem.isBackgroundPlugin = true
+        normalizedItem.backgroundPlugin = bgMatch.plugin
+      }
+      if (!includeBackgroundPlugins && (normalizedItem.isBackgroundPlugin || hiddenBackgroundByKey.has(key))) {
+        byKey.delete(key)
+        const prevHidden = hiddenBackgroundByKey.get(key)
+        if (!prevHidden || (normalizedItem.lastAt ?? 0) >= (prevHidden.lastAt ?? 0)) {
+          hiddenBackgroundByKey.set(key, {
+            ...prevHidden,
+            ...normalizedItem,
+            isBackgroundPlugin: true,
+            backgroundPlugin: normalizedItem.backgroundPlugin ?? prevHidden?.backgroundPlugin ?? 'observer',
+          })
+        }
+        return
+      }
       const prev = byKey.get(key)
       const lineageSid = this.lineage.sessionFor(normalizedItem.engineRef)
       const lineageActive = lineageSid && this.recs.get(lineageSid)?.meta.state !== 'archived' ? lineageSid : undefined
@@ -1707,6 +1750,8 @@ export class DeviceNode {
       const mergedExternalState = rankState(normalizedItem.externalState) >= rankState(prev.externalState)
         ? (normalizedItem.externalState ?? prev.externalState)
         : prev.externalState
+      const mergedBgPlugin = normalizedItem.backgroundPlugin ?? prev.backgroundPlugin
+      const mergedIsBg = Boolean(normalizedItem.isBackgroundPlugin || prev.isBackgroundPlugin)
       byKey.set(key, {
         ...prev,
         ...normalizedItem,
@@ -1717,6 +1762,7 @@ export class DeviceNode {
         ...(mergedLastAt !== undefined ? { lastAt: mergedLastAt } : {}),
         ...(mergedExternalState !== undefined ? { externalState: mergedExternalState } : {}),
         ...(normalizedItem.workingMode !== undefined ? { workingMode: normalizedItem.workingMode } : prev.workingMode !== undefined ? { workingMode: prev.workingMode } : {}),
+        ...(mergedIsBg ? { isBackgroundPlugin: true, ...(mergedBgPlugin ? { backgroundPlugin: mergedBgPlugin } : {}) } : {}),
         ...(keepPrevSource ? { sourceStore: prev.sourceStore, ...(prev.sourceLabel ? { sourceLabel: prev.sourceLabel } : {}) } : {}),
         canImportHistory: Boolean(prev.canImportHistory || normalizedItem.canImportHistory),
         ...(linked ? { importedSessionId: linked } : {}),
@@ -1785,7 +1831,14 @@ export class DeviceNode {
       if (d?.claude) {
         const claudeAgentIds = agentsForEngine('claude').filter((aid) => !p.agentId || p.agentId === aid)
         if (claudeAgentIds.length > 0) {
-          const scanned = scanClaudeSessions({ root: d.claude, maxFiles: 1_000, includeSubagents: false })
+          const skippedBg: SkippedBackgroundPluginSession[] = []
+          const scanned = scanClaudeSessions({
+            root: d.claude,
+            maxFiles: 1_000,
+            includeSubagents: false,
+            includeBackgroundPlugins,
+            ...(!includeBackgroundPlugins ? { onSkippedBackgroundPlugin: (s) => { skippedBg.push(s) } } : {}),
+          })
           for (const claudeAgentId of claudeAgentIds) {
             for (const s of scanned) {
               if (s.isSubagent || s.parentEngineRef) continue
@@ -1799,6 +1852,24 @@ export class DeviceNode {
                 ...(s.lastAt !== undefined ? { lastAt: s.lastAt } : {}),
                 ...(s.externalState !== undefined ? { externalState: s.externalState } : {}),
                 ...(s.workingMode !== undefined ? { workingMode: s.workingMode } : {}),
+                ...(s.isBackgroundPlugin ? { isBackgroundPlugin: true } : {}),
+                ...(s.backgroundPlugin ? { backgroundPlugin: s.backgroundPlugin } : {}),
+                sourceStore: 'claude-code',
+                sourceLabel: 'Claude Code',
+                canImportHistory: true,
+              })
+            }
+            for (const s of skippedBg) {
+              addItem({
+                agentId: claudeAgentId,
+                engine: 'claude',
+                engineRef: s.engineRef,
+                title: s.title,
+                ...(s.cwd ? { cwd: s.cwd } : {}),
+                ...(s.createdAt !== undefined ? { createdAt: s.createdAt } : {}),
+                ...(s.lastAt !== undefined ? { lastAt: s.lastAt } : {}),
+                isBackgroundPlugin: true,
+                backgroundPlugin: s.backgroundPlugin,
                 sourceStore: 'claude-code',
                 sourceLabel: 'Claude Code',
                 canImportHistory: true,
@@ -1876,6 +1947,7 @@ export class DeviceNode {
     }
 
     let items = [...byKey.values()]
+    let hiddenItems = [...hiddenBackgroundByKey.values()]
     for (const item of items) {
       const devId = `dev:${item.agentId}:${item.engineRef}`
       if (!this.discoveredMetaCache.has(devId) || item.cwd || item.model) {
@@ -1900,18 +1972,17 @@ export class DeviceNode {
         })
       }
     }
-    if (p.query && p.query.trim()) {
-      const q = p.query.trim().toLowerCase()
-      items = items.filter((s) =>
-        s.title.toLowerCase().includes(q) ||
-        (s.cwd?.toLowerCase().includes(q) ?? false) ||
-        s.engineRef.toLowerCase().includes(q) ||
-        (s.sourceLabel?.toLowerCase().includes(q) ?? false) ||
-        s.agentId.toLowerCase().includes(q),
-      )
+    const parsedQuery = parseExternalSessionQuery(p.query)
+    if (parsedQuery.include.length > 0 || parsedQuery.exclude.length > 0) {
+      items = items.filter((s) => matchesExternalSessionQuery(s, parsedQuery))
+      hiddenItems = hiddenItems.filter((s) => matchesExternalSessionQuery(s, parsedQuery))
     }
     items.sort((a, b) => (b.lastAt ?? 0) - (a.lastAt ?? 0))
-    return { sessions: items.slice(0, p.limit), total: items.length }
+    return {
+      sessions: items.slice(0, p.limit),
+      total: items.length,
+      hiddenBackgroundCount: includeBackgroundPlugins ? 0 : hiddenItems.length,
+    }
   }
 
   /** Load full conversation history for an external session into deterministic, idempotent `SessionEventDraft`s. */
@@ -2635,16 +2706,20 @@ export class DeviceNode {
     if (candidate === '' || candidate.includes('\0')) {
       throw new ProtocolError('E_VALIDATION', 'an absolute working directory is required', { reason: 'invalid_working_dir', path: candidate } as never)
     }
-    const expanded = candidate === '~' || candidate.startsWith('~/') || candidate.startsWith('~\\') ? expandTilde(candidate, this.o.homeDir) : candidate
+    const isWin = process.platform === 'win32'
+    const normalizedInput = normalizeWinDriveInput(candidate, isWin)
+    const expanded = normalizedInput === '~' || normalizedInput.startsWith('~/') || normalizedInput.startsWith('~\\')
+      ? expandTilde(normalizedInput, this.o.homeDir)
+      : normalizedInput
     if (!isAbsolute(expanded)) {
       throw new ProtocolError('E_VALIDATION', 'an absolute working directory is required', { reason: 'invalid_working_dir', path: candidate } as never)
     }
-    let cwd = real(expanded)
+    let cwd = normalizeWinDriveLetter(real(expanded), isWin)
     // Self-heal if the device's own default workspace (`~/AnywhereAI Workspace`) was never created or was removed.
     if (!existsSync(cwd) && this.isDefaultWorkspaceCandidate(candidate)) {
       try {
         mkdirSync(cwd, { recursive: true })
-        cwd = real(expanded)
+        cwd = normalizeWinDriveLetter(real(expanded), isWin)
       } catch (err) {
         this.o.log?.('warn', 'could not recreate default workspace directory', {
           path: cwd,
@@ -2664,7 +2739,7 @@ export class DeviceNode {
   /**
    * The device account's home directory, canonical.
    */
-  private deviceHome(): string { return real(this.o.homeDir) }
+  private deviceHome(): string { return normalizeWinDriveLetter(real(this.o.homeDir), process.platform === 'win32') }
 
   /**
    * Validate one browsable device directory: absolute (or `~`/`~/...`), no `..` segment, and an existing directory.
@@ -2675,20 +2750,24 @@ export class DeviceNode {
     if (candidate === '' || candidate.includes('\0')) {
       throw new ProtocolError('E_VALIDATION', 'an absolute directory path is required', { reason: 'invalid_working_dir', path: candidate } as never)
     }
-    const expanded = candidate === '~' || candidate.startsWith('~/') || candidate.startsWith('~\\') ? expandTilde(candidate, this.o.homeDir) : candidate
+    const isWin = process.platform === 'win32'
+    const normalizedInput = normalizeWinDriveInput(candidate, isWin)
+    const expanded = normalizedInput === '~' || normalizedInput.startsWith('~/') || normalizedInput.startsWith('~\\')
+      ? expandTilde(normalizedInput, this.o.homeDir)
+      : normalizedInput
     if (!isAbsolute(expanded)) {
       throw new ProtocolError('E_VALIDATION', 'an absolute directory path is required', { reason: 'invalid_working_dir', path: candidate } as never)
     }
     // POSIX allows a backslash in a name, so `..` is only a segment where the platform actually separates.
-    const segments = process.platform === 'win32' ? expanded.split(/[\\/]+/) : expanded.split('/')
+    const segments = isWin ? expanded.split(/[\\/]+/) : expanded.split('/')
     if (segments.includes('..')) {
       throw new ProtocolError('E_VALIDATION', "a directory path must not contain '..'", { reason: 'invalid_working_dir', path: candidate } as never)
     }
-    let target = real(expanded)
+    let target = normalizeWinDriveLetter(real(expanded), isWin)
     if (!existsSync(target) && this.isDefaultWorkspaceCandidate(candidate)) {
       try {
         mkdirSync(target, { recursive: true })
-        target = real(expanded)
+        target = normalizeWinDriveLetter(real(expanded), isWin)
       } catch { /* fall through to statSync error below */ }
     }
     let st
@@ -2699,62 +2778,60 @@ export class DeviceNode {
 
   /**
    * The directories one level below `target`: a workspace is a directory, so files never participate. Dot
-   * directories are hidden unless asked for, symlinks are listed by the directory they actually open, and the
-   * level is name-sorted case-insensitively and bounded (protocol schema bound).
+   * directories are hidden unless asked for, symlinks are listed by the directory they actually open, duplicate
+   * canonical targets (such as Windows legacy NTFS junctions pointing to sibling real folders) are deduplicated
+   * preferring the real directory, and the level is name-sorted case-insensitively and bounded.
    */
   private listWorkspaceDirs(target: string, showHidden: boolean): Array<{ name: string; path: string; hidden?: true }> {
     let entries: Dirent[]
     try { entries = readdirSync(target, { withFileTypes: true }) } catch { throw new ProtocolError('E_FORBIDDEN', 'this directory is not readable') }
-    const dirs: Array<{ name: string; path: string; hidden?: true }> = []
+    const isWin = process.platform === 'win32'
+    const rawDirs: RawWorkspaceDirEntry[] = []
     for (const e of entries) {
       const hidden = e.name.startsWith('.')
       if (hidden && !showHidden) continue
       const path = join(target, e.name)
       // Never emit a row the protocol's field bounds would refuse.
       if (e.name.length > 500 || path.length > 4_096) continue
+      const isSymlink = e.isSymbolicLink()
       let isDir = e.isDirectory()
-      if (!isDir && e.isSymbolicLink()) { try { isDir = statSync(path).isDirectory() } catch { continue } } // broken/cyclic/unreadable link: not enterable
+      if (!isDir && isSymlink) { try { isDir = statSync(path).isDirectory() } catch { continue } } // broken/cyclic/unreadable link: not enterable
       if (!isDir) continue
       let resolved = path
-      if (e.isSymbolicLink()) {
+      if (isSymlink) {
         try { resolved = real(path) } catch { continue }
       }
+      resolved = normalizeWinDriveLetter(resolved, isWin)
       if (resolved.length > 4_096) continue
-      dirs.push({ name: e.name, path: resolved, ...(hidden ? { hidden: true as const } : {}) })
+      rawDirs.push({ name: e.name, path: resolved, ...(hidden ? { hidden: true as const } : {}), isSymlink })
     }
-    dirs.sort((a, b) => {
-      const al = a.name.toLowerCase(), bl = b.name.toLowerCase()
-      if (al !== bl) return al < bl ? -1 : 1
-      return a.name < b.name ? -1 : a.name > b.name ? 1 : 0 // stable, deterministic tie-break between cases
-    })
-    return dirs.slice(0, WORKSPACE_BROWSE_LIMIT)
+    return dedupeWorkspaceDirEntries(rawDirs, isWin, WORKSPACE_BROWSE_LIMIT)
   }
 
   /** Breadcrumb chain from the filesystem root down to `target`. */
   private workspaceCrumbs(target: string): Array<{ name: string; path: string }> {
-    const crumbs: Array<{ name: string; path: string }> = []
-    let at = target
-    for (;;) {
-      const name = basename(at)
-      crumbs.unshift({ name: name === '' ? at : name, path: at }) // a root has no basename: label it by its path
-      const up = dirname(at)
-      if (up === at) break
-      at = up
-    }
-    return crumbs.slice(-WORKSPACE_CRUMBS_LIMIT)
+    return workspaceCrumbsFor(target, process.platform === 'win32', WORKSPACE_CRUMBS_LIMIT)
   }
 
   /**
-   * The directory one level up, or absent only at a filesystem root (`/` or Windows drive root).
+   * The directory one level up: on Windows a drive/UNC root steps up to `WORKSPACE_DRIVES_ROOT`;
+   * on POSIX `/` has no parent (`undefined`).
    */
   private workspaceParent(target: string): string | undefined {
-    const up = dirname(target)
-    if (up === target) return undefined
-    return up
+    return workspaceParentFor(target, process.platform === 'win32')
   }
 
   private rememberWorkspace(cwd: string, permissionMode: 'read' | 'write' | 'full'): void {
-    this.workspace = { permissionMode, recentProjects: [cwd, ...this.workspace.recentProjects.filter(p => p !== cwd)].slice(0, 20) }
+    const isWin = process.platform === 'win32'
+    const canonicalCwd = normalizeWinDriveLetter(cwd, isWin)
+    const cwdKey = canonicalWorkspacePathKey(canonicalCwd, isWin)
+    this.workspace = {
+      permissionMode,
+      recentProjects: [
+        canonicalCwd,
+        ...this.workspace.recentProjects.filter((p) => canonicalWorkspacePathKey(p, isWin) !== cwdKey),
+      ].slice(0, 20),
+    }
     writeFileAtomic(this.workspaceFile, JSON.stringify(this.workspace))
     this.agentDecls = this.agentDecls.map(a => ({ ...a, defaultPermission: this.o.agents.find(x => x.id === a.id)?.defaultPermission ?? permissionMode }))
     this.revision++
@@ -3087,12 +3164,18 @@ export class DeviceNode {
   }
 
   // ── discovery ───────────────────────────────────────────────────────────────────────────────────────────────────
-  discover(opts: { maxFiles?: number; maxPerAgent?: number } = {}): DiscoveredSession[] {
+  discover(opts: { maxFiles?: number; maxPerAgent?: number; includeBackgroundPlugins?: boolean } = {}): DiscoveredSession[] {
     const d = this.o.discovery
     if (d === undefined) return []
     const out: DiscoveredSession[] = []
     const hasClaude = this.o.agents.some((a) => a.adapter.kind === 'claude' || a.id === 'claude' || a.id === 'claude-acp')
-    if (d.claude && hasClaude) out.push(...scanClaudeSessions({ root: d.claude, ...(opts.maxFiles !== undefined ? { maxFiles: opts.maxFiles } : {}) }))
+    if (d.claude && hasClaude) {
+      out.push(...scanClaudeSessions({
+        root: d.claude,
+        ...(opts.maxFiles !== undefined ? { maxFiles: opts.maxFiles } : {}),
+        ...(opts.includeBackgroundPlugins !== undefined ? { includeBackgroundPlugins: opts.includeBackgroundPlugins } : {}),
+      }))
+    }
     const hasCodex = this.o.agents.some((a) => a.adapter.kind === 'codex' || a.id === 'codex' || a.id === 'codex-acp')
     if (hasCodex) {
       const codexSeen = new Set<string>()
@@ -3133,7 +3216,7 @@ export class DeviceNode {
         if (found !== undefined) return match(found) ? found : undefined
       }
     }
-    return this.discover().find((s) => s.engineRef === engineRef && match(s))
+    return this.discover({ includeBackgroundPlugins: true }).find((s) => s.engineRef === engineRef && match(s))
   }
 
   /** engineRef → located transcript file for imported external sessions, so each sync pass skips the store walk. */
@@ -3335,7 +3418,7 @@ export class DeviceNode {
           }
         }
       }
-      const scanned = this.discoverImported([...activeRecByRef.values()]) ?? this.discover({ maxFiles: 500, maxPerAgent: 200 })
+      const scanned = this.discoverImported([...activeRecByRef.values()]) ?? this.discover({ maxFiles: 500, maxPerAgent: 200, includeBackgroundPlugins: true })
       for (const s of scanned) {
         for (const aid of this.resolveDiscoveredAgentIds(s.engine)) {
           if (!activeRecByRef.has(`${aid}\u0000${s.engineRef}`)) continue
@@ -4437,6 +4520,20 @@ export class DeviceNode {
      */
     L.handle('node.workspace.browse', (async (p: ParamsOf<'node.workspace.browse'>) => {
       if (this.o.remoteFs) return this.o.remoteFs.browse(p.path ?? this.o.locations.workspace.path, p.showHidden === true)
+      const isWin = process.platform === 'win32'
+      if (p.path === WORKSPACE_DRIVES_ROOT) {
+        if (!isWin) {
+          throw new ProtocolError('E_VALIDATION', 'an absolute directory path is required', { reason: 'invalid_working_dir', path: p.path } as never)
+        }
+        return {
+          path: WORKSPACE_DRIVES_ROOT,
+          kind: 'drives' as const,
+          drivesRoot: WORKSPACE_DRIVES_ROOT,
+          home: this.deviceHome(),
+          crumbs: [],
+          entries: await listWindowsDrives(),
+        }
+      }
       let target: string
       if (p.path === undefined) {
         this.ensureDefaultWorkspaceDir()
@@ -4451,6 +4548,7 @@ export class DeviceNode {
       const parent = this.workspaceParent(target)
       return {
         path: target,
+        ...(isWin ? { drivesRoot: WORKSPACE_DRIVES_ROOT } : {}),
         home: this.deviceHome(),
         ...(parent !== undefined ? { parent } : {}),
         crumbs: this.workspaceCrumbs(target),
@@ -5827,7 +5925,7 @@ export class DeviceNode {
       const agentId = id.slice(4, second)
       found = this.discoverRef(id.slice(second + 1), this.discoveryEngineOf(agentId, this.o.agents.find((a) => a.id === agentId)), (s) => this.metaOfDiscovered(s).id === id)
     } else {
-      found = this.discover().find((s) => this.metaOfDiscovered(s).id === id)
+      found = this.discover({ includeBackgroundPlugins: true }).find((s) => this.metaOfDiscovered(s).id === id)
     }
     if (found !== undefined) {
       const meta = this.metaOfDiscovered(found)

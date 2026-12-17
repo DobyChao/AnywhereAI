@@ -255,5 +255,11 @@ export class Fanout {
     this.stats.published++
   }
 
+  closeSession(sessionId: string, reason: string): void {
+    const set = this.bySession.get(sessionId)
+    if (!set) return
+    for (const ch of [...set]) ch.close(reason)
+  }
+
   closeAll(reason: string): void { for (const set of [...this.bySession.values()]) for (const ch of [...set]) ch.close(reason) }
 }

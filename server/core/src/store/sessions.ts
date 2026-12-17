@@ -803,6 +803,53 @@ export class SessionStore {
     return meta
   }
 
+  /**
+   * Permanently delete a session and its hub-stored timeline, digest, deliveries, queue, leases, and receipts.
+   * Never touches local device workspaces or external CLI disk files. Idempotent: returns `{ deleted: false }`
+   * if the session row is already absent.
+   */
+  async deleteSession(sessionId: string): Promise<{ deleted: boolean; row?: SessionRow }> {
+    return this.lanes.run(sessionId, () => this.db.tx(async (c) => {
+      const r = (await c.query<SessionRow>(`SELECT ${SESSION_COLS} FROM sessions WHERE id=$1 FOR UPDATE`, [sessionId])).rows[0]
+      if (!r) return { deleted: false }
+      this.bumpTimelineEpoch(sessionId)
+      // `agent_dispatch_receipts` has NO ACTION FKs to `sessions(id)` — clear before deleting the session row.
+      await c.query(`DELETE FROM agent_dispatch_receipts WHERE session_id=$1`, [sessionId])
+      await c.query(`UPDATE agent_dispatch_receipts SET from_session=NULL WHERE from_session=$1`, [sessionId])
+      // Non-FK auxiliary tables referencing `session_id`. (`message_ledger` is append-only by trigger and intentionally outlives sessions.)
+      await c.query(`DELETE FROM event_raw WHERE session_id=$1`, [sessionId])
+      await c.query(`DELETE FROM guide_receipts WHERE session_id=$1`, [sessionId])
+      await c.query(`DELETE FROM sse_replay_events WHERE session_id=$1`, [sessionId])
+      await c.query(`UPDATE projects SET bot_session_id=NULL WHERE bot_session_id=$1`, [sessionId])
+      await c.query(`UPDATE source_windows SET session_id=NULL WHERE session_id=$1`, [sessionId])
+      await c.query(`UPDATE reminders SET session_id=NULL WHERE session_id=$1`, [sessionId])
+      await c.query(`UPDATE acceptances SET session_id=NULL WHERE session_id=$1`, [sessionId])
+      await c.query(`UPDATE acceptances SET owner_session_id=NULL WHERE owner_session_id=$1`, [sessionId])
+      await c.query(
+        `UPDATE tasks
+            SET origin_session_id = CASE WHEN origin_session_id = $1 THEN NULL ELSE origin_session_id END,
+                session_ids = CASE
+                  WHEN session_ids ? $1 THEN COALESCE(
+                    (SELECT jsonb_agg(elem) FROM jsonb_array_elements(session_ids) AS elem WHERE elem #>> '{}' <> $1),
+                    '[]'::jsonb
+                  )
+                  ELSE session_ids
+                END
+          WHERE origin_session_id = $1 OR session_ids ? $1`,
+        [sessionId],
+      )
+      // Deleting the row cascades to session_events, leases, session_digest_head, session_digest_entry,
+      // deliveries, answer_ledger, report_worker_sessions, session_action_confirmations, human_lease_wait_queue,
+      // and sets NULL on sessions.parent_session_id, attachments.session_id, bots.primary_session_id, etc.
+      await c.query(`DELETE FROM sessions WHERE id=$1`, [sessionId])
+      this.textStreams.delete(sessionId)
+      this.turnTextStates.delete(sessionId)
+      this.lastQueueRevisions.delete(sessionId)
+      this.timelineEpochs.delete(sessionId)
+      return { deleted: true, row: r }
+    }))
+  }
+
   /** Drop the write lease mirror of a session (device released it) and clear `writes`. */
   async releaseWrites(sessionId: string, reason: string): Promise<SessionMeta> {
     const meta = await this.lanes.run(sessionId, () => this.db.tx(async (c) => {

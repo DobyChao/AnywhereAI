@@ -13,7 +13,16 @@ const STRIP_H = 38 // must match main.cjs / shell.css --strip-h
 // Cache fullscreen state in renderer memory to avoid synchronous IPC on every React render.
 let cachedFullscreen = null
 let inFlightDeepLink = null
-ipcRenderer.on('aa:fullscreen', (_e, on) => { cachedFullscreen = !!on })
+const fullscreenListeners = new Set()
+ipcRenderer.on('aa:fullscreen', (_e, on) => {
+  const next = !!on
+  const changed = cachedFullscreen !== next
+  cachedFullscreen = next
+  if (!changed) return
+  for (const cb of [...fullscreenListeners]) {
+    try { cb(next) } catch { /* ignore listener errors */ }
+  }
+})
 
 contextBridge.exposeInMainWorld('aaNative', {
   platform: process.platform,
@@ -21,7 +30,7 @@ contextBridge.exposeInMainWorld('aaNative', {
   // Window chrome: where the OS draws its window buttons, so the web top strip can pad around them.
   titleBar: {
     style: MAC ? 'hiddenInset' : 'overlay',
-    insetLeft: MAC ? 78 : 8,
+    insetLeft: MAC ? 80 : 8,
     insetRight: MAC ? 8 : 146,
     height: STRIP_H,
   },
@@ -29,7 +38,11 @@ contextBridge.exposeInMainWorld('aaNative', {
     if (cachedFullscreen === null) cachedFullscreen = !!ipcRenderer.sendSync('aa:is-fullscreen')
     return cachedFullscreen
   },
-  onFullscreen: (cb) => sub('aa:fullscreen', cb),
+  onFullscreen: (cb) => {
+    if (typeof cb !== 'function') return () => {}
+    fullscreenListeners.add(cb)
+    return () => { fullscreenListeners.delete(cb) }
+  },
   toggleMaximize: () => ipcRenderer.send('aa:toggle-maximize'),
   setTitleBarOverlay: (opts) => ipcRenderer.send('aa:titlebar-overlay', {
     color: String(opts?.color || '').slice(0, 32),

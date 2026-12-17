@@ -1203,3 +1203,167 @@ test("createAppUpdater audit hardening: startup artifact sweep, cancel->retry ra
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("createAppUpdater: optimized 30m periodic cadence, throttled focus/wake silent checks, and silent-error preservation", async () => {
+  // 1. Default scheduling constants match the responsive 30m / 15m / 3s policy
+  assert.equal(updater.CHECK_INTERVAL_MS, 30 * 60 * 1000);
+  assert.equal(updater.INITIAL_CHECK_DELAY_MS, 12_000);
+  assert.equal(updater.ACTIVITY_CHECK_COOLDOWN_MS, 15 * 60 * 1000);
+  assert.equal(updater.WAKE_CHECK_DELAY_MS, 3_000);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "aa-upd-sched-"));
+  try {
+    let now = 1_765_000_000_000;
+    let checkCalls = 0;
+    let failChecks = false;
+    let servedVersion = "0.1.6";
+
+    const upd = updater.createAppUpdater({
+      userDataDir: path.join(tmp, "ud"),
+      currentVersion: "0.1.6",
+      platform: "darwin",
+      arch: "arm64",
+      isPackaged: false,
+      env: { AA_UPDATE_FEED_URL: "https://updates.example.test/update-manifest.json" },
+      nowFn: () => now,
+      initialCheckDelayMs: 35,
+      checkIntervalMs: 60_000,
+      activityCheckCooldownMs: 15 * 60 * 1000,
+      wakeCheckDelayMs: 25,
+      fetchImpl: async () => {
+        checkCalls += 1;
+        if (failChecks) throw new Error("offline");
+        return new Response(
+          JSON.stringify({
+            schemaVersion: 1,
+            version: servedVersion,
+            tag: `v${servedVersion}`,
+            platforms: {},
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+
+    try {
+      // 2. While initial boot timer is still pending, window focus does NOT double-trigger an early check
+      upd.startAutoCheck();
+      const earlyFocus = upd.maybeCheckOnActivity({ reason: "focus" });
+      assert.equal(earlyFocus.scheduled, false);
+      assert.equal(earlyFocus.reason, "initial_pending");
+
+      // Wait for initial check to finish updating state
+      const d1 = Date.now() + 1_000;
+      while ((checkCalls < 1 || upd.getState().checkedAt === null) && Date.now() < d1) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      assert.equal(checkCalls, 1);
+
+      // 3. Focus within 15m cooldown MUST be throttled (zero extra network requests!)
+      now += 5 * 60 * 1000;
+      const cooledFocus = upd.maybeCheckOnActivity({ reason: "focus" });
+      assert.equal(cooledFocus.scheduled, false);
+      assert.equal(cooledFocus.reason, "cooldown");
+      assert.equal(checkCalls, 1);
+
+      // 4. After 15m cooldown expires, focus triggers an immediate silent check and detects newly published release
+      servedVersion = "0.1.7";
+      now += 11 * 60 * 1000; // total 16m elapsed
+      const freshFocus = upd.maybeCheckOnActivity({ reason: "focus" });
+      assert.equal(freshFocus.scheduled, true);
+      assert.equal(freshFocus.delayed, false);
+      const d2 = Date.now() + 1_000;
+      while ((checkCalls < 2 || upd.getState().latestVersion !== "0.1.7") && Date.now() < d2) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      assert.equal(checkCalls, 2);
+      assert.equal(upd.getState().phase, "available");
+      assert.equal(upd.getState().latestVersion, "0.1.7");
+
+      // 5. After another 15m, back-to-back OS wake events coalesce into ONE delayed check,
+      //    and a transient offline error during silent check MUST preserve phase='available' (not flash error!)
+      failChecks = true;
+      now += 16 * 60 * 1000;
+      const w1 = upd.maybeCheckOnActivity({ reason: "wake" });
+      const w2 = upd.maybeCheckOnActivity({ reason: "wake" });
+      assert.equal(w1.scheduled, true);
+      assert.equal(w1.delayed, true);
+      assert.equal(w2.scheduled, true);
+      assert.equal(w2.delayed, true);
+      await new Promise((r) => setTimeout(r, 70));
+      assert.equal(checkCalls, 3, "coalesced wake burst must trigger exactly one check");
+      assert.equal(upd.getState().phase, "available", "silent offline check must not clobber available/downloaded phase into error");
+      assert.equal(upd.getState().error, null);
+
+      // Failed check attempt still honors cooldown so rapid focus switches while offline do not hammer network
+      now += 2 * 60 * 1000;
+      const offlineFocus = upd.maybeCheckOnActivity({ reason: "focus" });
+      assert.equal(offlineFocus.scheduled, false);
+      assert.equal(offlineFocus.reason, "cooldown");
+    } finally {
+      upd.shutdown();
+    }
+
+    // 6. Periodic timer skips redundant checks shortly after a recent check and fires once cooldown elapses
+    {
+      let pNow = 1_765_500_000_000;
+      let pCalls = 0;
+      const pUpd = updater.createAppUpdater({
+        userDataDir: path.join(tmp, "ud-periodic"),
+        currentVersion: "0.1.6",
+        platform: "darwin",
+        arch: "arm64",
+        isPackaged: false,
+        env: { AA_UPDATE_FEED_URL: "https://updates.example.test/update-manifest.json" },
+        nowFn: () => pNow,
+        initialCheckDelayMs: 10,
+        checkIntervalMs: 40,
+        activityCheckCooldownMs: 10_000,
+        fetchImpl: async () => {
+          pCalls += 1;
+          return new Response(
+            JSON.stringify({ schemaVersion: 1, version: "0.1.6", tag: "v0.1.6", platforms: {} }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        },
+      });
+      try {
+        pUpd.startAutoCheck();
+        const dl = Date.now() + 1_000;
+        while ((pCalls < 1 || pUpd.getState().checkedAt === null) && Date.now() < dl) {
+          await new Promise((r) => setTimeout(r, 10));
+        }
+        assert.equal(pCalls, 1);
+        // Without advancing virtual clock (`pNow`), periodic ticks must skip because elapsed=0 < minPeriodicGap
+        await new Promise((r) => setTimeout(r, 95));
+        assert.equal(pCalls, 1, "periodic timer must not re-fire immediately after a recent check");
+        // Advance clock past periodic gap -> next periodic tick runs check
+        pNow += 1_000;
+        const dl2 = Date.now() + 1_000;
+        while (pCalls < 2 && Date.now() < dl2) {
+          await new Promise((r) => setTimeout(r, 10));
+        }
+        assert.ok(pCalls >= 2, "periodic timer must run once sufficient time has elapsed");
+      } finally {
+        pUpd.shutdown();
+      }
+    }
+
+    // 7. AA_DISABLE_AUTO_UPDATE_CHECK=1 disables activity checks cleanly
+    const disabledUpd = updater.createAppUpdater({
+      userDataDir: path.join(tmp, "ud-dis"),
+      currentVersion: "0.1.6",
+      env: { AA_DISABLE_AUTO_UPDATE_CHECK: "1" },
+    });
+    assert.deepEqual(disabledUpd.maybeCheckOnActivity({ reason: "focus" }), { scheduled: false, reason: "disabled" });
+    disabledUpd.shutdown();
+
+    // 7. main.cjs wires window focus/restore and OS powerMonitor wake into appUpdater.maybeCheckOnActivity
+    const mainSrc = fs.readFileSync(path.join(REPO_ROOT, "desktop", "src", "main.cjs"), "utf8");
+    assert.match(mainSrc, /win\.on\('focus'[\s\S]*?maybeCheckOnActivity\?\.\(\{\s*reason:\s*'focus'\s*\}\)/);
+    assert.match(mainSrc, /win\.on\('restore'[\s\S]*?maybeCheckOnActivity\?\.\(\{\s*reason:\s*'focus'\s*\}\)/);
+    assert.match(mainSrc, /dispatchSystemWake[\s\S]*?maybeCheckOnActivity\?\.\(\{\s*reason:\s*'wake'\s*\}\)/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

@@ -10,8 +10,9 @@
  */
 import { useEffect, useSyncExternalStore } from 'react'
 import { getAppVersion, subscribeAppVersion } from '../../lib/appVersion'
-import { kind, nativePlatform, onNativeAppState, openExternal } from '../../lib/native'
+import { kind, nativePlatform, onNativeAppState, onSystemResume, openExternal } from '../../lib/native'
 import { getHub, hubClient, onHubChange } from '../../lib/api'
+import { clientStream, type ClientStreamState } from '../../lib/api/clientStream'
 import {
   DEFAULT_GH_API_URL,
   DEFAULT_MANIFEST_URL,
@@ -22,12 +23,16 @@ import {
   evaluateReminderCadence,
   isNeedsAuthServerErrorCode,
   isNewerVersion,
+  isRemoteServerOutdated,
   isSafeHttpsUrl,
+  isSelfUpgradeApplyingActive,
+  isSelfUpgradeDoneForTarget,
   isServerUpgradeBusy,
   makeIdleServerAutoState,
   nextSnoozePrefs,
   normalizeClientRelease,
   parseSemver,
+  reconcileServerSelfUpgrade,
   resolveClientAutoSshCandidate,
   shouldOfferLinkedServerUpgrade,
   type JustUpdatedNotice,
@@ -84,9 +89,19 @@ function getAndroidUpdaterPlugin(): AndroidUpdaterPluginBridge | null {
 const REMINDER_STORAGE_KEY = 'aa.update.reminder.v1'
 const PENDING_SERVER_SYNC_KEY = 'aa.update.pendingServerSync.v1'
 const PENDING_SERVER_SYNC_TTL_MS = 5 * 60 * 1000 // 5 minutes
-const MOBILE_INITIAL_DELAY_MS = 8_000
-const MOBILE_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000 // 6h
-const RESUME_MIN_GAP_MS = 30 * 60 * 1000 // 30m
+export const MOBILE_INITIAL_DELAY_MS = 8_000
+export const MOBILE_CHECK_INTERVAL_MS = 30 * 60 * 1000 // 30m (backed by Hub's 10m manifest proxy cache)
+export const RESUME_MIN_GAP_MS = 15 * 60 * 1000 // 15m foreground/resume cooldown
+const LIVE_SERVER_VERSION_TIMEOUT_MS = 5_000
+const LIVE_SERVER_HEALTHZ_TIMEOUT_MS = 3_500
+const SERVER_POLL_INTERVAL_MS = 2_000
+const SERVER_POLL_TIMEOUT_MS = 180_000
+const SERVER_STAGING_RECHECK_MS = 6_000
+const SERVER_STAGING_MAX_RECHECKS = 12
+const SERVER_IDLE_BAIL_POLLS = 5
+const SERVER_IDLE_BAIL_MIN_ELAPSED_MS = 10_000
+const SERVER_RECONNECT_REFRESH_THROTTLE_MS = 2_000
+const SERVER_FOCUS_REFRESH_THROTTLE_MS = 60_000
 
 function writePendingServerSync(notice: JustUpdatedNotice): void {
   if (typeof window === 'undefined') return
@@ -218,22 +233,92 @@ let pendingRestartIncludeServer = true
 let pendingRestartAfterSshServer = false
 let postRestartSync: PostRestartServerSyncState | null = null
 let postRestartWatcherActive = false
+let lastPostRestartNoticeKey: string | null = null
 let serverSelfPollSeq = 0
+let serverSelfPollActive = false
+let serverStagingRecheckTimer: number | null = null
+let serverStagingRecheckCount = 0
+let lastServerRefreshAt = 0
+let lastAppliedLiveSeq = 0
+let liveFetchSeqCounter = 0
 let lastAutoStageKey: string | null = null
 let initialized = false
 let waitForIdle = false
 let bannerDismissedThisSession = false
 let lastMobileCheckAt = 0
+let lastMobileCheckAttemptAt = 0
 let mobileCheckInFlight: Promise<UpdaterState> | null = null
 let serverAutoInFlight: Promise<ServerAutoUpgradeOutcome> | null = null
 let serverAutoRunSeq = 0
 let serverRefreshSeq = 0
+let serverRefreshInFlightCount = 0
 let lastServerDoneToastKey: string | null = null
 let lastJustUpdatedToastKey: string | null = null
 let dismissedSelfErrorAt: number | null = null
 let androidDownloadInFlight = false
 let androidDownloadSeq = 0
 const listeners = new Set<() => void>()
+const watcherWakeups = new Set<() => void>()
+
+export function wakeServerWatchers(): void {
+  for (const wake of [...watcherWakeups]) {
+    try { wake() } catch { /* ignore */ }
+  }
+}
+
+function waitInterruptible(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    let done = false
+    const finish = () => {
+      if (done) return
+      done = true
+      watcherWakeups.delete(finish)
+      window.clearTimeout(timer)
+      resolve()
+    }
+    const timer = window.setTimeout(finish, ms)
+    watcherWakeups.add(finish)
+  })
+}
+
+function clearStagingRecheck(): void {
+  if (serverStagingRecheckTimer !== null && typeof window !== 'undefined') {
+    window.clearTimeout(serverStagingRecheckTimer)
+  }
+  serverStagingRecheckTimer = null
+  serverStagingRecheckCount = 0
+}
+
+function scheduleStagingRecheckIfNeeded(summary: RemoteServerUpdateSummary): void {
+  if (typeof window === 'undefined') return
+  const target = summary.selfUpgrade?.targetVersion || summary.latestVersion || state.serverManifest?.version || state.latestVersion
+  const isActivelyStaging = Boolean(
+    summary.mode === 'remote'
+    && summary.connected
+    && summary.selfUpgrade?.supported
+    && summary.selfUpgrade.phase === 'staging'
+    && !isSelfUpgradeDoneForTarget(summary.currentVersion, summary.selfUpgrade, target),
+  )
+  if (!isActivelyStaging) {
+    clearStagingRecheck()
+    return
+  }
+  if (serverStagingRecheckTimer !== null || serverStagingRecheckCount >= SERVER_STAGING_MAX_RECHECKS) return
+  serverStagingRecheckTimer = window.setTimeout(() => {
+    serverStagingRecheckTimer = null
+    serverStagingRecheckCount += 1
+    void refreshServerUpdateInfo()
+  }, SERVER_STAGING_RECHECK_MS)
+}
+
+function ensureApplyingWatcherIfNeeded(summary: RemoteServerUpdateSummary): void {
+  if (typeof window === 'undefined') return
+  if (postRestartWatcherActive || serverSelfPollActive) return
+  const target = summary.selfUpgrade?.targetVersion || summary.latestVersion || state.serverManifest?.version || state.latestVersion || null
+  if (isSelfUpgradeApplyingActive(summary, target)) {
+    void pollServerSelfUpgradeUntilSettled(target)
+  }
+}
 
 function emit() {
   for (const fn of listeners) {
@@ -283,6 +368,9 @@ function setState(next: UpdaterState) {
   }
 
   emit()
+  if (typeof window !== 'undefined' && next.justUpdated?.serverUpgrade?.triggered) {
+    startPostRestartServerWatcher(next.justUpdated)
+  }
   if (
     typeof window !== 'undefined'
     && (next.latestVersion !== prevVer || (next.serverManifest?.version ?? null) !== prevServerVer)
@@ -301,16 +389,26 @@ function setServerAutoState(nextAuto: ServerAutoUpgradeState) {
   emit()
 }
 
-async function fetchLiveServerInfo(): Promise<{ version: string | null; selfUpgrade: ServerSelfUpgradeInfo | null }> {
+async function fetchLiveServerInfo(
+  opts?: { timeoutMs?: number },
+): Promise<{ version: string | null; selfUpgrade: ServerSelfUpgradeInfo | null }> {
   if (!getHub()?.url) return { version: null, selfUpgrade: null }
+  const versionTimeoutMs = opts?.timeoutMs ?? LIVE_SERVER_VERSION_TIMEOUT_MS
+  const healthTimeoutMs = Math.min(versionTimeoutMs, LIVE_SERVER_HEALTHZ_TIMEOUT_MS)
   try {
-    const res = await hubClient.get<{ version?: string; selfUpgrade?: ServerSelfUpgradeInfo | null }>('/api/v1/server/version', { retries: 0 })
+    const res = await hubClient.get<{ version?: string; selfUpgrade?: ServerSelfUpgradeInfo | null }>(
+      '/api/v1/server/version',
+      { retries: 0, timeoutMs: versionTimeoutMs },
+    )
     const ver = typeof res?.version === 'string' && parseSemver(res.version.trim()) ? res.version.trim() : null
     const selfUpgrade = res?.selfUpgrade && typeof res.selfUpgrade === 'object' ? res.selfUpgrade : null
     if (ver || selfUpgrade) return { version: ver, selfUpgrade }
   } catch { /* fallback to /api/v1/healthz below */ }
   try {
-    const res = await hubClient.get<{ version?: string }>('/api/v1/healthz', { retries: 0 })
+    const res = await hubClient.get<{ version?: string }>(
+      '/api/v1/healthz',
+      { retries: 0, timeoutMs: healthTimeoutMs, auth: false },
+    )
     const ver = typeof res?.version === 'string' && parseSemver(res.version.trim()) ? res.version.trim() : null
     return { version: ver, selfUpgrade: null }
   } catch { /* ignore */ }
@@ -346,8 +444,16 @@ function maybeNudgeServerBackgroundStage(summary: RemoteServerUpdateSummary) {
     .then((res) => {
       if (serverSummary.serverUrl !== expectedServerUrl) return
       if (res?.status && typeof res.status === 'object') {
-        serverSummary = { ...serverSummary, selfUpgrade: res.status }
+        const reconciled = reconcileServerSelfUpgrade(
+          serverSummary.currentVersion,
+          res.status,
+          serverSummary.selfUpgrade,
+          false,
+          serverSummary.latestVersion || state.serverManifest?.version || state.latestVersion,
+        )
+        serverSummary = { ...serverSummary, selfUpgrade: reconciled }
         emit()
+        scheduleStagingRecheckIfNeeded(serverSummary)
       }
     })
     .catch(() => { /* best-effort background pre-stage */ })
@@ -356,97 +462,233 @@ function maybeNudgeServerBackgroundStage(summary: RemoteServerUpdateSummary) {
 export async function refreshServerUpdateInfo(): Promise<RemoteServerUpdateSummary> {
   if (typeof window === 'undefined') return serverSummary
   const seq = ++serverRefreshSeq
+  serverRefreshInFlightCount += 1
+  const startedAt = Date.now()
+  let liveSeq = ++liveFetchSeqCounter
   const bridge = window.aaUpdater
-  const [ctxRes, liveInfo] = await Promise.all([
-    bridge?.getServerContext
-      ? bridge.getServerContext().catch(() => null)
-      : Promise.resolve(null),
-    fetchLiveServerInfo().catch(() => ({ version: null, selfUpgrade: null })),
-  ])
-  if (seq !== serverRefreshSeq) return serverSummary
+  try {
+    const [ctxRes, initialLiveInfo] = await Promise.all([
+      bridge?.getServerContext
+        ? bridge.getServerContext().catch(() => null)
+        : Promise.resolve(null),
+      fetchLiveServerInfo().catch(() => ({ version: null, selfUpgrade: null })),
+    ])
+    if (seq !== serverRefreshSeq) return serverSummary
 
-  const ctx = ctxRes && ctxRes.ok ? ctxRes.value : null
-  const hubUrl = getHub()?.url ?? null
-  const mode = ctx ? ctx.mode : (hubUrl ? 'remote' : serverSummary.mode)
-  const connected = ctx ? Boolean(ctx.connected || hubUrl) : Boolean(hubUrl)
-  const nextServerUrl = mode === 'remote' ? (ctx?.serverUrl ?? hubUrl ?? null) : (ctx?.serverUrl ?? hubUrl ?? null)
-  const serverChanged = Boolean(serverSummary.serverUrl && nextServerUrl && serverSummary.serverUrl !== nextServerUrl)
-  const shouldResetAuto = serverChanged || !connected || mode !== 'remote'
+    const ctx = ctxRes && ctxRes.ok ? ctxRes.value : null
+    const hubUrl = getHub()?.url ?? null
+    const mode = ctx ? ctx.mode : (hubUrl ? 'remote' : serverSummary.mode)
+    const connected = ctx ? Boolean(ctx.connected || hubUrl) : Boolean(hubUrl)
 
-  const fallbackCand = ctx && mode === 'remote' && connected
-    ? resolveClientAutoSshCandidate(ctx)
-    : null
-  const canAutoSsh = typeof ctx?.canAutoSsh === 'boolean'
-    ? ctx.canAutoSsh
-    : Boolean(fallbackCand?.ready)
-  const autoSshLabel = ctx?.autoSshLabel !== undefined
-    ? ctx.autoSshLabel
-    : (fallbackCand?.label ?? null)
-  const autoSshReason = ctx?.autoSshReason !== undefined
-    ? ctx.autoSshReason
-    : (fallbackCand && !fallbackCand.ready ? fallbackCand.reason : null)
-
-  const latestVersion =
-    ctx?.latestServerRelease?.version
-    ?? ctx?.latestVersion
-    ?? state.serverManifest?.version
-    ?? state.latestVersion
-    ?? null
-
-  let nextAutoState: ServerAutoUpgradeState
-  if (shouldResetAuto) {
-    nextAutoState = makeIdleServerAutoState()
-    pendingHotReloadAfterServer = false
-    pendingRestartAfterSshServer = false
-    if (bridge?.resetServerAutoState && !isServerUpgradeBusy(serverSummary.autoState)) {
-      void bridge.resetServerAutoState().catch(() => undefined)
-    }
-  } else if (ctx?.autoState) {
-    // Anti-clobber guard: never overwrite fresher live state or an in-flight auto-upgrade with an older snapshot
-    const curAuto = serverSummary.autoState
-    const curBusy = Boolean(serverAutoInFlight || isServerUpgradeBusy(curAuto))
-    const ctxStaleIdle = curBusy && ctx.autoState.phase === 'idle'
-    const ctxOlder = (ctx.autoState.updatedAt ?? 0) < (curAuto.updatedAt ?? 0) && !isServerUpgradeBusy(ctx.autoState)
-    if (ctxStaleIdle || ctxOlder) {
-      nextAutoState = curAuto
-    } else if (
-      ctx.autoState.phase === 'done'
-      && latestVersion
-      && ctx.autoState.toVersion
-      && isNewerVersion(latestVersion, ctx.autoState.toVersion)
-    ) {
-      nextAutoState = makeIdleServerAutoState()
-      void bridge?.resetServerAutoState?.().catch(() => undefined)
-    } else {
-      nextAutoState = ctx.autoState
-    }
-  } else {
-    nextAutoState = serverSummary.autoState
+    // If cold-boot `getServerContext()` took >=1s (e.g. awaiting adapter restore) while the initial probe
+    // hit a restarting server and returned empty, re-probe once immediately so we never commit stale nulls.
+    let liveInfo = initialLiveInfo
     if (
-      nextAutoState.phase === 'done'
-      && latestVersion
-      && nextAutoState.toVersion
-      && isNewerVersion(latestVersion, nextAutoState.toVersion)
+      mode === 'remote'
+      && connected
+      && !liveInfo.version
+      && !liveInfo.selfUpgrade
+      && Date.now() - startedAt >= 1_000
     ) {
-      nextAutoState = makeIdleServerAutoState()
+      liveSeq = ++liveFetchSeqCounter
+      liveInfo = await fetchLiveServerInfo().catch(() => ({ version: null, selfUpgrade: null }))
+      if (seq !== serverRefreshSeq) return serverSummary
     }
+
+    const nextServerUrl = mode === 'remote' ? (ctx?.serverUrl ?? hubUrl ?? null) : (ctx?.serverUrl ?? hubUrl ?? null)
+    const serverChanged = Boolean(serverSummary.serverUrl && nextServerUrl && serverSummary.serverUrl !== nextServerUrl)
+    const shouldResetAuto = serverChanged || !connected || mode !== 'remote'
+
+    const fallbackCand = ctx && mode === 'remote' && connected
+      ? resolveClientAutoSshCandidate(ctx)
+      : null
+    const canAutoSsh = typeof ctx?.canAutoSsh === 'boolean'
+      ? ctx.canAutoSsh
+      : Boolean(fallbackCand?.ready)
+    const autoSshLabel = ctx?.autoSshLabel !== undefined
+      ? ctx.autoSshLabel
+      : (fallbackCand?.label ?? null)
+    const autoSshReason = ctx?.autoSshReason !== undefined
+      ? ctx.autoSshReason
+      : (fallbackCand && !fallbackCand.ready ? fallbackCand.reason : null)
+
+    const latestVersion =
+      ctx?.latestServerRelease?.version
+      ?? ctx?.latestVersion
+      ?? state.serverManifest?.version
+      ?? state.latestVersion
+      ?? null
+
+    const useFetchedLive = liveSeq > lastAppliedLiveSeq && Boolean(liveInfo.version || liveInfo.selfUpgrade)
+    if (useFetchedLive) {
+      lastAppliedLiveSeq = liveSeq
+    }
+    const effectiveLiveVer = useFetchedLive ? liveInfo.version : null
+    const effectiveLiveSu = useFetchedLive ? liveInfo.selfUpgrade : null
+    const nextCurrentVersion = effectiveLiveVer ?? (shouldResetAuto ? null : serverSummary.currentVersion)
+    const nextSelfUpgrade = mode === 'remote' && connected
+      ? reconcileServerSelfUpgrade(
+          nextCurrentVersion,
+          effectiveLiveSu,
+          shouldResetAuto ? null : serverSummary.selfUpgrade,
+          shouldResetAuto,
+          latestVersion,
+        )
+      : null
+
+    let nextAutoState: ServerAutoUpgradeState
+    if (shouldResetAuto) {
+      nextAutoState = makeIdleServerAutoState()
+      pendingHotReloadAfterServer = false
+      pendingRestartAfterSshServer = false
+      serverSelfPollSeq += 1
+      serverSelfPollActive = false
+      clearStagingRecheck()
+      if (bridge?.resetServerAutoState && !isServerUpgradeBusy(serverSummary.autoState)) {
+        void bridge.resetServerAutoState().catch(() => undefined)
+      }
+    } else if (ctx?.autoState) {
+      // Anti-clobber guard: never overwrite fresher live state or an in-flight auto-upgrade with an older snapshot
+      const curAuto = serverSummary.autoState
+      const curBusy = Boolean(serverAutoInFlight || isServerUpgradeBusy(curAuto))
+      const ctxStaleIdle = curBusy && ctx.autoState.phase === 'idle'
+      const ctxOlder = (ctx.autoState.updatedAt ?? 0) < (curAuto.updatedAt ?? 0) && !isServerUpgradeBusy(ctx.autoState)
+      if (ctxStaleIdle || ctxOlder) {
+        nextAutoState = curAuto
+      } else if (
+        ctx.autoState.phase === 'done'
+        && latestVersion
+        && ctx.autoState.toVersion
+        && isNewerVersion(latestVersion, ctx.autoState.toVersion)
+      ) {
+        nextAutoState = makeIdleServerAutoState()
+        void bridge?.resetServerAutoState?.().catch(() => undefined)
+      } else {
+        nextAutoState = ctx.autoState
+      }
+    } else {
+      nextAutoState = serverSummary.autoState
+      if (
+        nextAutoState.phase === 'done'
+        && latestVersion
+        && nextAutoState.toVersion
+        && isNewerVersion(latestVersion, nextAutoState.toVersion)
+      ) {
+        nextAutoState = makeIdleServerAutoState()
+      }
+    }
+
+    // If the live server already reached or surpassed the target version, clear any stale non-busy error/action state.
+    if (
+      !shouldResetAuto
+      && !isServerUpgradeBusy(nextAutoState)
+      && (nextAutoState.phase === 'error' || nextAutoState.phase === 'needs_force' || nextAutoState.phase === 'needs_auth')
+      && nextCurrentVersion
+      && parseSemver(nextCurrentVersion)
+    ) {
+      const autoTarget = nextAutoState.toVersion || latestVersion
+      if (autoTarget && parseSemver(autoTarget) && compareSemver(nextCurrentVersion, autoTarget) >= 0) {
+        nextAutoState = makeIdleServerAutoState()
+        void bridge?.resetServerAutoState?.().catch(() => undefined)
+      }
+    }
+
+    const next: RemoteServerUpdateSummary = {
+      mode,
+      connected,
+      serverUrl: nextServerUrl,
+      currentVersion: nextCurrentVersion,
+      latestVersion,
+      canAutoSsh: mode === 'remote' && connected ? canAutoSsh : false,
+      autoSshLabel: mode === 'remote' && connected ? autoSshLabel : null,
+      autoSshReason: mode === 'remote' && connected ? autoSshReason : null,
+      selfUpgrade: nextSelfUpgrade,
+      autoState: nextAutoState,
+    }
+    lastServerRefreshAt = Date.now()
+    setServerSummary(next)
+    maybeNudgeServerBackgroundStage(next)
+    scheduleStagingRecheckIfNeeded(next)
+    ensureApplyingWatcherIfNeeded(next)
+    return next
+  } finally {
+    serverRefreshInFlightCount = Math.max(0, serverRefreshInFlightCount - 1)
+  }
+}
+
+function bindServerReconnectAndActivityListeners() {
+  if (typeof window === 'undefined') return
+  let prevStreamState: ClientStreamState | null = null
+  let lastReconnectRefreshAt = 0
+
+  const triggerReconnectRefresh = (urgent = false) => {
+    wakeServerWatchers()
+    if (!getHub()?.url) return
+    const now = Date.now()
+    const needsImmediate =
+      urgent
+      || postRestartWatcherActive
+      || serverSelfPollActive
+      || serverSummary.currentVersion === null
+      || serverSummary.selfUpgrade?.phase === 'applying'
+      || serverSummary.selfUpgrade?.phase === 'staging'
+      || isRemoteServerOutdated(serverSummary, state.serverManifest?.version || state.latestVersion)
+    const minGap = needsImmediate ? SERVER_RECONNECT_REFRESH_THROTTLE_MS : SERVER_FOCUS_REFRESH_THROTTLE_MS
+    if (now - lastReconnectRefreshAt < minGap && now - lastServerRefreshAt < minGap) return
+    lastReconnectRefreshAt = now
+    void refreshServerUpdateInfo()
   }
 
-  const next: RemoteServerUpdateSummary = {
-    mode,
-    connected,
-    serverUrl: nextServerUrl,
-    currentVersion: liveInfo.version ?? (shouldResetAuto ? null : serverSummary.currentVersion),
-    latestVersion,
-    canAutoSsh: mode === 'remote' && connected ? canAutoSsh : false,
-    autoSshLabel: mode === 'remote' && connected ? autoSshLabel : null,
-    autoSshReason: mode === 'remote' && connected ? autoSshReason : null,
-    selfUpgrade: mode === 'remote' && connected ? (liveInfo.selfUpgrade ?? (shouldResetAuto ? null : serverSummary.selfUpgrade ?? null)) : null,
-    autoState: nextAutoState,
+  try {
+    const cs = clientStream()
+    prevStreamState = cs.state
+    cs.onState((nextState) => {
+      const wasNotLive = prevStreamState !== null && prevStreamState !== 'live'
+      prevStreamState = nextState
+      if (nextState === 'live' && wasNotLive) {
+        // SSE mux just reconnected after server restart or network drop -> converge server version immediately.
+        triggerReconnectRefresh(true)
+      }
+    })
+  } catch { /* ignore in isolated test runtimes */ }
+
+  hubClient.onReachable(() => {
+    wakeServerWatchers()
+    if (serverRefreshInFlightCount > 0) return
+    if (
+      postRestartWatcherActive
+      || serverSelfPollActive
+      || serverSummary.currentVersion === null
+      || serverSummary.selfUpgrade?.phase === 'applying'
+    ) {
+      triggerReconnectRefresh(true)
+    }
+  })
+
+  window.addEventListener('online', () => {
+    triggerReconnectRefresh(true)
+  })
+
+  onSystemResume(() => {
+    triggerReconnectRefresh(true)
+  })
+
+  const onForegroundReturn = () => {
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+    triggerReconnectRefresh(false)
+    if (!window.aaUpdater) {
+      const lastAt = Math.max(lastMobileCheckAttemptAt, lastMobileCheckAt)
+      if (Date.now() - lastAt >= RESUME_MIN_GAP_MS) {
+        void checkForUpdates({ silent: true })
+      }
+    }
   }
-  setServerSummary(next)
-  maybeNudgeServerBackgroundStage(next)
-  return next
+  window.addEventListener('focus', onForegroundReturn)
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', onForegroundReturn)
+  }
+
+  return triggerReconnectRefresh
 }
 
 function initOnce() {
@@ -510,8 +752,10 @@ function initOnce() {
       }
     })
     onHubChange(() => {
+      wakeServerWatchers()
       void refreshServerUpdateInfo()
     })
+    bindServerReconnectAndActivityListeners()
     void refreshServerUpdateInfo()
     return
   }
@@ -554,8 +798,10 @@ function initOnce() {
   }
 
   onHubChange(() => {
+    wakeServerWatchers()
     void refreshServerUpdateInfo()
   })
+  const triggerReconnectRefresh = bindServerReconnectAndActivityListeners()
   void refreshServerUpdateInfo()
 
   // Mobile (Capacitor) & Web/PWA periodic silent update check
@@ -577,7 +823,9 @@ function initOnce() {
         }
       }).catch(() => undefined)
     }
-    if (Date.now() - lastMobileCheckAt >= RESUME_MIN_GAP_MS) {
+    triggerReconnectRefresh?.(false)
+    const lastAt = Math.max(lastMobileCheckAttemptAt, lastMobileCheckAt)
+    if (Date.now() - lastAt >= RESUME_MIN_GAP_MS) {
       void checkForUpdates({ silent: true })
     }
   })
@@ -609,6 +857,7 @@ async function checkMobileOrWeb(silent: boolean): Promise<UpdaterState> {
     return state
   }
   const prevPhase = state.phase
+  lastMobileCheckAttemptAt = Date.now()
   if (!silent) {
     setState({ ...state, phase: 'checking', error: null })
   }
@@ -1389,128 +1638,176 @@ export async function triggerServerSelfUpgradeApply(opts?: {
   }
 }
 
-function isSelfUpgradeDoneForTarget(
-  liveVersion: string | null,
-  su: ServerSelfUpgradeInfo | null,
+async function pollServerSelfUpgradeUntilSettled(
   targetVersion: string | null,
-): boolean {
-  if (
-    liveVersion
-    && targetVersion
-    && parseSemver(liveVersion)
-    && parseSemver(targetVersion)
-    && compareSemver(liveVersion, targetVersion) >= 0
-  ) {
-    return true
-  }
-  if (
-    su?.phase === 'done'
-    && su.lastResult?.ok === true
-    && su.lastResult.toVersion
-    && targetVersion
-    && parseSemver(su.lastResult.toVersion)
-    && parseSemver(targetVersion)
-    && compareSemver(su.lastResult.toVersion, targetVersion) >= 0
-  ) {
-    return true
-  }
-  return false
-}
-
-async function pollServerSelfUpgradeUntilSettled(targetVersion: string | null): Promise<boolean> {
+  opts?: { fromVersion?: string | null; pollIntervalMs?: number; timeoutMs?: number },
+): Promise<boolean> {
   const seq = ++serverSelfPollSeq
-  const deadline = Date.now() + 180_000
-  while (Date.now() < deadline) {
-    if (seq !== serverSelfPollSeq) return false
-    await new Promise((r) => window.setTimeout(r, 2_000))
-    if (seq !== serverSelfPollSeq) return false
-    const info = await fetchLiveServerInfo().catch(() => ({ version: null, selfUpgrade: null }))
-    if (seq !== serverSelfPollSeq) return false
-    if (!info.version && !info.selfUpgrade) {
-      // Server is mid-restart (brief 5-15s outage) — keep polling calmly!
-      continue
+  serverSelfPollActive = true
+  const startedAt = Date.now()
+  const pollIntervalMs = opts?.pollIntervalMs ?? SERVER_POLL_INTERVAL_MS
+  const deadline = startedAt + (opts?.timeoutMs ?? SERVER_POLL_TIMEOUT_MS)
+  const fromVer = opts?.fromVersion ?? serverSummary.currentVersion
+  let consecutiveIdlePolls = 0
+
+  try {
+    while (Date.now() < deadline) {
+      if (seq !== serverSelfPollSeq) return false
+      await waitInterruptible(pollIntervalMs)
+      if (seq !== serverSelfPollSeq) return false
+      const liveSeq = ++liveFetchSeqCounter
+      const info = await fetchLiveServerInfo({ timeoutMs: LIVE_SERVER_VERSION_TIMEOUT_MS }).catch(() => ({ version: null, selfUpgrade: null }))
+      if (seq !== serverSelfPollSeq) return false
+      if (!info.version && !info.selfUpgrade) {
+        // Server is mid-restart (brief 5-15s outage) — keep polling calmly!
+        consecutiveIdlePolls = 0
+        continue
+      }
+      const su = info.selfUpgrade
+      if (isSelfUpgradeDoneForTarget(info.version, su, targetVersion, fromVer)) {
+        const ver = info.version || su?.lastResult?.toVersion || targetVersion
+        lastAppliedLiveSeq = liveSeq
+        const reconciledSu = reconcileServerSelfUpgrade(ver, su, serverSummary.selfUpgrade, false, targetVersion || serverSummary.latestVersion)
+        serverSummary = {
+          ...serverSummary,
+          currentVersion: ver,
+          selfUpgrade: reconciledSu
+            ? {
+                ...reconciledSu,
+                currentVersion: ver || reconciledSu.currentVersion,
+                phase: 'done',
+                staged: null,
+                stagedVersion: null,
+                error: null,
+                progress: { phase: 'done', percent: 100, message: '' },
+                lastResult: reconciledSu.lastResult?.ok === true ? reconciledSu.lastResult : { ok: true, toVersion: ver || undefined },
+              }
+            : serverSummary.selfUpgrade,
+          autoState: {
+            ...makeIdleServerAutoState(),
+            phase: 'done',
+            fromVersion: su?.lastResult?.fromVersion || serverSummary.currentVersion,
+            toVersion: ver,
+            progress: { phase: 'done', percent: 100, message: '' },
+            result: su?.lastResult?.ok === true ? su.lastResult : { ok: true, toVersion: ver || undefined },
+            updatedAt: Date.now(),
+          },
+        }
+        emit()
+        void refreshServerUpdateInfo()
+        return true
+      }
+      if (su?.phase === 'error') {
+        lastAppliedLiveSeq = liveSeq
+        const code = su.error?.code || su.lastResult?.code || 'E_SERVER_UPGRADE_FAILED'
+        serverSummary = {
+          ...serverSummary,
+          currentVersion: info.version ?? serverSummary.currentVersion,
+          selfUpgrade: su,
+          autoState: {
+            ...makeIdleServerAutoState(),
+            phase: code === 'E_SERVER_ACTIVE_SESSIONS' ? 'needs_force' : 'error',
+            fromVersion: info.version ?? serverSummary.currentVersion,
+            toVersion: targetVersion,
+            activeSessionsCount: code === 'E_SERVER_ACTIVE_SESSIONS' ? Math.max(1, su.activeSessionsCount || 1) : 0,
+            result: su.lastResult || null,
+            error: su.error || { code, message: su.lastResult?.message || code },
+            updatedAt: Date.now(),
+          },
+        }
+        emit()
+        return false
+      }
+      if (su?.supported && su.phase === 'idle') {
+        consecutiveIdlePolls += 1
+        if (consecutiveIdlePolls >= SERVER_IDLE_BAIL_POLLS && Date.now() - startedAt >= SERVER_IDLE_BAIL_MIN_ELAPSED_MS) {
+          lastAppliedLiveSeq = liveSeq
+          serverSummary = {
+            ...serverSummary,
+            currentVersion: info.version ?? serverSummary.currentVersion,
+            selfUpgrade: su,
+            autoState: {
+              ...makeIdleServerAutoState(),
+              phase: 'error',
+              fromVersion: info.version ?? serverSummary.currentVersion,
+              toVersion: targetVersion,
+              error: { code: 'E_SERVER_UPGRADE_FAILED', message: 'Server upgrade did not complete' },
+              updatedAt: Date.now(),
+            },
+          }
+          emit()
+          void refreshServerUpdateInfo()
+          return false
+        }
+      } else {
+        consecutiveIdlePolls = 0
+      }
+      if (info.version || su) {
+        lastAppliedLiveSeq = liveSeq
+        serverSummary = {
+          ...serverSummary,
+          currentVersion: info.version ?? serverSummary.currentVersion,
+          selfUpgrade: reconcileServerSelfUpgrade(
+            info.version ?? serverSummary.currentVersion,
+            su,
+            serverSummary.selfUpgrade,
+            false,
+            targetVersion || serverSummary.latestVersion,
+          ),
+        }
+        emit()
+      }
     }
-    const su = info.selfUpgrade
-    if (isSelfUpgradeDoneForTarget(info.version, su, targetVersion)) {
-      const ver = info.version || su?.lastResult?.toVersion || targetVersion
+    // Timed out waiting for server to settle -> surface clean timeout error instead of leaving UI stuck in 'applying'.
+    if (seq === serverSelfPollSeq) {
       serverSummary = {
         ...serverSummary,
-        currentVersion: ver,
-        selfUpgrade: su ? { ...su, phase: 'done' } : serverSummary.selfUpgrade,
+        selfUpgrade: serverSummary.selfUpgrade?.phase === 'applying'
+          ? { ...serverSummary.selfUpgrade, phase: 'idle' }
+          : serverSummary.selfUpgrade,
         autoState: {
           ...makeIdleServerAutoState(),
-          phase: 'done',
-          fromVersion: su?.lastResult?.fromVersion || serverSummary.currentVersion,
-          toVersion: ver,
-          progress: { phase: 'done', percent: 100, message: '' },
-          result: su?.lastResult || { ok: true, toVersion: ver || undefined },
+          phase: 'error',
+          fromVersion: serverSummary.currentVersion,
+          toVersion: targetVersion,
+          error: { code: 'E_SERVER_HEALTH_TIMEOUT', message: 'Timed out waiting for server upgrade to finish' },
           updatedAt: Date.now(),
         },
       }
       emit()
       void refreshServerUpdateInfo()
-      return true
     }
-    if (su?.phase === 'error') {
-      const code = su.error?.code || su.lastResult?.code || 'E_SERVER_UPGRADE_FAILED'
-      serverSummary = {
-        ...serverSummary,
-        currentVersion: info.version ?? serverSummary.currentVersion,
-        selfUpgrade: su,
-        autoState: {
-          ...makeIdleServerAutoState(),
-          phase: code === 'E_SERVER_ACTIVE_SESSIONS' ? 'needs_force' : 'error',
-          fromVersion: info.version ?? serverSummary.currentVersion,
-          toVersion: targetVersion,
-          activeSessionsCount: code === 'E_SERVER_ACTIVE_SESSIONS' ? Math.max(1, su.activeSessionsCount || 1) : 0,
-          result: su.lastResult || null,
-          error: su.error || { code, message: su.lastResult?.message || code },
-          updatedAt: Date.now(),
-        },
-      }
-      emit()
-      return false
-    }
-    if (su) {
-      serverSummary = {
-        ...serverSummary,
-        currentVersion: info.version ?? serverSummary.currentVersion,
-        selfUpgrade: su,
-      }
-      emit()
+    return false
+  } finally {
+    if (seq === serverSelfPollSeq) {
+      serverSelfPollActive = false
     }
   }
-  // Timed out waiting for server to settle -> surface clean timeout error instead of leaving UI stuck in 'applying'.
-  if (seq === serverSelfPollSeq) {
-    serverSummary = {
-      ...serverSummary,
-      selfUpgrade: serverSummary.selfUpgrade?.phase === 'applying'
-        ? { ...serverSummary.selfUpgrade, phase: 'idle' }
-        : serverSummary.selfUpgrade,
-      autoState: {
-        ...makeIdleServerAutoState(),
-        phase: 'error',
-        fromVersion: serverSummary.currentVersion,
-        toVersion: targetVersion,
-        error: { code: 'E_SERVER_HEALTH_TIMEOUT', message: 'Timed out waiting for server upgrade to finish' },
-        updatedAt: Date.now(),
-      },
-    }
-    emit()
-    void refreshServerUpdateInfo()
-  }
-  return false
 }
 
 /**
  * Watch a parallel remote server upgrade that was triggered right before the Desktop client restarted
  * or the Web UI hot-reloaded.
  */
-export function startPostRestartServerWatcher(notice: JustUpdatedNotice): void {
-  if (postRestartWatcherActive || !notice.serverUpgrade?.triggered) return
+export function startPostRestartServerWatcher(
+  notice: JustUpdatedNotice,
+  opts?: { pollIntervalMs?: number; timeoutMs?: number },
+): void {
+  if (!notice.serverUpgrade?.triggered) return
+  const noticeKey = `${notice.toVersion}:${notice.completedAt}:${notice.serverUpgrade.toVersion ?? ''}`
+  if (postRestartWatcherActive || lastPostRestartNoticeKey === noticeKey) return
+  lastPostRestartNoticeKey = noticeKey
   postRestartWatcherActive = true
+  // Supersede any passive self-upgrade poll so we emit one unified post-restart completion toast.
+  serverSelfPollSeq += 1
+  serverSelfPollActive = false
+
   const fromServer = notice.serverUpgrade.fromVersion ?? null
   const toServer = notice.serverUpgrade.toVersion ?? notice.toVersion
+  const startedAt = Date.now()
+  const pollIntervalMs = opts?.pollIntervalMs ?? SERVER_POLL_INTERVAL_MS
+  const deadline = startedAt + (opts?.timeoutMs ?? SERVER_POLL_TIMEOUT_MS)
+
   postRestartSync = {
     status: 'waiting',
     clientVersion: notice.toVersion,
@@ -1520,24 +1817,70 @@ export function startPostRestartServerWatcher(notice: JustUpdatedNotice): void {
   emit()
 
   void (async () => {
-    const deadline = Date.now() + 180_000
+    let consecutiveIdlePolls = 0
     while (Date.now() < deadline) {
-      const info = await fetchLiveServerInfo().catch(() => ({ version: null, selfUpgrade: null }))
+      const liveSeq = ++liveFetchSeqCounter
+      const info = await fetchLiveServerInfo({ timeoutMs: LIVE_SERVER_VERSION_TIMEOUT_MS }).catch(() => ({ version: null, selfUpgrade: null }))
       const su = info.selfUpgrade
-      if (isSelfUpgradeDoneForTarget(info.version, su, toServer)) {
+      if (isSelfUpgradeDoneForTarget(info.version, su, toServer, fromServer)) {
+        const resolvedVer = info.version || su?.lastResult?.toVersion || toServer
+        const now = Date.now()
+        lastAppliedLiveSeq = liveSeq
+        if (resolvedVer) {
+          // Suppress duplicate standalone server toast because `postRestartSync` renders the unified `bothUpgraded` toast.
+          markServerDoneToastShown(`${resolvedVer}:${now}`)
+        }
+        const reconciledSu = reconcileServerSelfUpgrade(
+          resolvedVer,
+          su,
+          serverSummary.selfUpgrade,
+          false,
+          toServer || serverSummary.latestVersion,
+        )
+        serverSummary = {
+          ...serverSummary,
+          currentVersion: resolvedVer,
+          selfUpgrade: reconciledSu
+            ? {
+                ...reconciledSu,
+                currentVersion: resolvedVer || reconciledSu.currentVersion,
+                phase: 'done',
+                staged: null,
+                stagedVersion: null,
+                error: null,
+                progress: { phase: 'done', percent: 100, message: '' },
+                lastResult: reconciledSu.lastResult?.ok === true ? reconciledSu.lastResult : { ok: true, toVersion: resolvedVer || undefined },
+              }
+            : serverSummary.selfUpgrade,
+          autoState: {
+            ...makeIdleServerAutoState(),
+            phase: 'done',
+            fromVersion: fromServer || su?.lastResult?.fromVersion || serverSummary.currentVersion,
+            toVersion: resolvedVer,
+            progress: { phase: 'done', percent: 100, message: '' },
+            result: su?.lastResult?.ok === true ? su.lastResult : { ok: true, toVersion: resolvedVer || undefined },
+            updatedAt: now,
+          },
+        }
         postRestartSync = {
           status: 'done',
           clientVersion: notice.toVersion,
           fromServerVersion: fromServer,
-          toServerVersion: info.version || toServer,
+          toServerVersion: resolvedVer,
         }
+        postRestartWatcherActive = false
         emit()
         void refreshServerUpdateInfo()
-        postRestartWatcherActive = false
         return
       }
       if (su?.phase === 'error') {
+        lastAppliedLiveSeq = liveSeq
         const rolledBack = Boolean(su.lastResult?.rolledBack)
+        serverSummary = {
+          ...serverSummary,
+          currentVersion: info.version ?? serverSummary.currentVersion,
+          selfUpgrade: su,
+        }
         postRestartSync = {
           status: rolledBack ? 'rolled_back' : 'failed',
           clientVersion: notice.toVersion,
@@ -1546,12 +1889,51 @@ export function startPostRestartServerWatcher(notice: JustUpdatedNotice): void {
           restoredVersion: su.lastResult?.restoredVersion || info.version || fromServer,
           detail: su.error?.message || su.lastResult?.message,
         }
+        postRestartWatcherActive = false
         emit()
         void refreshServerUpdateInfo()
-        postRestartWatcherActive = false
         return
       }
-      await new Promise((r) => window.setTimeout(r, 2_000))
+      if (su?.supported && su.phase === 'idle') {
+        consecutiveIdlePolls += 1
+        if (consecutiveIdlePolls >= SERVER_IDLE_BAIL_POLLS && Date.now() - startedAt >= SERVER_IDLE_BAIL_MIN_ELAPSED_MS) {
+          lastAppliedLiveSeq = liveSeq
+          serverSummary = {
+            ...serverSummary,
+            currentVersion: info.version ?? serverSummary.currentVersion,
+            selfUpgrade: su,
+          }
+          postRestartSync = {
+            status: 'failed',
+            clientVersion: notice.toVersion,
+            fromServerVersion: fromServer,
+            toServerVersion: toServer,
+            detail: 'Remote server upgrade did not complete',
+          }
+          postRestartWatcherActive = false
+          emit()
+          void refreshServerUpdateInfo()
+          return
+        }
+      } else {
+        consecutiveIdlePolls = 0
+        if (info.version || su) {
+          lastAppliedLiveSeq = liveSeq
+          serverSummary = {
+            ...serverSummary,
+            currentVersion: info.version ?? serverSummary.currentVersion,
+            selfUpgrade: reconcileServerSelfUpgrade(
+              info.version ?? serverSummary.currentVersion,
+              su,
+              serverSummary.selfUpgrade,
+              false,
+              toServer || serverSummary.latestVersion,
+            ),
+          }
+          emit()
+        }
+      }
+      await waitInterruptible(pollIntervalMs)
     }
     postRestartSync = {
       status: 'failed',
@@ -2035,6 +2417,46 @@ function subscribe(cb: () => void): () => void {
   initOnce()
   listeners.add(cb)
   return () => { listeners.delete(cb) }
+}
+
+export function getAppUpdateSnapshot(): AppUpdateSnapshot {
+  return getSnapshot()
+}
+
+/** Test seam: reset singleton store state cleanly between isolated unit tests. */
+export function __resetAppUpdateForTests(): void {
+  state = makeInitialState()
+  serverSummary = makeInitialServerSummary()
+  includeServerUpgrade = true
+  pendingHotReloadAfterServer = false
+  pendingRestartAfterDownload = false
+  pendingRestartIncludeServer = true
+  pendingRestartAfterSshServer = false
+  postRestartSync = null
+  postRestartWatcherActive = false
+  lastPostRestartNoticeKey = null
+  serverSelfPollSeq += 1
+  serverSelfPollActive = false
+  clearStagingRecheck()
+  lastServerRefreshAt = 0
+  lastAppliedLiveSeq = 0
+  liveFetchSeqCounter = 0
+  lastAutoStageKey = null
+  waitForIdle = false
+  bannerDismissedThisSession = false
+  lastMobileCheckAt = 0
+  lastMobileCheckAttemptAt = 0
+  mobileCheckInFlight = null
+  serverAutoInFlight = null
+  serverAutoRunSeq += 1
+  serverRefreshSeq += 1
+  lastServerDoneToastKey = null
+  lastJustUpdatedToastKey = null
+  dismissedSelfErrorAt = null
+  androidDownloadInFlight = false
+  androidDownloadSeq += 1
+  wakeServerWatchers()
+  emit()
 }
 
 export function useAppUpdate(): AppUpdateSnapshot {

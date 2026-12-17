@@ -170,6 +170,19 @@ html { touch-action: manipulation; }
   background: var(--ph-canvas); border-bottom: .5px solid transparent;
   transition: background-color .2s, border-color .2s;
 }
+/* Narrow desktop Electron window (<720px): keep macOS traffic lights & Win/Linux caption buttons clear of phone chrome. */
+:root:is([data-chrome="hiddenInset"], [data-chrome="overlay"]):not([data-fullscreen="on"]) .app-phone > .topstrip.phone-bar {
+  padding-left: calc(max(var(--strip-inset-left, 0px), env(titlebar-area-x, 0px)) + 8px);
+  padding-right: calc(var(--strip-inset-right, 0px) + 8px);
+}
+.app-phone > .topstrip.desktop-phone-chrome {
+  position: absolute; top: 0; left: 0; right: 0; z-index: 31;
+  display: block; height: var(--strip-h, 38px); min-height: var(--strip-h, 38px);
+  padding: 0; background: var(--ph-canvas); border-bottom: 0;
+}
+:root[data-chrome="overlay"] .app-phone > .topstrip.desktop-phone-chrome { background: var(--bg); }
+.app-phone.has-desktop-chrome > .main { top: var(--strip-h, 38px); }
+.app-phone.has-desktop-chrome > .global-conn-bar { margin-top: var(--strip-h, 38px); }
 .app-phone > .phone-bar.is-scrolled { background: var(--ph-frost); -webkit-backdrop-filter: blur(12px) saturate(140%); backdrop-filter: blur(12px) saturate(140%); border-bottom-color: var(--ph-hair); }
 .phone-bar-side { display: flex; align-items: center; gap: 0; min-width: 0; height: var(--ph-bar); }
 .phone-bar-side.is-end { justify-content: flex-end; }

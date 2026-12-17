@@ -11,7 +11,7 @@
 ## 1. 状态行（每次提交前更新）
 
 - **最后更新**：2026-12-17
-- **阶段**：发布 `v0.1.7`（涵盖 PR #38 桌面更新器系统代理修复、PR #40 系统工作 Bot 跟随总管配置/回执 Markdown 保真/工作台图片预览/信源 OAuth2 原地重连/ACP 表单提问与 PR #39 隔离 Bot 切回 DSH 及 Antigravity 模型配置同步，全端统一升版至 `0.1.7`）。
+- **阶段**：合入 6 项体验与稳定性更新（macOS 顶栏红绿灯与按钮防重叠、直连会话与项目彻底删除、项目默认 Agent 覆盖修复、Windows 目录选择器去重与盘符切换、一键更新重启后服务端状态收敛与自动检测频率优化、Issue #37 外部会话默认过滤 `claude-mem` 后台观察者会话与 `-keyword` 排除语法）。
 - **一句话**：功能见 `README.md`；架构与决策见 `docs/backend/architecture.md`；开发联调与发布规范见 `docs/DEV_TESTING_WORKFLOW.md`。
 
 ## 2. 仓库结构
@@ -136,7 +136,8 @@
 
 | 日期 | 提交 | 摘要 |
 |---|---|---|
-| 2026-12-17 | （本次） | 发布 `v0.1.7` 升版提交：同步 `package.json`、各 workspace `package.json`、`desktop`/`web`/`mobile`/`ops` manifest 与 lockfile、Android `versionCode`（`107`）/`versionName`（`0.1.7`）、iOS `MARKETING_VERSION`（`0.1.7`）、运行时版本回退值（`web/src/lib/appVersion.ts`、`web/vite.config.ts`、`agents/runtime/device.mjs`、`desktop/src/server-provisioner.cjs`、`ops/install-server.sh`）及 `ops/release-notes.md` 至 `0.1.7`，收录 PR #38（`17a778e`）、PR #40（`20d17e8`）与 PR #39（`6f384cc`）。 |
+| 2026-12-17 | （本次） | 落地 6 项平台体验与稳定性更新（含 Issue #37，83 文件）：1）**macOS 顶栏红绿灯防重叠（`desktop/src/{main,preload}.cjs`、`web/src/{lib/native.ts,shell/Shell.tsx,styles/shell.css,pages/docs/*}`）**：同步原生全屏状态与安全 inset，避免 macOS `hiddenInset` 标题栏红绿灯与左上角按钮重叠及退出全屏残留；2）**彻底删除直连会话与项目（`packages/protocol/src/{methods,stream}.ts`、`server/core/src/{store/sessions,hub/{hub,fanout},projects/{routes,service},http/server,analytics/recorder}.ts`、`web/src/{features/chat/DeleteProjectDialog.tsx,features/live/*,lib/api/projects.ts,pages/chat/*}`）**：支持 `DELETE /api/v1/sessions/:id` 与 `DELETE /api/v1/projects/:id?permanent=true[&deleteSessions=true]`，实时 SSE 广播 `session_deleted`，保留归档兼容性且绝不误删本机代码与 Vault 文档；3）**项目默认 Agent 覆盖修复（`server/core/src/{chief/tools,proposals/service}.ts`、`web/src/features/{chat/{DraftSession,ProjectModal,agentConfig},extraction/ExtractionCards}.tsx`）**：项目配置默认 Agent 后新建会话与提案可自由切换其他 Agent，不泄漏默认参数且不篡改项目默认配置；4）**Windows 目录选择器与盘符切换（`node/src/{workspace-browse,node}.ts`、`web/src/features/chat/{DirectoryBrowser,workspaces}.tsx`）**：对 NTFS 联结/重复条目去重以修复 `↑ ..` 上方混入与 React key 冲突，新增 `此电脑` 盘符根层级与快速切换；5）**一键更新收敛与检测频率优化（`desktop/src/updater.cjs`、`ops/server-upgrader-daemon.mjs`、`server/core/src/http/serverUpgrader.ts`、`web/src/features/update/*`）**：修复客户端重启后服务端状态长期停滞，优化 30m 定期检测与节流聚焦/唤醒补检；6）**外部会话过滤后台观察者（Closes #37，`node/src/discovery/{external-filter,claude,index,types}.ts`、`web/src/features/chat/{ImportSession,importSessionSelection}.ts*`）**：默认识别跳过 `claude-mem`/`observer-sessions` 等后台插件观察者会话，新增导入弹窗「显示后台插件会话」开关与 `-keyword`/`-"phrase"` 排除语法。验证：全仓 `build` + `typecheck` 0 错、`protocol` 266/266、`agents` 285/285、`desktop` 关联 37/37、`node` 关联 17/17、`core` 关联 25/25、`web` `check:i18n`/`check:guides`/`check:presets` 59/59 + `vite build` + 关联 40/40 全部通过，隐私扫描清洁。 |
+| 2026-12-17 | dfeeff7 | 发布 `v0.1.7` 升版提交：同步 `package.json`、各 workspace `package.json`、`desktop`/`web`/`mobile`/`ops` manifest 与 lockfile、Android `versionCode`（`107`）/`versionName`（`0.1.7`）、iOS `MARKETING_VERSION`（`0.1.7`）、运行时版本回退值（`web/src/lib/appVersion.ts`、`web/vite.config.ts`、`agents/runtime/device.mjs`、`desktop/src/server-provisioner.cjs`、`ops/install-server.sh`）及 `ops/release-notes.md` 至 `0.1.7`，收录 PR #38（`17a778e`）、PR #40（`20d17e8`）与 PR #39（`6f384cc`）。 |
 | 2026-12-17 | 6f384cc | 合并 PR #39：修复隔离 Bot 切回 DSH 时专属运行时绑定恢复（`0091_bot_dsh_bindings.sql`）与隔离 Antigravity Bot 模型/思考强度排队同步、拒绝回显及声明防覆写竞态。 |
 | 2026-12-17 | 17a778e | 合并 PR #38：桌面端更新下载改用 Electron `net.request`（手动处理 3xx 重定向），修复系统代理环境下 GitHub Releases 更新下载失败问题。 |
 | 2026-12-16 | 20d17e8 | 合并 PR #40（含 `web/test/mobile-bugfixes.test.ts` 中 `ClientEventStream` stall watchdog 时序稳定化）：系统内置工作 Bot 跟随总管配置（`0090`）、执行器令牌防误吊销、子会话回执 Markdown 保真、信源 OAuth2 原地重连、ACP 表单提问、工作台 Markdown 本地/SSH 图片预览与引导返回导航。 |

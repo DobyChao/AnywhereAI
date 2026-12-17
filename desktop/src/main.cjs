@@ -8,7 +8,7 @@ const fs = require('node:fs')
 
 const MAC = process.platform === 'darwin'
 const STRIP_H = 38                 // height of the web drag strip == window controls overlay height
-const INSET_LEFT = MAC ? 78 : 8    // macOS: clear the traffic lights (x=14 + 3 × 12px + 2 × 8px + gap)
+const INSET_LEFT = MAC ? 80 : 8    // macOS: clear traffic lights (x=14; macOS 14/15 ~66px, macOS 26/27 ~74px + buffer)
 const INSET_RIGHT = MAC ? 8 : 146  // Windows/Linux: clear the caption buttons drawn by titleBarOverlay (3 × ~46px + slack)
 const MIN_WIN_W = 380
 const MIN_WIN_H = 560
@@ -23,6 +23,15 @@ const ALLOWED_DEEP_PAGES = new Set(['today', 'inbox', 'chat', 'calendar', 'docs'
 const CONNECT_CODE_RE = /^[A-Za-z0-9-]{4,64}$/
 
 // ---------- pure shell helpers (exported for unit tests; zero Electron dependency) ----------
+function isWindowFullscreen(targetWin) {
+  if (!targetWin || targetWin.isDestroyed?.()) return false
+  try {
+    if (targetWin.isFullScreen?.()) return true
+    if (typeof targetWin.isSimpleFullScreen === 'function' && targetWin.isSimpleFullScreen()) return true
+  } catch { /* ignore destroyed window */ }
+  return false
+}
+
 const NULL_BODY_STATUSES = new Set([101, 204, 205, 304])
 
 function toFetchHeaders(rawHeaders, fallbackLocation) {
@@ -1025,7 +1034,7 @@ function startDesktopShell() {
   const snapshotWindowState = () => {
     if (!win || win.isDestroyed() || win.isMinimized()) return null
     // getNormalBounds() is the restored size (not the maximised/full-screen one), so it is safe to record in any state.
-    return JSON.stringify({ ...win.getNormalBounds(), maximized: win.isMaximized(), fullscreen: win.isFullScreen() })
+    return JSON.stringify({ ...win.getNormalBounds(), maximized: win.isMaximized(), fullscreen: isWindowFullscreen(win) })
   }
   const flushStateAsync = () => {
     if (saveStateTimer) { clearTimeout(saveStateTimer); saveStateTimer = null }
@@ -1187,18 +1196,34 @@ function startDesktopShell() {
       try { Menu.buildFromTemplate(tpl).popup({ window: win }) } catch { /* ignore */ }
     })
 
+    const syncFullscreen = (override) => {
+      if (!createdWin || createdWin.isDestroyed()) return
+      const on = typeof override === 'boolean' ? override : isWindowFullscreen(createdWin)
+      try { createdWin.webContents.send('aa:fullscreen', on) } catch { /* window closed */ }
+    }
+    createdWin.webContents.on('did-finish-load', () => { syncFullscreen() })
+
     win.on('resize', () => saveState(false)); win.on('move', () => saveState(false)); win.on('maximize', () => saveState(true)); win.on('unmaximize', () => saveState(true))
     // Suppress Desktop Pet proactive alert popups while the main window is focused/open in foreground.
-    win.on('focus', () => { desktopPet?.syncMainWindowFocus?.() })
+    win.on('focus', () => {
+      desktopPet?.syncMainWindowFocus?.()
+      try { appUpdater?.maybeCheckOnActivity?.({ reason: 'focus' }) } catch { /* ignore */ }
+    })
     win.on('blur', () => { desktopPet?.syncMainWindowFocus?.() })
-    win.on('show', () => { desktopPet?.syncMainWindowFocus?.() })
-    win.on('restore', () => { desktopPet?.syncMainWindowFocus?.() })
+    win.on('show', () => { syncFullscreen(); desktopPet?.syncMainWindowFocus?.() })
+    win.on('restore', () => {
+      syncFullscreen()
+      desktopPet?.syncMainWindowFocus?.()
+      try { appUpdater?.maybeCheckOnActivity?.({ reason: 'focus' }) } catch { /* ignore */ }
+    })
     // Keep Desktop Pet permanently pinned on top whenever the main window minimizes or hides.
     win.on('minimize', () => { desktopPet?.syncMainWindowFocus?.({ immediateUnsuppress: true }); setTimeout(() => desktopPet?.ensureOnTop?.(), 40) })
     win.on('hide', () => { desktopPet?.syncMainWindowFocus?.({ immediateUnsuppress: true }); setTimeout(() => desktopPet?.ensureOnTop?.(), 40) })
     // Full screen changes the traffic-light inset (it disappears), so the UI has to know.
-    win.on('enter-full-screen', () => { saveState(true); win.webContents.send('aa:fullscreen', true); desktopPet?.ensureOnTop?.() })
-    win.on('leave-full-screen', () => { saveState(true); win.webContents.send('aa:fullscreen', false); desktopPet?.ensureOnTop?.() })
+    win.on('enter-full-screen', () => { saveState(true); syncFullscreen(true); desktopPet?.ensureOnTop?.() })
+    win.on('leave-full-screen', () => { saveState(true); syncFullscreen(false); desktopPet?.ensureOnTop?.() })
+    win.on('enter-html-full-screen', () => { syncFullscreen(true) })
+    win.on('leave-html-full-screen', () => { syncFullscreen() })
     // Close = hide (keep assistant, SSE, menu-bar & Desktop Pet alive); Quit from Cmd+Q / tray really exits.
     win.on('close', (e) => {
       flushStateSync()
@@ -1257,7 +1282,7 @@ function startDesktopShell() {
 
   // ---------- IPC (validated: the page is untrusted input to main) ----------
   ipcMain.on('aa:version', (e) => { e.returnValue = (win && !win.isDestroyed() && e.sender === win.webContents) ? app.getVersion() : '' })
-  ipcMain.on('aa:is-fullscreen', (e) => { e.returnValue = !!win && !win.isDestroyed() && e.sender === win.webContents && win.isFullScreen() })
+  ipcMain.on('aa:is-fullscreen', (e) => { e.returnValue = !!win && !win.isDestroyed() && e.sender === win.webContents && isWindowFullscreen(win) })
   ipcMain.on('aa:toggle-maximize', (e) => { try { trusted(e) } catch { return } if (!win || win.isDestroyed()) return; win.isMaximized() ? win.unmaximize() : win.maximize() })
   // Sync desktop window backing color (all platforms) and Windows/Linux OS caption buttons with the page theme.
   ipcMain.on('aa:titlebar-overlay', (e, opts) => {
@@ -1771,6 +1796,7 @@ function startDesktopShell() {
       if (now - lastSystemWakeAt < 500) return
       lastSystemWakeAt = now
       try { setup.wakeConnections?.() } catch { /* ignore */ }
+      try { appUpdater?.maybeCheckOnActivity?.({ reason: 'wake' }) } catch { /* ignore */ }
       if (win && !win.isDestroyed()) {
         try { win.webContents.send('aa:system-resume') } catch { /* ignore */ }
       }
@@ -1847,6 +1873,7 @@ module.exports = {
   INSET_RIGHT,
   MIN_WIN_W,
   MIN_WIN_H,
+  isWindowFullscreen,
   parseWindowState,
   isWindowReachableOnDisplay,
   resolveInitialWindowBounds,

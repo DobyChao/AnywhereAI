@@ -10,6 +10,7 @@ describe('StreamMsgSchema', () => {
   test('accepts every variant', () => {
     for (const m of [
       { type: 'event', event: ev }, { type: 'meta', session: meta }, { type: 'queue', queue: { sessionId: 's1', revision: 1, items: [] } },
+      { type: 'session_deleted', sessionId: 's1', projectId: null, at: 1_700_000_000_000 },
       { type: 'reset', resetSeq: 4 }, { type: 'subscribed', sessionId: 's1', asOfSeq: 0 }, { type: 'snapshot_required', reason: 'gap', asOfSeq: 9 }, { type: 'closing', reason: 'shutdown' },
     ]) assert.ok(StreamMsgSchema.safeParse(m).success, JSON.stringify(m))
   })

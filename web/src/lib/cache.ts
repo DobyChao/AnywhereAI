@@ -294,6 +294,15 @@ export function put<T>(key: string, value: T, persist: boolean | string = false)
   }
 }
 
+/** List in-memory cache keys starting with `prefix` (for optimistic removals across query variants). */
+export function keysByPrefix(prefix: string): string[] {
+  const out: string[] = []
+  for (const k of mem.keys()) {
+    if (k.startsWith(prefix)) out.push(k)
+  }
+  return out
+}
+
 /** Drop a cached value (after a destructive change that makes the snapshot wrong). */
 export function invalidate(key: string, persistKey?: string) {
   fetchGen.set(key, (fetchGen.get(key) ?? 0) + 1)

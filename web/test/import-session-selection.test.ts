@@ -123,3 +123,38 @@ test('ImportSession modal always loads chat-ext.css and pins its batch-import fo
   assert.ok(footerRule, '.chat-import-footer rule must exist')
   assert.match(footerRule[1]!, /flex:\s*none/, '.chat-import-footer must stay pinned with flex: none')
 })
+
+test('buildExternalSessionsQuery defaults to hiding background plugins and forwards opt-in flag & -keyword queries', async () => {
+  const { buildExternalSessionsQuery } = await loadSelection()
+
+  assert.deepEqual(
+    buildExternalSessionsQuery({ agentFilter: '', query: '   ', limit: 200, includeBackgroundPlugins: false }),
+    { limit: '200' },
+    'default query omits includeBackgroundPlugins and empty filters',
+  )
+
+  assert.deepEqual(
+    buildExternalSessionsQuery({ agentFilter: 'claude', query: ' auth -observer -"Condense the tool payload" ', limit: 200, includeBackgroundPlugins: false }),
+    { agentId: 'claude', query: 'auth -observer -"Condense the tool payload"', limit: '200' },
+    'preserves -keyword and quoted exclusion syntax when trimmed',
+  )
+
+  assert.deepEqual(
+    buildExternalSessionsQuery({ agentFilter: 'claude', query: '', limit: 500, includeBackgroundPlugins: true }),
+    { agentId: 'claude', includeBackgroundPlugins: '1', limit: '500' },
+    'explicit toggle sets includeBackgroundPlugins=1',
+  )
+})
+
+test('ImportSession modal wires background plugin toggle, hidden count hints, badge rendering, and pinned filter bar', () => {
+  const tsx = readFileSync(resolve(webDir, 'src/features/chat/ImportSession.tsx'), 'utf8')
+  const css = readFileSync(resolve(webDir, 'src/features/chat/chat-ext.css'), 'utf8')
+
+  assert.match(tsx, /useState\(false\)/, 'showBackgroundPlugins must default to false')
+  assert.match(tsx, /chat\.import\.showBackgroundPlugins/, 'must render explicit background plugin toggle label')
+  assert.match(tsx, /chat\.import\.hiddenBackgroundHint/, 'must render hidden observer count hint')
+  assert.match(tsx, /chat\.import\.emptyHiddenBackground/, 'must explain empty state when only observer sessions were hidden')
+  assert.match(tsx, /chat\.import\.revealHiddenBackground/, 'must offer one-click reveal from empty state')
+  assert.match(tsx, /row\.isBackgroundPlugin/, 'must badge background plugin rows when shown')
+  assert.match(css, /\.chat-import-filterbar,\s*\.chat-import-selbar\s*\{\s*flex:\s*none;\s*\}/, '.chat-import-filterbar must stay pinned')
+})

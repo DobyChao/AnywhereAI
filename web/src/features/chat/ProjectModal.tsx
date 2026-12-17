@@ -20,7 +20,7 @@ import type { AgentModeDecl, ProjectCodeWritePolicy } from '../../lib/api/protoc
 import { useLang, useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { projectConfigDocPath } from '../../lib/projectConfig'
-import { hubClient } from '../../lib/api'
+import { hubClient, getHub, hubKey, stableHubKey } from '../../lib/api'
 import { isApiError } from '../../lib/api/client'
 import { effortsOf, useAgentCatalog } from '../../lib/api/catalog'
 import { useAgentCommands } from '../../lib/api/commands'
@@ -40,7 +40,8 @@ import {
   sameWorkspacePath,
   slugifyProjectName,
 } from '../../lib/api/projects'
-import { useLiveAgents, useLiveDevices, useLiveProjects, useLiveSessions } from '../live/useLive'
+import { removeCachedBotAgent, removeCachedProject, removeCachedSession, useLiveAgents, useLiveDevices, useLiveProjects, useLiveSessions } from '../live/useLive'
+import { storeDropSession } from '../live/sessionStore'
 import { docSync } from '../live/docSync'
 import { errText, isUnsupportedRouteError } from '../live/errors'
 import { getMcpStore, useBotMcpBindings, useMcpServers } from '../mcp/mcpStore'
@@ -73,6 +74,7 @@ import {
 } from '../../ui'
 import { collectProjectBotIds, isDeviceExecutionAgent } from './botUi'
 import { DirectoryBrowser } from './DirectoryBrowser'
+import { DeleteProjectDialog } from './DeleteProjectDialog'
 import { derivePermissionTierFromModeId, resolveModeDesc, resolveModeLabel } from './modeControl'
 import { permissionEngineOf, permissionLabel, permissionView } from './permissionLabel'
 import { resolveProjectModelDisplay } from './projectModelDefaults'
@@ -92,6 +94,7 @@ export interface ProjectModalProps {
   onCreated?: (project: ProjectView) => void | Promise<void>
   onUpdated?: (project: ProjectView) => void | Promise<void>
   onArchived?: (projectId: string) => void | Promise<void>
+  onDeleted?: (projectId: string, deletedSessionIds?: string[]) => void | Promise<void>
 }
 
 export function ProjectModal({
@@ -106,6 +109,7 @@ export function ProjectModal({
   onCreated,
   onUpdated,
   onArchived,
+  onDeleted,
 }: ProjectModalProps) {
   const t = useT()
   const lang = useLang()
@@ -166,6 +170,14 @@ export function ProjectModal({
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [archiveConfirm, setArchiveConfirm] = useState(false)
+  const [deleteConfirm, setDeleteConfirm] = useState(false)
+
+  useEffect(() => {
+    if (!open) {
+      setArchiveConfirm(false)
+      setDeleteConfirm(false)
+    }
+  }, [open])
 
   const existingBotId = mode === 'edit' && project?.hasBot && project.botAgentId ? project.botAgentId : null
   const { servers: mcpServers } = useMcpServers(open)
@@ -684,6 +696,52 @@ export function ProjectModal({
       await Promise.all([projects.refresh(), sessions.refresh(), agents.refresh()]).catch(() => undefined)
       toast(t('projects.modal.archivedToast', { name: project.name }))
       await Promise.resolve(onArchived?.(project.id)).catch(() => undefined)
+      onClose()
+    } catch (err) {
+      setError(isApiError(err)
+        ? errText(
+            t,
+            err.code,
+            { ...(typeof err.details === 'object' && err.details ? err.details as Record<string, unknown> : {}), scope: 'project' },
+            err.message,
+          )
+        : errText(t, 'E_NETWORK'))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const projectChildSessionsCount = useMemo(() => {
+    if (!project) return 0
+    return sessions.data.filter(
+      (s) => s.projectId === project.id && s.id !== project.botSessionId && !s.botId,
+    ).length
+  }, [project, sessions.data])
+
+  const handleDelete = async (opts: { deleteSessions: boolean }) => {
+    if (!project || busy) return
+    setBusy(true)
+    setError('')
+    try {
+      const res = await projectsApi.remove(project.id, { deleteSessions: opts.deleteSessions })
+      setDeleteConfirm(false)
+      removeCachedProject(project.id)
+      if (project.botAgentId) removeCachedBotAgent(project.botAgentId, project.botDeviceId)
+      const hub = getHub()
+      if (hub) {
+        const hk = hubKey(hub)
+        const persistKey = `live:${stableHubKey(hub)}:sessions`
+        const dropIds = new Set<string>(res.deletedSessionIds)
+        if (project.botSessionId) dropIds.add(project.botSessionId)
+        for (const sid of dropIds) {
+          removeCachedSession(hk, sid, persistKey)
+          storeDropSession(hk, sid)
+        }
+      }
+      void docSync.hydrate().catch(() => undefined)
+      await Promise.all([projects.refresh(), sessions.refresh(), agents.refresh()]).catch(() => undefined)
+      toast(t('projects.modal.deletedToast', { name: project.name }), { tone: 'ok' })
+      await Promise.resolve(onDeleted?.(project.id, res.deletedSessionIds)).catch(() => undefined)
       onClose()
     } catch (err) {
       setError(isApiError(err)
@@ -1369,9 +1427,21 @@ export function ProjectModal({
 
           <div className="prj-modal-footer">
             {mode === 'edit' && project && (
-              <Button type="button" variant="danger" size="sm" disabled={busy} onClick={() => setArchiveConfirm(true)}>
-                {t('projects.menu.archive')}
-              </Button>
+              <div className="prj-modal-footer-danger">
+                <Button type="button" variant="secondary" size="sm" disabled={busy} onClick={() => setArchiveConfirm(true)}>
+                  {t('projects.menu.archive')}
+                </Button>
+                <Button
+                  type="button"
+                  variant="danger"
+                  size="sm"
+                  data-testid="project-modal-delete-btn"
+                  disabled={busy}
+                  onClick={() => setDeleteConfirm(true)}
+                >
+                  {t('projects.menu.delete')}
+                </Button>
+              </div>
             )}
             <span className="grow" />
             <Button type="button" variant="ghost" disabled={busy} onClick={onClose}>
@@ -1398,15 +1468,25 @@ export function ProjectModal({
       />
 
       {mode === 'edit' && project && (
-        <ConfirmDialog
-          open={archiveConfirm}
-          danger
-          title={t('projects.archive.title', { name: project.name })}
-          body={t('projects.archive.body', { name: project.name })}
-          confirmLabel={t('projects.menu.archive')}
-          onConfirm={() => void handleArchive()}
-          onClose={() => setArchiveConfirm(false)}
-        />
+        <>
+          <ConfirmDialog
+            open={archiveConfirm}
+            danger
+            title={t('projects.archive.title', { name: project.name })}
+            body={t('projects.archive.body', { name: project.name })}
+            confirmLabel={t('projects.menu.archive')}
+            onConfirm={() => void handleArchive()}
+            onClose={() => setArchiveConfirm(false)}
+          />
+          <DeleteProjectDialog
+            open={deleteConfirm}
+            project={project}
+            childSessionCount={projectChildSessionsCount}
+            busy={busy}
+            onConfirm={(opts) => void handleDelete(opts)}
+            onClose={() => setDeleteConfirm(false)}
+          />
+        </>
       )}
     </>
   )

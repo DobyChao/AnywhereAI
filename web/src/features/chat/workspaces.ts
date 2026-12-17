@@ -37,8 +37,11 @@ export function basenameOf(path: string): string {
 /** Directory part of a path without a trailing separator; '' when the parent is a filesystem root. */
 export function parentPath(path: string): string {
   const trimmed = path.replace(/[\\/]+$/, '')
+  if (/^(?:\\\\|\/\/)[^/\\]+[\\/][^/\\]+$/.test(trimmed)) return ''
   const cut = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'))
-  return cut <= 0 ? '' : trimmed.slice(0, cut)
+  if (cut <= 0) return ''
+  const parent = trimmed.slice(0, cut)
+  return /^[A-Za-z]:$/.test(parent) ? `${parent}${trimmed[cut]}` : parent
 }
 
 /**

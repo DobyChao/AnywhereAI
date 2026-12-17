@@ -1,4 +1,16 @@
 export * from './types.ts'
+export {
+  classifyBackgroundPluginSession,
+  extractBackgroundPluginMeta,
+  parseExternalSessionQuery,
+  matchesExternalSessionQuery,
+} from './external-filter.ts'
+export type {
+  BackgroundPluginMatch,
+  BackgroundPluginProbe,
+  ParsedExternalQuery,
+  SearchableExternalSession,
+} from './external-filter.ts'
 export { scanClaudeSessions, parseClaudeTranscript } from './claude.ts'
 export { scanCodexSessions, parseCodexRollout } from './codex.ts'
 export { LineageTable } from './lineage.ts'

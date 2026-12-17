@@ -31,7 +31,7 @@ export type { AcceptanceDiffSnapshot, AcceptanceDiffFileStat, AcceptanceLiveness
 export type { TaskIntent } from '../../../../packages/protocol/src/task.ts'
 import type { StreamMsg } from '../../../../packages/protocol/src/index.ts'
 export type McpChangedStreamMsg = Extract<StreamMsg, { type: 'mcp_changed' }>
-export type ProjectStreamMsg = Extract<StreamMsg, { type: 'project_created' | 'project_updated' | 'project_archived' | 'project_status_updated' }>
+export type ProjectStreamMsg = Extract<StreamMsg, { type: 'project_created' | 'project_updated' | 'project_archived' | 'project_deleted' | 'project_status_updated' }>
 
 type Index = typeof import('../../../../packages/protocol/src/index.ts')
 type Bridge = typeof import('../../../../packages/protocol/src/web-bridge.ts')

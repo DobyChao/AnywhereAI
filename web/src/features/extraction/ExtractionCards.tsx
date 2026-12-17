@@ -1245,39 +1245,37 @@ function TaskProposalCardBody({ proposal, onChanged, onDispatchFailed, emphasize
         ) : (
           <p className="ext-target-line">{targetLine}</p>
         )}
-        {effectiveMode === 'new' && canProjectBot && proposalProject ? (
-          proposalProject && routeMode === 'direct_cli' && !dispatchFail && (
-            <div className="ext-cli-override">
-              <label className="ext-cli-field">
-                <span className="field-label">{t('projects.inbox.directCliAgent')}</span>
-                {deviceClis.length > 0 ? (
-                  <SelectField
-                    value={effectiveCliAgentId}
-                    disabled={busy !== null}
-                    ariaLabel={t('projects.inbox.directCliAgent')}
-                    sheetTitle={t('projects.inbox.directCliAgent')}
-                    options={deviceClis.map((a) => ({ value: a.id, label: a.name }))}
-                    onChange={(v) => { setOverrideAgentId(v); setPick({}) }}
-                  />
-                ) : (
-                  <span className="ext-warn" role="status">{t('projects.inbox.noDeviceCli')}</span>
-                )}
-              </label>
-              <label className="ext-cli-field">
-                <span className="field-label">{t('projects.inbox.directCliCwd', { root: proposalProject.rootPath })}</span>
-                <input
-                  className="input ext-cli-cwd"
-                  value={effectiveCliCwd}
+        {effectiveMode === 'new' && proposalProject && (!canProjectBot || routeMode === 'direct_cli') && !dispatchFail ? (
+          <div className="ext-cli-override">
+            <label className="ext-cli-field">
+              <span className="field-label">{t('projects.inbox.directCliAgent')}</span>
+              {deviceClis.length > 0 ? (
+                <SelectField
+                  value={effectiveCliAgentId}
                   disabled={busy !== null}
-                  spellCheck={false}
-                  onChange={(e) => setOverrideCwd(e.target.value)}
+                  ariaLabel={t('projects.inbox.directCliAgent')}
+                  sheetTitle={t('projects.inbox.directCliAgent')}
+                  options={deviceClis.map((a) => ({ value: a.id, label: a.name }))}
+                  onChange={(v) => { setOverrideAgentId(v); setPick({}) }}
                 />
-              </label>
-              {!cwdWithinProject && (
-                <p className="ext-error" role="alert">{t('projects.inbox.directCliCwdErr', { root: proposalProject.rootPath })}</p>
+              ) : (
+                <span className="ext-warn" role="status">{t('projects.inbox.noDeviceCli')}</span>
               )}
-            </div>
-          )
+            </label>
+            <label className="ext-cli-field">
+              <span className="field-label">{t('projects.inbox.directCliCwd', { root: proposalProject.rootPath })}</span>
+              <input
+                className="input ext-cli-cwd"
+                value={effectiveCliCwd}
+                disabled={busy !== null}
+                spellCheck={false}
+                onChange={(e) => setOverrideCwd(e.target.value)}
+              />
+            </label>
+            {!cwdWithinProject && (
+              <p className="ext-error" role="alert">{t('projects.inbox.directCliCwdErr', { root: proposalProject.rootPath })}</p>
+            )}
+          </div>
         ) : missingBoundCli && !dispatchFail ? (
           <p className="ext-warn" role="status">{t('projects.inbox.noDeviceCli')}</p>
         ) : null}

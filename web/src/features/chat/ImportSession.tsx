@@ -15,6 +15,7 @@ import { isApiError } from '../../lib/api/client'
 import { useLiveDevices } from '../live/useLive'
 import { errText } from '../live/errors'
 import {
+  buildExternalSessionsQuery,
   reconcileSelectionAfterLoad,
   rowKeyOf,
   toggleRowSelection,
@@ -62,9 +63,11 @@ export function ImportSessionModal({
   const [deviceId, setDeviceId] = useState('')
   const [agentFilter, setAgentFilter] = useState('')
   const [query, setQuery] = useState('')
+  const [showBackgroundPlugins, setShowBackgroundPlugins] = useState(false)
   const [limit, setLimit] = useState(200)
   const [items, setItems] = useState<ExternalSessionRow[]>([])
   const [totalCount, setTotalCount] = useState<number | null>(null)
+  const [hiddenBackgroundCount, setHiddenBackgroundCount] = useState(0)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
   const [importingKey, setImportingKey] = useState<string | null>(null)
@@ -89,6 +92,8 @@ export function ImportSessionModal({
       setSelectedByKey(new Map())
       anchorKeyRef.current = null
       setQuery('')
+      setShowBackgroundPlugins(false)
+      setHiddenBackgroundCount(0)
       setLimit(200)
       setAgentFilter(initialAgentId ?? '')
       if (initialDeviceId && onlineDevices.some((d) => d.id === initialDeviceId)) {
@@ -131,36 +136,47 @@ export function ImportSessionModal({
     setLoading(true)
     setError('')
     try {
-      const res = await hubClient.get<{ sessions: ExternalSessionRow[]; total?: number }>(
+      const res = await hubClient.get<{
+        sessions: ExternalSessionRow[]
+        total?: number
+        hiddenBackgroundCount?: number
+      }>(
         `/api/v1/devices/${encodeURIComponent(deviceId)}/external-sessions`,
         {
-          query: {
-            ...(agentFilter ? { agentId: agentFilter } : {}),
-            ...(query.trim() ? { query: query.trim() } : {}),
-            limit: String(limit),
-          },
+          query: buildExternalSessionsQuery({
+            agentFilter,
+            query,
+            limit,
+            includeBackgroundPlugins: showBackgroundPlugins,
+          }),
         },
       )
       if (seq !== requestSeqRef.current) return
       const list = Array.isArray(res.sessions) ? res.sessions : []
       setItems(list)
       setTotalCount(typeof res.total === 'number' && Number.isFinite(res.total) ? res.total : list.length)
+      setHiddenBackgroundCount(
+        typeof res.hiddenBackgroundCount === 'number' && Number.isFinite(res.hiddenBackgroundCount) && res.hiddenBackgroundCount > 0
+          ? res.hiddenBackgroundCount
+          : 0,
+      )
       setSelectedByKey((cur) => reconcileSelectionAfterLoad(cur, list))
     } catch (e) {
       if (seq !== requestSeqRef.current) return
       setError(isApiError(e) ? errText(t, e.code, e.details, e.message) : errText(t, 'E_NETWORK'))
       setItems([])
       setTotalCount(null)
+      setHiddenBackgroundCount(0)
     } finally {
       if (seq === requestSeqRef.current) setLoading(false)
     }
-  }, [deviceId, agentFilter, query, limit, t])
+  }, [deviceId, agentFilter, query, showBackgroundPlugins, limit, t])
 
   useEffect(() => {
     if (!open || !deviceId) return
     const timer = window.setTimeout(() => { void loadSessions() }, 180)
     return () => window.clearTimeout(timer)
-  }, [open, deviceId, agentFilter, query, limit, loadSessions])
+  }, [open, deviceId, agentFilter, query, showBackgroundPlugins, limit, loadSessions])
 
   const importableItems = useMemo(() => items.filter((r) => !r.importedSessionId), [items])
   const selectedRows = useMemo(() => [...selectedByKey.values()], [selectedByKey])
@@ -344,6 +360,26 @@ export function ImportSessionModal({
               </Button>
             </div>
 
+            <div className="chat-import-filterbar">
+              <label className="chat-import-toggle">
+                <input
+                  type="checkbox"
+                  className="chat-import-check"
+                  checked={showBackgroundPlugins}
+                  disabled={batchImporting || importingKey !== null}
+                  onChange={(e) => { setShowBackgroundPlugins(e.target.checked); setLimit(200) }}
+                />
+                <span>{t('chat.import.showBackgroundPlugins')}</span>
+              </label>
+              <span className="chat-import-filter-hint">
+                {showBackgroundPlugins
+                  ? t('chat.import.showingBackgroundHint')
+                  : hiddenBackgroundCount > 0
+                    ? t('chat.import.hiddenBackgroundHint', { n: hiddenBackgroundCount })
+                    : t('chat.import.filterSyntaxHint')}
+              </span>
+            </div>
+
             {(importableItems.length > 0 || selectedRows.length > 0 || remainingMore > 0) && !loading && (
               <div className="chat-import-selbar">
                 <span className="chat-import-selbar-text">
@@ -391,7 +427,21 @@ export function ImportSessionModal({
               {loading ? (
                 <p className="settings-hint">{t('common.loading')}</p>
               ) : items.length === 0 ? (
-                <p className="settings-hint">{t('chat.import.empty')}</p>
+                !showBackgroundPlugins && hiddenBackgroundCount > 0 ? (
+                  <div className="chat-import-empty-hidden">
+                    <p className="settings-hint">{t('chat.import.emptyHiddenBackground', { n: hiddenBackgroundCount })}</p>
+                    <button
+                      type="button"
+                      className="chat-import-selbar-btn"
+                      disabled={batchImporting || importingKey !== null}
+                      onClick={() => { setShowBackgroundPlugins(true); setLimit(200) }}
+                    >
+                      {t('chat.import.revealHiddenBackground', { n: hiddenBackgroundCount })}
+                    </button>
+                  </div>
+                ) : (
+                  <p className="settings-hint">{t('chat.import.empty')}</p>
+                )
               ) : (
                 <>
                   {items.map((row) => {
@@ -429,6 +479,13 @@ export function ImportSessionModal({
                               {row.title || t('chat.new.untitled')}
                             </span>
                             {row.sourceLabel && <Pill>{row.sourceLabel}</Pill>}
+                            {row.isBackgroundPlugin && (
+                              <Pill>
+                                {row.backgroundPlugin && row.backgroundPlugin !== 'observer'
+                                  ? t('chat.import.backgroundPluginNamed', { plugin: row.backgroundPlugin })
+                                  : t('chat.import.backgroundPlugin')}
+                              </Pill>
+                            )}
                             {row.matchedProjectName && (
                               <Pill tone="accent">
                                 <FolderKanban size={11} aria-hidden />

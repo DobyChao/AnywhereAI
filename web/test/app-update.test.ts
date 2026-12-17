@@ -1,5 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { build } from 'esbuild'
 import zhUpdate from '../src/i18n/zh/update.ts'
 import enUpdate from '../src/i18n/en/update.ts'
 import {
@@ -13,17 +16,21 @@ import {
   isNewerVersion,
   isRemoteServerOutdated,
   isSafeHttpsUrl,
+  isSelfUpgradeApplyingActive,
+  isSelfUpgradeDoneForTarget,
   makeIdleServerAutoState,
   managedServerMatchesUrl,
   nextSnoozePrefs,
   normalizeClientRelease,
   parseReleaseNotesBlocks,
   quotePosixShellUrl,
+  reconcileServerSelfUpgrade,
   resolveClientAutoSshCandidate,
   shouldOfferLinkedServerUpgrade,
   REMINDER_BACKOFF_MS,
   DEFAULT_RELEASES_PAGE_URL,
   type RemoteServerUpdateSummary,
+  type ServerSelfUpgradeInfo,
 } from '../src/features/update/updateModel.ts'
 
 test('updateModel: semver comparison & badge visibility auto-clear once upgraded', () => {
@@ -643,4 +650,457 @@ test('updateModel: Plan B silent background staging, zero-SSH self-upgrade paral
     ),
     true,
   )
+})
+
+test('updateModel: stale post-cutover applying/staged/error states converge cleanly once live server reaches target version', () => {
+  const baseApplying: ServerSelfUpgradeInfo = {
+    supported: true,
+    phase: 'applying',
+    currentVersion: '0.1.7',
+    targetVersion: '0.1.7',
+    stagedVersion: null,
+    staged: null,
+    progress: { phase: 'verify', percent: 92, message: 'Starting Chief Super Agent...' },
+    lastResult: null,
+    error: null,
+    activeSessionsCount: 0,
+    updatedAt: Date.now(),
+  }
+
+  // 1. Live server ALREADY runs 0.1.7 while upgrade-server.sh is still finishing post-healthz cleanup:
+  //    serverApplying & badge MUST converge immediately to false!
+  const convergedServer: RemoteServerUpdateSummary = {
+    mode: 'remote',
+    connected: true,
+    serverUrl: 'https://hub.example.com',
+    currentVersion: '0.1.7',
+    latestVersion: '0.1.7',
+    canAutoSsh: false,
+    autoSshLabel: null,
+    autoSshReason: null,
+    selfUpgrade: baseApplying,
+    autoState: makeIdleServerAutoState(),
+  }
+  assert.equal(isSelfUpgradeApplyingActive(convergedServer, '0.1.7'), false)
+  const combinedConverged = deriveCombinedUpdateStatus(
+    { phase: 'up-to-date', currentVersion: '0.1.7', latestVersion: '0.1.7', webHotUpdate: null },
+    convergedServer,
+  )
+  assert.equal(combinedConverged.serverApplying, false)
+  assert.equal(combinedConverged.serverBusy, false)
+  assert.equal(combinedConverged.serverUpToDate, true)
+  assert.equal(combinedConverged.serverOnlyUpdate, false)
+  assert.equal(
+    hasVisibleUpdateBadge(
+      { phase: 'up-to-date', currentVersion: '0.1.7', latestVersion: '0.1.7', webHotUpdate: null },
+      convergedServer,
+    ),
+    false,
+  )
+
+  // 2. While live server is still on 0.1.6 (< target 0.1.7), applying remains genuinely active
+  const stillApplying: RemoteServerUpdateSummary = {
+    ...convergedServer,
+    currentVersion: '0.1.6',
+    selfUpgrade: { ...baseApplying, currentVersion: '0.1.6' },
+  }
+  assert.equal(isSelfUpgradeApplyingActive(stillApplying, '0.1.7'), true)
+  assert.equal(
+    hasVisibleUpdateBadge(
+      { phase: 'up-to-date', currentVersion: '0.1.7', latestVersion: '0.1.7', webHotUpdate: null },
+      stillApplying,
+    ),
+    true,
+  )
+
+  // 3. reconcileServerSelfUpgrade converges applying -> done both on live selfUpgrade AND on /healthz fallback (liveSelfUpgrade=null)
+  const recDirect = reconcileServerSelfUpgrade('0.1.7', baseApplying, null, false, '0.1.7')
+  assert.equal(recDirect?.phase, 'done')
+  assert.equal(recDirect?.lastResult?.ok, true)
+  assert.equal(recDirect?.lastResult?.toVersion, '0.1.7')
+
+  const recFallback = reconcileServerSelfUpgrade('0.1.7', null, { ...baseApplying, currentVersion: '0.1.6' }, false, '0.1.7')
+  assert.equal(recFallback?.phase, 'done')
+  assert.equal(recFallback?.currentVersion, '0.1.7')
+
+  // 4. Stale staged/staging/error for already-installed version clear cleanly to idle
+  const recStaged = reconcileServerSelfUpgrade(
+    '0.1.7',
+    { ...baseApplying, phase: 'staged', stagedVersion: '0.1.7', staged: { version: '0.1.7', sha256: 'a'.repeat(64), hasMigrations: false, newMigrationsCount: 0, stagedAt: null } },
+    null,
+    false,
+    '0.1.7',
+  )
+  assert.equal(recStaged?.phase, 'idle')
+  assert.equal(recStaged?.staged, null)
+
+  const recErr = reconcileServerSelfUpgrade(
+    '0.1.7',
+    { ...baseApplying, phase: 'error', error: { code: 'E_SERVER_UPGRADE_FAILED', message: 'old error' } },
+    null,
+    false,
+    '0.1.7',
+  )
+  assert.equal(recErr?.phase, 'idle')
+  assert.equal(recErr?.error, null)
+
+  // 5. isSelfUpgradeDoneForTarget handles explicit target, null target with done result, and null target with newer live version
+  assert.equal(isSelfUpgradeDoneForTarget('0.1.7', baseApplying, '0.1.7'), true)
+  assert.equal(isSelfUpgradeDoneForTarget('0.1.6', baseApplying, '0.1.7'), false)
+  assert.equal(isSelfUpgradeDoneForTarget(null, { ...baseApplying, phase: 'done', lastResult: { ok: true, toVersion: '0.1.7' } }, null), true)
+  assert.equal(isSelfUpgradeDoneForTarget('0.1.7', null, null, '0.1.6'), true)
+})
+
+test('useAppUpdate store: post-restart watcher, passive applying auto-poll, SSE reconnect refresh, and cadence constants', async () => {
+  const webRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+  const prevWindow = (globalThis as Record<string, unknown>).window
+  const prevDocument = (globalThis as Record<string, unknown>).document
+  const prevLocalStorage = (globalThis as Record<string, unknown>).localStorage
+  const prevSessionStorage = (globalThis as Record<string, unknown>).sessionStorage
+  const prevFetch = globalThis.fetch
+
+  const winListeners = new Map<string, Set<(...a: unknown[]) => void>>()
+  const docListeners = new Map<string, Set<(...a: unknown[]) => void>>()
+  const storeMap = new Map<string, string>()
+  const sessMap = new Map<string, string>()
+
+  const streamStateListeners = new Set<(state: string) => void>()
+  let mockStreamState = 'reconnecting'
+  let versionResponse: { status: number; body: Record<string, unknown> } | 'throw' = 'throw'
+  let versionCalls = 0
+  let onStateCallback: ((st: Record<string, unknown>) => void) | null = null
+
+  const makeStorage = (m: Map<string, string>) => ({
+    getItem: (k: string) => m.get(k) ?? null,
+    setItem: (k: string, v: string) => { m.set(k, String(v)) },
+    removeItem: (k: string) => { m.delete(k) },
+    clear: () => { m.clear() },
+  })
+  const makeTarget = (map: Map<string, Set<(...a: unknown[]) => void>>) => ({
+    addEventListener: (ev: string, fn: (...a: unknown[]) => void) => {
+      if (!map.has(ev)) map.set(ev, new Set())
+      map.get(ev)!.add(fn)
+    },
+    removeEventListener: (ev: string, fn: (...a: unknown[]) => void) => {
+      map.get(ev)?.delete(fn)
+    },
+    dispatchEvent: (ev: Event) => {
+      for (const fn of map.get(ev.type) ?? []) fn(ev)
+      return true
+    },
+  })
+
+  try {
+    const winObj: Record<string, unknown> = {
+      ...makeTarget(winListeners),
+      location: { protocol: 'http:', origin: 'http://127.0.0.1:41234', href: 'http://127.0.0.1:41234/', hash: '' },
+      setTimeout: globalThis.setTimeout,
+      clearTimeout: globalThis.clearTimeout,
+      setInterval: globalThis.setInterval,
+      clearInterval: globalThis.clearInterval,
+      sessionStorage: makeStorage(sessMap),
+      localStorage: makeStorage(storeMap),
+      aaUpdater: {
+        getState: async () => ({
+          ok: true,
+          value: {
+            phase: 'up-to-date',
+            currentVersion: '0.1.7',
+            platform: 'darwin',
+            arch: 'arm64',
+            platformKey: 'darwin-arm64',
+            mode: 'in-app',
+            canInstallInApp: true,
+            inAppUnavailableReason: null,
+            latestVersion: '0.1.7',
+            tag: 'v0.1.7',
+            publishedAt: null,
+            releaseNotes: '',
+            releaseUrl: DEFAULT_RELEASES_PAGE_URL,
+            downloadUrl: null,
+            downloadFilename: null,
+            downloadSize: 0,
+            downloadSha256: null,
+            checkedAt: Date.now(),
+            progress: null,
+            error: null,
+            justUpdated: null,
+            reminder: { skippedVersion: null, snoozeUntil: 0, snoozeCount: 0, shouldPrompt: false },
+            serverManifest: null,
+            webHotUpdate: null,
+          },
+        }),
+        onState: (cb: (st: Record<string, unknown>) => void) => { onStateCallback = cb; return () => {} },
+        getServerContext: async () => ({
+          ok: true,
+          value: {
+            mode: 'remote',
+            connected: true,
+            serverUrl: 'https://hub.example.test',
+            managedServer: null,
+            sshHosts: [],
+            sshKeys: [],
+            latestServerRelease: { version: '0.1.7', tag: 'v0.1.7' },
+            latestVersion: '0.1.7',
+            upgrading: false,
+            canAutoSsh: false,
+            autoSshLabel: null,
+            autoSshReason: 'no_ssh_config',
+            autoState: makeIdleServerAutoState(),
+          },
+        }),
+        getServerAutoState: async () => ({ ok: true, value: makeIdleServerAutoState() }),
+        onServerAutoState: () => () => {},
+        onServerProgress: () => () => {},
+        resetServerAutoState: async () => ({ ok: true, value: makeIdleServerAutoState() }),
+        confirmWebBundle: async () => ({ ok: true, value: {} }),
+        clearJustUpdated: async () => ({ ok: true, value: {} }),
+      },
+    }
+    ;(globalThis as Record<string, unknown>).window = winObj
+    ;(globalThis as Record<string, unknown>).document = { ...makeTarget(docListeners), visibilityState: 'visible' }
+    ;(globalThis as Record<string, unknown>).localStorage = makeStorage(storeMap)
+    ;(globalThis as Record<string, unknown>).sessionStorage = makeStorage(sessMap)
+    storeMap.set('aa.hub', JSON.stringify({ url: 'https://hub.example.test', token: 'tok-test' }))
+
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.includes('/api/v1/server/version')) {
+        versionCalls += 1
+        if (versionResponse === 'throw') throw new Error('ECONNREFUSED')
+        return new Response(JSON.stringify(versionResponse.body), {
+          status: versionResponse.status,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (url.includes('/api/v1/healthz')) {
+        if (versionResponse === 'throw' || versionResponse.status >= 500) {
+          return new Response('down', { status: 502 })
+        }
+        return new Response(JSON.stringify({ ok: true, version: versionResponse.body.version }), { status: 200 })
+      }
+      return new Response('{}', { status: 404 })
+    }) as typeof fetch
+
+    const out = await build({
+      stdin: {
+        contents: `
+          export * from './src/features/update/useAppUpdate.ts'
+          export * from './src/features/update/updateModel.ts'
+        `,
+        resolveDir: webRoot,
+        loader: 'ts',
+      },
+      bundle: true,
+      format: 'esm',
+      platform: 'node',
+      write: false,
+      plugins: [
+        {
+          name: 'mock-stream-and-react',
+          setup(b) {
+            b.onResolve({ filter: /^react$/ }, () => ({ path: 'react', namespace: 'mock-react' }))
+            b.onLoad({ filter: /.*/, namespace: 'mock-react' }, () => ({
+              contents: `
+                export const useEffect = (fn) => { try { fn() } catch {} };
+                export const useSyncExternalStore = (sub, get) => { const unsub = sub(() => {}); const v = get(); unsub?.(); return v; };
+                export const useCallback = (fn) => fn;
+                export const useMemo = (fn) => fn();
+                export const useRef = (v) => ({ current: v });
+                export const useState = (v) => [typeof v === 'function' ? v() : v, () => {}];
+              `,
+              loader: 'js',
+            }))
+            b.onLoad({ filter: /src\/lib\/api\/clientStream\.ts$/ }, () => ({
+              contents: `
+                export const clientStream = () => ({
+                  get state() { return globalThis.__aaTestStreamState?.get?.() ?? 'idle' },
+                  onState(fn) { globalThis.__aaTestStreamState?.add?.(fn); return () => {} },
+                })
+              `,
+              loader: 'js',
+            }))
+          },
+        },
+      ],
+    })
+
+    ;(globalThis as Record<string, unknown>).__aaTestStreamState = {
+      get: () => mockStreamState,
+      add: (fn: (st: string) => void) => streamStateListeners.add(fn),
+    }
+
+    const modUrl = `data:text/javascript;base64,${Buffer.from(out.outputFiles[0]!.text).toString('base64')}`
+    const mod = await import(modUrl) as {
+      MOBILE_CHECK_INTERVAL_MS: number
+      RESUME_MIN_GAP_MS: number
+      getAppUpdateSnapshot: () => {
+        state: Record<string, unknown>
+        serverSummary: RemoteServerUpdateSummary
+        postRestartSync: { status: string; toServerVersion: string | null } | null
+      }
+      startPostRestartServerWatcher: (notice: Record<string, unknown>, opts?: { pollIntervalMs?: number; timeoutMs?: number }) => void
+      refreshServerUpdateInfo: () => Promise<RemoteServerUpdateSummary>
+      wakeServerWatchers: () => void
+      clearPostRestartSync: () => void
+      hasVisibleUpdateBadge: typeof hasVisibleUpdateBadge
+      useAppUpdate: () => unknown
+      __resetAppUpdateForTests: () => void
+    }
+
+    // Cadence constants updated to responsive 30m periodic / 15m foreground cooldown
+    assert.equal(mod.MOBILE_CHECK_INTERVAL_MS, 30 * 60 * 1000)
+    assert.equal(mod.RESUME_MIN_GAP_MS, 15 * 60 * 1000)
+
+    // Trigger initOnce() by calling useAppUpdate() (subscribes our mocked store & stream listeners)
+    mod.useAppUpdate()
+    await new Promise((r) => setTimeout(r, 30))
+
+    // Scenario A: Client restarted to 0.1.7 while server is down, then server comes up on 0.1.7
+    // with daemon STILL reporting trailing phase='applying' during post-healthz cleanup.
+    // Waking via SSE reconnect MUST converge postRestartSync AND serverSummary immediately (zero stuck badge)!
+    versionResponse = 'throw'
+    mod.startPostRestartServerWatcher(
+      {
+        fromVersion: '0.1.6',
+        toVersion: '0.1.7',
+        completedAt: Date.now(),
+        serverUpgrade: { triggered: true, fromVersion: '0.1.6', toVersion: '0.1.7' },
+      },
+      { pollIntervalMs: 5_000, timeoutMs: 10_000 },
+    )
+    assert.equal(mod.getAppUpdateSnapshot().postRestartSync?.status, 'waiting')
+    await new Promise((r) => setTimeout(r, 30))
+
+    // Server boots on 0.1.7 (daemon still transiently says applying) + SSE stream reconnects to live!
+    versionResponse = {
+      status: 200,
+      body: {
+        version: '0.1.7',
+        selfUpgrade: {
+          supported: true,
+          phase: 'applying',
+          currentVersion: '0.1.7',
+          targetVersion: '0.1.7',
+          stagedVersion: null,
+          staged: null,
+          progress: { phase: 'verify', percent: 92, message: 'Starting Chief' },
+          lastResult: null,
+          error: null,
+          activeSessionsCount: 0,
+          updatedAt: Date.now(),
+        },
+      },
+    }
+    mockStreamState = 'live'
+    for (const fn of streamStateListeners) fn('live')
+
+    const deadlineA = Date.now() + 1_500
+    while (mod.getAppUpdateSnapshot().postRestartSync?.status === 'waiting' && Date.now() < deadlineA) {
+      await new Promise((r) => setTimeout(r, 15))
+    }
+    const snapA = mod.getAppUpdateSnapshot()
+    assert.equal(snapA.postRestartSync?.status, 'done', 'post-restart watcher must converge immediately on reconnect')
+    assert.equal(snapA.serverSummary.currentVersion, '0.1.7')
+    assert.equal(snapA.serverSummary.selfUpgrade?.phase, 'done', 'trailing applying must reconcile to done once live version >= target')
+    mod.clearPostRestartSync()
+    assert.equal(
+      mod.hasVisibleUpdateBadge(
+        { phase: 'up-to-date', currentVersion: '0.1.7', latestVersion: '0.1.7', webHotUpdate: null },
+        mod.getAppUpdateSnapshot().serverSummary,
+      ),
+      false,
+      'top-bar update badge must disappear immediately after convergence',
+    )
+
+    // Scenario B: Passive `refreshServerUpdateInfo` observes server genuinely applying 0.1.6 -> 0.1.7
+    // without justUpdated, and auto-polls + converges via wake when 0.1.7 comes online!
+    mod.__resetAppUpdateForTests()
+    versionResponse = {
+      status: 200,
+      body: {
+        version: '0.1.6',
+        selfUpgrade: {
+          supported: true,
+          phase: 'applying',
+          currentVersion: '0.1.6',
+          targetVersion: '0.1.7',
+          stagedVersion: null,
+          staged: null,
+          progress: { phase: 'backup', percent: 50, message: 'Backing up' },
+          lastResult: null,
+          error: null,
+          activeSessionsCount: 0,
+          updatedAt: Date.now(),
+        },
+      },
+    }
+    const midSnap = await mod.refreshServerUpdateInfo()
+    assert.equal(midSnap.currentVersion, '0.1.6')
+    assert.equal(midSnap.selfUpgrade?.phase, 'applying')
+
+    // Now server finishes upgrade to 0.1.7 and SSE reconnect wakes the passive applying watcher!
+    versionResponse = {
+      status: 200,
+      body: {
+        version: '0.1.7',
+        selfUpgrade: {
+          supported: true,
+          phase: 'done',
+          currentVersion: '0.1.7',
+          targetVersion: '0.1.7',
+          stagedVersion: null,
+          staged: null,
+          progress: { phase: 'done', percent: 100, message: 'Done' },
+          lastResult: { ok: true, fromVersion: '0.1.6', toVersion: '0.1.7' },
+          error: null,
+          activeSessionsCount: 0,
+          updatedAt: Date.now(),
+        },
+      },
+    }
+    mod.wakeServerWatchers()
+    const deadlineB = Date.now() + 1_500
+    while (mod.getAppUpdateSnapshot().serverSummary.currentVersion !== '0.1.7' && Date.now() < deadlineB) {
+      await new Promise((r) => setTimeout(r, 15))
+    }
+    const snapB = mod.getAppUpdateSnapshot()
+    assert.equal(snapB.serverSummary.currentVersion, '0.1.7')
+    assert.equal(snapB.serverSummary.selfUpgrade?.phase, 'done')
+    assert.equal(snapB.serverSummary.autoState.phase, 'done')
+
+    // Scenario C: Standalone SSE reconnect from offline -> live triggers server version refresh automatically
+    const callsBeforeReconnect = versionCalls
+    mockStreamState = 'offline'
+    for (const fn of streamStateListeners) fn('offline')
+    versionResponse = {
+      status: 200,
+      body: { version: '0.1.8', selfUpgrade: null },
+    }
+    // Wait for reconnect refresh throttle window only if needed -> here serverSummary is up to date,
+    // mark outdated first via onState so reconnect refreshes immediately!
+    onStateCallback?.({
+      ...mod.getAppUpdateSnapshot().state,
+      latestVersion: '0.1.8',
+    })
+    await new Promise((r) => setTimeout(r, 25))
+    mockStreamState = 'live'
+    for (const fn of streamStateListeners) fn('live')
+    await new Promise((r) => setTimeout(r, 40))
+    assert.ok(versionCalls > callsBeforeReconnect, 'SSE reconnect to live must refresh /api/v1/server/version')
+    assert.equal(mod.getAppUpdateSnapshot().serverSummary.currentVersion, '0.1.8')
+
+    mod.__resetAppUpdateForTests()
+  } finally {
+    delete (globalThis as Record<string, unknown>).__aaTestStreamState
+    if (prevWindow === undefined) delete (globalThis as Record<string, unknown>).window
+    else (globalThis as Record<string, unknown>).window = prevWindow
+    if (prevDocument === undefined) delete (globalThis as Record<string, unknown>).document
+    else (globalThis as Record<string, unknown>).document = prevDocument
+    if (prevLocalStorage === undefined) delete (globalThis as Record<string, unknown>).localStorage
+    else (globalThis as Record<string, unknown>).localStorage = prevLocalStorage
+    if (prevSessionStorage === undefined) delete (globalThis as Record<string, unknown>).sessionStorage
+    else (globalThis as Record<string, unknown>).sessionStorage = prevSessionStorage
+    globalThis.fetch = prevFetch
+  }
 })

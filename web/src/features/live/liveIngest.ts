@@ -7,10 +7,10 @@
  * because the mux has no replay and forwards no `reset` frames.
  */
 import { clientStream, type ClientFrame, type ClientStreamState } from '../../lib/api/clientStream'
-import { getHub, hubKey, onHubChange } from '../../lib/api/hub'
+import { getHub, hubKey, onHubChange, stableHubKey } from '../../lib/api/hub'
 import type { SessionEvent, SessionMeta } from '../../lib/api/protocol'
-import { refreshOpenSessions, storeApplyEventBatch, storeApplyFrame, storeClear, storeMarkAllStale } from './sessionStore'
-import { patchCachedSessionLifecycle, patchCachedSessionMeta } from './useLive'
+import { refreshOpenSessions, storeApplyEventBatch, storeApplyFrame, storeClear, storeDropSession, storeMarkAllStale } from './sessionStore'
+import { patchCachedSessionLifecycle, patchCachedSessionMeta, removeCachedSession } from './useLive'
 import { docSync } from './docSync'
 
 let installed = false
@@ -104,6 +104,14 @@ function onFrame(frame: ClientFrame): void {
       pendingLifecycle.set(bucketKey, { hk, event: msg.event })
       scheduleListPatchFlush()
     }
+    return
+  }
+  if (msg.type === 'session_deleted') {
+    pendingEvents.delete(bucketKey)
+    pendingMeta.delete(bucketKey)
+    pendingLifecycle.delete(bucketKey)
+    storeDropSession(hk, msg.sessionId)
+    removeCachedSession(hk, msg.sessionId, `live:${stableHubKey(hub)}:sessions`)
     return
   }
   // Barrier frame (`meta` / `queue` / `reset`): flush any queued events for this session first to preserve strict ordering.

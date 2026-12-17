@@ -14,7 +14,16 @@ import { DraftEmitter } from '../src/adapters/emitter.ts'
 import type { AgentAdapter } from '../src/adapters/types.ts'
 import { resolveLocations } from '../src/locations/resolve.ts'
 import { fileTokenStore } from '../src/link/token-store.ts'
-import { parseResult, type MethodName, type ParamsOf, type ResultOf } from '@anywhereai/protocol'
+import { parseResult, WORKSPACE_DRIVES_ROOT, type MethodName, type ParamsOf, type ResultOf } from '@anywhereai/protocol'
+import {
+  canonicalWorkspacePathKey,
+  dedupeWorkspaceDirEntries,
+  listWindowsDrives,
+  normalizeWinDriveInput,
+  normalizeWinDriveLetter,
+  workspaceCrumbsFor,
+  workspaceParentFor,
+} from '../src/workspace-browse.ts'
 import { FakeHub, waitFor } from './helpers/fake-hub.ts'
 
 /** An in-process device whose default workspace sits inside its home (so browse crumbs start at home). */
@@ -224,4 +233,158 @@ test('session.configure remembers a switched directory first in recentProjects',
     assert.equal(list.recentProjects[0], made.cwd)
     assert.equal(new Set(list.recentProjects).size, list.recentProjects.length, 'recents never duplicate a directory')
   } finally { await d.cleanup() }
+})
+
+test('browse deduplicates sibling symlinks pointing to the same canonical directory and keeps real folder', async () => {
+  const d = await device()
+  try {
+    const docsDir = join(d.workspace, 'Documents')
+    const usersDir = join(d.workspace, 'Users')
+    const outsideDir = join(d.root, 'external-target')
+    mkdirSync(docsDir)
+    mkdirSync(usersDir)
+    mkdirSync(outsideDir)
+    // Mirror Windows NTFS legacy junctions (`My Documents` -> `Documents`, `Documents and Settings` -> `Users`)
+    // plus two symlinks pointing to the same external folder.
+    symlinkSync(docsDir, join(d.workspace, 'My Documents'))
+    symlinkSync(usersDir, join(d.workspace, 'Documents and Settings'))
+    symlinkSync(outsideDir, join(d.workspace, 'alpha-link'))
+    symlinkSync(outsideDir, join(d.workspace, 'zeta-link'))
+
+    const b = await d.call('node.workspace.browse', { path: d.workspace, showHidden: true })
+    assert.deepEqual(
+      b.entries.map((e: { name: string }) => e.name),
+      ['alpha-link', 'Documents', 'Users'],
+      'real directories win over sibling symlinks; duplicate symlinks to the same target collapse deterministically',
+    )
+    const paths = b.entries.map((e: { path: string }) => e.path)
+    assert.equal(new Set(paths).size, paths.length, 'no two entries may ever share the same canonical path')
+  } finally { await d.cleanup() }
+})
+
+test('POSIX device rejects WORKSPACE_DRIVES_ROOT and keeps / root without drivesRoot or parent', async () => {
+  if (process.platform === 'win32') return
+  const d = await device()
+  try {
+    await rejectsWith(d.call('node.workspace.browse', { path: WORKSPACE_DRIVES_ROOT }), 'E_VALIDATION')
+    const rootListing = await d.call('node.workspace.browse', { path: '/', showHidden: true })
+    assert.equal(rootListing.path, '/')
+    assert.equal(rootListing.parent, undefined)
+    assert.equal(rootListing.drivesRoot, undefined)
+  } finally { await d.cleanup() }
+})
+
+test('Windows workspace-browse helpers handle drive roots, bare drives, parent -> __drives__, crumbs, and junction dedup', () => {
+  // Bare drive normalization and drive letter casing
+  assert.equal(normalizeWinDriveInput('d:', true), 'D:\\')
+  assert.equal(normalizeWinDriveInput('D:', true), 'D:\\')
+  assert.equal(normalizeWinDriveInput('c:\\Users\\alice', true), 'C:\\Users\\alice')
+  assert.equal(normalizeWinDriveInput('d:/work/app', true), 'D:/work/app')
+  assert.equal(normalizeWinDriveInput('d:', false), 'd:')
+  assert.equal(normalizeWinDriveLetter('d:\\Demo_Code', true), 'D:\\Demo_Code')
+  assert.equal(normalizeWinDriveLetter('/Users/alice', false), '/Users/alice')
+
+  // Canonical keys are case/slash insensitive on Windows and exact on POSIX
+  assert.equal(canonicalWorkspacePathKey('C:\\Users\\Alice\\', true), canonicalWorkspacePathKey('c:/users/alice', true))
+  assert.equal(canonicalWorkspacePathKey('D:\\', true), canonicalWorkspacePathKey('d:/', true))
+  assert.notEqual(canonicalWorkspacePathKey('/Work', false), canonicalWorkspacePathKey('/work', false))
+
+  // Parent chain on Windows walks up to drive root and then to WORKSPACE_DRIVES_ROOT
+  assert.equal(workspaceParentFor('D:\\Demo_Code\\Sample-Data_01', true), 'D:\\Demo_Code')
+  assert.equal(workspaceParentFor('D:\\Demo_Code', true), 'D:\\')
+  assert.equal(workspaceParentFor('D:\\', true), WORKSPACE_DRIVES_ROOT)
+  assert.equal(workspaceParentFor('c:\\', true), WORKSPACE_DRIVES_ROOT)
+  assert.equal(workspaceParentFor('\\\\fileserver\\share\\sub', true), '\\\\fileserver\\share')
+  assert.equal(workspaceParentFor('\\\\fileserver\\share', true), WORKSPACE_DRIVES_ROOT)
+
+  // Parent chain on POSIX stays untouched
+  assert.equal(workspaceParentFor('/Users/alice', false), '/Users')
+  assert.equal(workspaceParentFor('/Users', false), '/')
+  assert.equal(workspaceParentFor('/', false), undefined)
+
+  // Crumbs on Windows
+  assert.deepEqual(workspaceCrumbsFor('D:\\Demo_Code\\Sample-Data_01', true, 100), [
+    { name: 'D:\\', path: 'D:\\' },
+    { name: 'Demo_Code', path: 'D:\\Demo_Code' },
+    { name: 'Sample-Data_01', path: 'D:\\Demo_Code\\Sample-Data_01' },
+  ])
+  assert.deepEqual(workspaceCrumbsFor('d:\\', true, 100), [{ name: 'D:\\', path: 'D:\\' }])
+  assert.deepEqual(workspaceCrumbsFor('\\\\fileserver\\share\\sub', true, 100), [
+    { name: '\\\\fileserver\\share', path: '\\\\fileserver\\share' },
+    { name: 'sub', path: '\\\\fileserver\\share\\sub' },
+  ])
+
+  // Windows NTFS legacy junction deduplication (root cause of React duplicate-key DOM leak)
+  assert.deepEqual(
+    dedupeWorkspaceDirEntries([
+      { name: 'Documents and Settings', path: 'C:\\Users', isSymlink: true },
+      { name: 'Program Files', path: 'C:\\Program Files', isSymlink: false },
+      { name: 'Users', path: 'c:\\Users', isSymlink: false },
+    ], true, 100),
+    [
+      { name: 'Program Files', path: 'C:\\Program Files' },
+      { name: 'Users', path: 'C:\\Users' },
+    ],
+  )
+  assert.deepEqual(
+    dedupeWorkspaceDirEntries([
+      { name: 'Default', path: 'C:\\Users\\Default', isSymlink: false },
+      { name: 'Default User', path: 'C:\\Users\\Default', isSymlink: true },
+      { name: 'Public', path: 'C:\\Users\\Public', isSymlink: false },
+    ], true, 100),
+    [
+      { name: 'Default', path: 'C:\\Users\\Default' },
+      { name: 'Public', path: 'C:\\Users\\Public' },
+    ],
+  )
+  assert.deepEqual(
+    dedupeWorkspaceDirEntries([
+      { name: 'Desktop', path: 'C:\\Users\\alice\\Desktop', isSymlink: false },
+      { name: 'Documents', path: 'C:\\Users\\alice\\Documents', isSymlink: false },
+      { name: 'My Documents', path: 'C:\\Users\\alice\\Documents', isSymlink: true },
+    ], true, 100),
+    [
+      { name: 'Desktop', path: 'C:\\Users\\alice\\Desktop' },
+      { name: 'Documents', path: 'C:\\Users\\alice\\Documents' },
+    ],
+  )
+})
+
+test('listWindowsDrives enumerates accessible directory drives in order and never hangs on stale network mounts', async () => {
+  const existing = new Set(['C:\\', 'D:\\', 'E:\\'])
+  const drives = await listWindowsDrives({
+    statFn: async (drivePath) => {
+      if (existing.has(drivePath)) return { isDirectory: () => true }
+      if (drivePath === 'F:\\') return { isDirectory: () => false }
+      throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
+    },
+    timeoutMs: 200,
+  })
+  assert.deepEqual(drives, [
+    { name: 'C:\\', path: 'C:\\', kind: 'drive' },
+    { name: 'D:\\', path: 'D:\\', kind: 'drive' },
+    { name: 'E:\\', path: 'E:\\', kind: 'drive' },
+  ])
+
+  // Simulated hung mapped network drive Z:\ must not block ready drives C:\ and D:\.
+  const started = Date.now()
+  let releaseHung: (() => void) | undefined
+  const bounded = await listWindowsDrives({
+    statFn: async (drivePath) => {
+      if (drivePath === 'C:\\' || drivePath === 'D:\\') return { isDirectory: () => true }
+      if (drivePath === 'Z:\\') {
+        await new Promise<void>((resolve) => { releaseHung = resolve })
+        throw new Error('ETIMEDOUT')
+      }
+      throw new Error('ENOENT')
+    },
+    timeoutMs: 40,
+  })
+  const elapsed = Date.now() - started
+  assert.deepEqual(bounded, [
+    { name: 'C:\\', path: 'C:\\', kind: 'drive' },
+    { name: 'D:\\', path: 'D:\\', kind: 'drive' },
+  ])
+  assert.ok(elapsed < 500, `expected bounded drive enumeration, took ${elapsed}ms`)
+  releaseHung?.()
 })

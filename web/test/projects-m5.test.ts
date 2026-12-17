@@ -644,11 +644,11 @@ test('workspaces deep-links, phoneImmersive & phoneProjects helpers match Featur
   assert.deepEqual(sorted.map((a) => a.kind), ['super', 'server-bot', 'cli'])
 
   const managedActions = pp.buildPhoneProjectActions({ hasBot: true, docPath: 'projects/a.md' }, (k) => k)
-  assert.deepEqual(managedActions.map((a) => a.id), ['newSession', 'settings', 'openDoc', 'archive'])
+  assert.deepEqual(managedActions.map((a) => a.id), ['newSession', 'settings', 'openDoc', 'archive', 'delete'])
   assert.equal(managedActions.at(-1)?.danger, true)
 
   const plainActions = pp.buildPhoneProjectActions({ hasBot: false, docPath: null }, (k) => k)
-  assert.deepEqual(plainActions.map((a) => a.id), ['newSession', 'settings', 'archive'])
+  assert.deepEqual(plainActions.map((a) => a.id), ['newSession', 'settings', 'archive', 'delete'])
 
   const listModel = pp.computePhoneChatListModel({
     projects: [

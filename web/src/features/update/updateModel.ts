@@ -810,11 +810,112 @@ export function resolveEffectiveServerVersion(server: RemoteServerUpdateSummary 
   if (!server) return null
   const isRemoteConnected = server.mode === 'remote' && server.connected
   const doneVer = isRemoteConnected && server.autoState?.phase === 'done' ? server.autoState.toVersion : null
+  const liveVer = server.currentVersion && parseSemver(server.currentVersion)
+    ? server.currentVersion
+    : (server.selfUpgrade?.currentVersion && parseSemver(server.selfUpgrade.currentVersion) ? server.selfUpgrade.currentVersion : null)
   if (doneVer && parseSemver(doneVer)) {
-    if (!server.currentVersion || !parseSemver(server.currentVersion)) return doneVer
-    return compareSemver(doneVer, server.currentVersion) >= 0 ? doneVer : server.currentVersion
+    if (!liveVer) return doneVer
+    return compareSemver(doneVer, liveVer) >= 0 ? doneVer : liveVer
   }
-  return server.currentVersion && parseSemver(server.currentVersion) ? server.currentVersion : null
+  return liveVer
+}
+
+export function reconcileServerSelfUpgrade(
+  liveVersion: string | null | undefined,
+  liveSelfUpgrade: ServerSelfUpgradeInfo | null | undefined,
+  prevSelfUpgrade: ServerSelfUpgradeInfo | null | undefined,
+  reset = false,
+  latestReleaseVersion?: string | null,
+): ServerSelfUpgradeInfo | null {
+  if (reset) return null
+  const base = liveSelfUpgrade ?? prevSelfUpgrade ?? null
+  if (!base) return null
+  const parsedLive = liveVersion ? parseSemver(liveVersion) : null
+  const parsedBaseCur = base.currentVersion ? parseSemver(base.currentVersion) : null
+  const effectiveVer = parsedLive?.raw ?? parsedBaseCur?.raw ?? null
+  if (!effectiveVer) return base
+
+  const rawTarget = base.targetVersion || latestReleaseVersion || null
+  const parsedTarget = rawTarget ? parseSemver(rawTarget) : null
+  const rawStaged = base.stagedVersion || base.staged?.version || null
+  const parsedStaged = rawStaged ? parseSemver(rawStaged) : null
+  const targetSatisfied = Boolean(parsedTarget && compareSemver(effectiveVer, parsedTarget.raw) >= 0)
+  const stagedSatisfied = Boolean(parsedStaged && compareSemver(effectiveVer, parsedStaged.raw) >= 0)
+
+  if (base.phase === 'applying' && targetSatisfied) {
+    return {
+      ...base,
+      currentVersion: effectiveVer,
+      phase: 'done',
+      stagedVersion: null,
+      staged: null,
+      error: null,
+      progress: { phase: 'done', percent: 100, message: '' },
+      lastResult: base.lastResult?.ok === true ? base.lastResult : { ok: true, toVersion: effectiveVer },
+    }
+  }
+  if ((base.phase === 'staged' || base.phase === 'staging') && (stagedSatisfied || (!parsedStaged && targetSatisfied))) {
+    return {
+      ...base,
+      currentVersion: effectiveVer,
+      phase: 'idle',
+      stagedVersion: null,
+      staged: null,
+      progress: null,
+    }
+  }
+  if (base.phase === 'error' && targetSatisfied) {
+    return {
+      ...base,
+      currentVersion: effectiveVer,
+      phase: 'idle',
+      error: null,
+      progress: null,
+    }
+  }
+  if (parsedLive && base.currentVersion !== parsedLive.raw) {
+    return { ...base, currentVersion: parsedLive.raw }
+  }
+  return base
+}
+
+export function isSelfUpgradeApplyingActive(
+  server: RemoteServerUpdateSummary | null | undefined,
+  latestReleaseVersion?: string | null,
+): boolean {
+  if (!server || server.mode !== 'remote' || !server.connected) return false
+  const su = server.selfUpgrade
+  if (!su?.supported || su.phase !== 'applying') return false
+  const target = su.targetVersion || server.latestVersion || latestReleaseVersion || null
+  const current = resolveEffectiveServerVersion(server)
+  if (current && target && parseSemver(current) && parseSemver(target) && compareSemver(current, target) >= 0) {
+    return false
+  }
+  return true
+}
+
+export function isSelfUpgradeDoneForTarget(
+  liveVersion: string | null | undefined,
+  su: ServerSelfUpgradeInfo | null | undefined,
+  targetVersion: string | null | undefined,
+  fromVersion?: string | null,
+): boolean {
+  const parsedLive = liveVersion ? parseSemver(liveVersion) : null
+  const parsedTarget = targetVersion ? parseSemver(targetVersion) : null
+  if (parsedLive && parsedTarget && compareSemver(parsedLive.raw, parsedTarget.raw) >= 0) {
+    return true
+  }
+  if (su?.phase === 'done' && su.lastResult?.ok === true) {
+    const parsedDone = su.lastResult.toVersion ? parseSemver(su.lastResult.toVersion) : null
+    if (!parsedTarget) return true
+    if (parsedDone && compareSemver(parsedDone.raw, parsedTarget.raw) >= 0) {
+      return true
+    }
+  }
+  if (!parsedTarget && parsedLive && fromVersion && parseSemver(fromVersion)) {
+    return compareSemver(parsedLive.raw, fromVersion) > 0
+  }
+  return false
 }
 
 export function isRemoteServerOutdated(
@@ -913,10 +1014,16 @@ export function deriveCombinedUpdateStatus(
       selfUpg?.phase === 'staged' &&
       selfUpg?.stagedVersion &&
       parseSemver(selfUpg.stagedVersion) &&
-      (!latestServerVersion || compareSemver(selfUpg.stagedVersion, latestServerVersion) >= 0),
+      (!latestServerVersion || compareSemver(selfUpg.stagedVersion, latestServerVersion) >= 0) &&
+      (!effectiveServerVersion || isNewerVersion(selfUpg.stagedVersion, effectiveServerVersion)),
   )
-  const serverStaging = Boolean(serverSelfUpgradeSupported && selfUpg?.phase === 'staging')
-  const serverApplying = Boolean(serverSelfUpgradeSupported && selfUpg?.phase === 'applying')
+  const stagingTarget = selfUpg?.targetVersion || latestServerVersion || null
+  const serverStaging = Boolean(
+    serverSelfUpgradeSupported &&
+      selfUpg?.phase === 'staging' &&
+      !(effectiveServerVersion && stagingTarget && parseSemver(stagingTarget) && compareSemver(effectiveServerVersion, stagingTarget) >= 0),
+  )
+  const serverApplying = isSelfUpgradeApplyingActive(server, latestServerVersion)
   const serverSelfError = Boolean(serverSelfUpgradeSupported && selfUpg?.phase === 'error' && serverOutdated)
   const canAutoUpgradeServer = Boolean(isRemoteConnected && (serverSelfUpgradeSupported || server?.canAutoSsh))
   const sshServerBusy = isRemoteConnected && (autoPhase === 'inspecting' || autoPhase === 'upgrading')
@@ -1003,9 +1110,10 @@ export function hasVisibleUpdateBadge(
     }
     const latestServerVer = server.latestVersion || st.serverManifest?.version || st.latestVersion || null
     const srvOutdated = isRemoteServerOutdated(server, latestServerVer)
+    const srvApplying = isSelfUpgradeApplyingActive(server, latestServerVer)
     if (
       server.selfUpgrade?.supported &&
-      (server.selfUpgrade.phase === 'applying' || (server.selfUpgrade.phase === 'error' && srvOutdated))
+      (srvApplying || (server.selfUpgrade.phase === 'error' && srvOutdated))
     ) {
       return true
     }

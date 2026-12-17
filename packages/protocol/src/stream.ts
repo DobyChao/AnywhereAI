@@ -10,6 +10,7 @@ export const StreamMsgSchema = z.discriminatedUnion('type', [
   looseObject({ type: z.literal('event'), event: SessionEventSchema }),
   looseObject({ type: z.literal('meta'), session: SessionMetaSchema }),
   looseObject({ type: z.literal('queue'), queue: SessionQueueStateSchema }),
+  looseObject({ type: z.literal('session_deleted'), sessionId: Id, projectId: Id.nullable().optional(), at: z.number().int().optional() }),
   looseObject({ type: z.literal('reset'), resetSeq: Seq, sessionId: Id.optional(), reason: z.string().max(200).optional() }),
   looseObject({ type: z.literal('subscribed'), sessionId: Id, asOfSeq: Seq }),
   looseObject({ type: z.literal('snapshot_required'), reason: z.string().max(200), asOfSeq: Seq }),
@@ -25,10 +26,11 @@ export const StreamMsgSchema = z.discriminatedUnion('type', [
     action: z.enum(['created', 'updated', 'deleted', 'tested', 'auth_changed', 'binding_changed']).optional(),
     at: z.number().int().optional(),
   }),
-  /** Project created / updated / archived / status updated: clients refetch projects & board. */
+  /** Project created / updated / archived / deleted / status updated: clients refetch projects & board. */
   looseObject({ type: z.literal('project_created'), projectId: Id, at: z.number().int().optional() }),
   looseObject({ type: z.literal('project_updated'), projectId: Id, at: z.number().int().optional() }),
   looseObject({ type: z.literal('project_archived'), projectId: Id, at: z.number().int().optional() }),
+  looseObject({ type: z.literal('project_deleted'), projectId: Id, at: z.number().int().optional() }),
   looseObject({ type: z.literal('project_status_updated'), projectId: Id, statusSummary: z.string().max(2_000).optional(), at: z.number().int().optional() }),
   /** Per-agent persisted session defaults (permission / mode / model / effort) changed: clients refetch agents. */
   looseObject({ type: z.literal('agent_preferences_updated'), deviceId: Id, agentId: Id, at: z.number().int().optional() }),

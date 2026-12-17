@@ -1721,6 +1721,22 @@ export function refreshOpenSessions(hub: string): void {
 
 /* ---------------- housekeeping / tests ---------------- */
 
+/** Drop one permanently deleted session from memory and persistent device cache. */
+export function storeDropSession(hub: string, sid: string): void {
+  const key = keyOf(hub, sid)
+  const entry = entries.get(key)
+  const space = entry?.space ?? (() => { const curHub = getHub(); return curHub ? stableHubKey(curHub) : '' })()
+  entries.delete(key)
+  hydration.delete(key)
+  prefetching.delete(key)
+  gapHealing.delete(key)
+  inflight.delete(key)
+  externalSyncTriedAt.delete(key)
+  open.get(hub)?.delete(sid)
+  if (space) void cacheDrop(space, sid).catch(() => undefined)
+  notify(hub, sid)
+}
+
 export function storeClear(hub?: string): void {
   if (hub === undefined) {
     entries.clear(); open.clear(); hydration.clear(); prefetching.clear(); gapHealing.clear()

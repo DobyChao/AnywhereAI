@@ -151,6 +151,10 @@ export const ExternalSessionItemSchema = looseObject({
   externalState: z.enum(['idle', 'running', 'waiting_user']).optional(),
   /** Non-agent background monitoring sub-mode observed from the native transcript. */
   workingMode: WorkingModeSchema.optional(),
+  /** True when identified as a background plugin observer session (e.g. claude-mem). */
+  isBackgroundPlugin: z.boolean().optional(),
+  /** Short identifier of the background plugin that created this session (e.g. 'claude-mem', 'observer'). */
+  backgroundPlugin: z.string().max(100).optional(),
 })
 export type ExternalSessionItem = z.infer<typeof ExternalSessionItemSchema>
 
@@ -159,10 +163,14 @@ export const SessionDiscoverParamsSchema = looseObject({
   cwd: z.string().max(4_096).optional(),
   query: z.string().max(500).optional(),
   limit: z.number().int().min(1).max(500).default(50),
+  /** When true, include background plugin observer sessions (e.g. claude-mem) hidden by default. */
+  includeBackgroundPlugins: z.boolean().optional(),
 })
 export const SessionDiscoverResultSchema = looseObject({
   sessions: z.array(ExternalSessionItemSchema).max(500),
   total: z.number().int().min(0).optional(),
+  /** Count of matching background plugin observer sessions hidden because `includeBackgroundPlugins` was false. */
+  hiddenBackgroundCount: z.number().int().min(0).optional(),
 })
 
 export const SessionImportHistoryParamsSchema = looseObject({
@@ -303,18 +311,29 @@ export const SessionsStatusResultSchema = looseObject({
 })
 
 // ── device workspaces (2026-11-22 workspace round) ───────────────────────────────────────────────────────────────
+/** Virtual root sentinel for enumerating available drive letters on Windows devices (never a valid filesystem path). */
+export const WORKSPACE_DRIVES_ROOT = '__drives__'
 /** Read-only listing of one device directory; `path` absent = the device's default workspace. */
 export const WorkspaceBrowseParamsSchema = looseObject({ path: z.string().max(4_096).optional(), showHidden: z.boolean().optional() })
-export const WorkspaceEntrySchema = looseObject({ name: z.string().min(1).max(500), path: z.string().min(1).max(4_096), hidden: z.boolean().optional() })
+export const WorkspaceEntrySchema = looseObject({
+  name: z.string().min(1).max(500),
+  path: z.string().min(1).max(4_096),
+  hidden: z.boolean().optional(),
+  kind: z.enum(['dir', 'drive']).optional(),
+})
 export const WorkspaceBrowseResultSchema = looseObject({
   path: z.string().max(4_096),
+  /** Listing view mode: `'dir'` (default) for a directory or `'drives'` for the Windows drive-letter root. */
+  kind: z.enum(['dir', 'drives']).optional(),
+  /** Virtual drives-root sentinel advertised by Windows devices so clients can jump to drive selection. */
+  drivesRoot: z.string().max(4_096).optional(),
   /** The device account's home directory (browsing starts from the device's own workspace). */
   home: z.string().max(4_096).optional(),
-  /** Parent directory, absent at a filesystem root. */
+  /** Parent directory (or `WORKSPACE_DRIVES_ROOT` at a Windows drive root), absent at POSIX `/` and drives root. */
   parent: z.string().max(4_096).optional(),
   /** Breadcrumb chain from the anchor (home when inside it) to `path`. */
   crumbs: z.array(looseObject({ name: z.string().max(500), path: z.string().max(4_096) })).max(100),
-  /** Directories only: a workspace is a directory. */
+  /** Directories (or Windows drives when `kind === 'drives'`). */
   entries: z.array(WorkspaceEntrySchema).max(2_000),
 })
 /** `parent` absent = the legacy project root (`<workspace>/projects/<name>`); present = inside the browsed folder. */

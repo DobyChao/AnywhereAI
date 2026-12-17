@@ -36,6 +36,7 @@ import { useLiveAgents, useLiveProjects, useLiveSessions } from '../../features/
 import { errText } from '../../features/live/errors'
 import { ProjectModal } from '../../features/chat/ProjectModal'
 import { collectProjectBotIds, isDeviceExecutionAgent } from '../../features/chat/botUi'
+import { matchesProjectDefaultAgent } from '../../features/chat/agentConfig'
 import { draftParamOf } from '../../features/chat/workspaces'
 import { localIso } from '../../data/mock'
 import { currentTime, ymd } from '../../lib/clock'
@@ -633,7 +634,7 @@ function DocsPageInner({ param, query, go }: PageProps) {
   const openProjectNewSession = useCallback((p: ProjectView) => {
     const candidates = liveAgents.data.filter((a) => isDeviceExecutionAgent(a, p.deviceId, projectBotIds))
     const preferred = p.defaultAgentId
-      ? candidates.find((a) => a.id === p.defaultAgentId || a.id === uiAgentId(p.deviceId, p.defaultAgentId!))
+      ? candidates.find((a) => matchesProjectDefaultAgent(a.id, p.defaultAgentId) || a.id === uiAgentId(p.deviceId, p.defaultAgentId!))
       : undefined
     const target = preferred ?? candidates[0]
     if (target) {

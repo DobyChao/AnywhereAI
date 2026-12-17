@@ -276,6 +276,7 @@ describe('server version visibility & update manifest proxy', () => {
     const socketPath = path.join(sockDir, 'u.sock')
     const seenDaemonCalls: Array<{ method: string; url: string; body: Record<string, unknown> }> = []
     let daemonPhase = 'idle'
+    let daemonTargetVersion = '9.9.9'
     const mockDaemon = http.createServer((req, res) => {
       const chunks: Buffer[] = []
       req.on('data', (c: Buffer) => chunks.push(c))
@@ -287,8 +288,8 @@ describe('server version visibility & update manifest proxy', () => {
           available: true,
           phase: daemonPhase,
           currentVersion: '0.1.5',
-          targetVersion: '9.9.9',
-          staged: daemonPhase === 'staged' ? { version: '9.9.9', sha256: 'c'.repeat(64), hasMigrations: false, newMigrationsCount: 0, stagedAt: '2026-12-14T00:00:00Z' } : null,
+          targetVersion: daemonTargetVersion,
+          staged: daemonPhase === 'staged' ? { version: daemonTargetVersion, sha256: 'c'.repeat(64), hasMigrations: false, newMigrationsCount: 0, stagedAt: '2026-12-14T00:00:00Z' } : null,
           progress: null,
           lastResult: { ok: false, code: 'E_SERVER_MIGRATION_FAILED', backupPath: '/var/lib/anywhereai/backups/upgrade-1', logTail: 'sensitive-host-log', detail: 'internal stack' },
           error: { code: 'E_SERVER_MIGRATION_FAILED', message: 'Migration failed', detail: 'internal stack' },
@@ -435,6 +436,48 @@ describe('server version visibility & update manifest proxy', () => {
         headers: { authorization: `Bearer ${ADMIN}` },
       })
       assert.equal(cancelRes.statusCode, 200)
+
+      // 3. Post-cutover state reconciliation: when Core is ALREADY running >= targetVersion,
+      //    trailing daemon `applying` MUST report `done`, and stale `error`/`staged` MUST clear to `idle`,
+      //    while a genuinely newer target (9.9.9) stays `applying`!
+      const liveCoreVersion = (verRes.json() as { version: string }).version
+      daemonTargetVersion = liveCoreVersion
+      daemonPhase = 'applying'
+      const recApplying = await env.app.inject({
+        method: 'GET',
+        url: '/api/v1/server/version',
+        headers: { authorization: `Bearer ${ADMIN}` },
+      })
+      assert.equal(recApplying.statusCode, 200)
+      const recApplyingJson = recApplying.json() as {
+        selfUpgrade?: { phase: string; lastResult?: { ok: boolean; toVersion?: string }; error?: unknown }
+      }
+      assert.equal(recApplyingJson.selfUpgrade?.phase, 'done')
+      assert.equal(recApplyingJson.selfUpgrade?.lastResult?.ok, true)
+      assert.equal(recApplyingJson.selfUpgrade?.lastResult?.toVersion, liveCoreVersion)
+      assert.equal(recApplyingJson.selfUpgrade?.error, null)
+
+      daemonPhase = 'error'
+      const recError = await env.app.inject({
+        method: 'GET',
+        url: '/api/v1/server/version',
+        headers: { authorization: `Bearer ${ADMIN}` },
+      })
+      assert.equal(recError.statusCode, 200)
+      const recErrorJson = recError.json() as { selfUpgrade?: { phase: string; error?: unknown } }
+      assert.equal(recErrorJson.selfUpgrade?.phase, 'idle')
+      assert.equal(recErrorJson.selfUpgrade?.error, null)
+
+      daemonTargetVersion = '9.9.9'
+      daemonPhase = 'applying'
+      const stillApplying = await env.app.inject({
+        method: 'GET',
+        url: '/api/v1/server/version',
+        headers: { authorization: `Bearer ${ADMIN}` },
+      })
+      assert.equal(stillApplying.statusCode, 200)
+      const stillApplyingJson = stillApplying.json() as { selfUpgrade?: { phase: string } }
+      assert.equal(stillApplyingJson.selfUpgrade?.phase, 'applying')
     } finally {
       await env.close()
       await new Promise<void>((r) => mockDaemon.close(() => r()))

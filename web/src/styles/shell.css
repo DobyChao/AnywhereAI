@@ -115,6 +115,10 @@
   -webkit-app-region: drag; app-region: drag;
   user-select: none; -webkit-user-select: none;
 }
+/* Defense-in-depth for macOS hiddenInset: reserve traffic-light clearance even before JS populates --strip-inset-left. */
+.topstrip[data-platform="darwin"] {
+  --tb-l: max(var(--strip-inset-left, 80px), env(titlebar-area-x, 0px));
+}
 .app-phone > .topstrip { display: flex; }
 .topstrip[data-panel-open="on"] { display: flex; }
 .topstrip[data-panel-open="on"] .strip-left { flex: 0 0 auto; }
@@ -157,7 +161,7 @@
 .topstrip .conn-badge-last, .topstrip .conn-badge-auth { display: none; }
 .topstrip .conn-badge-retry { min-height: 26px !important; min-width: 26px !important; }
 /* Full screen: the OS hides its buttons, so the strip may use the whole width. (native.ts also zeroes the values.) */
-.topstrip.is-fullscreen { --tb-l: 0px; --tb-r: 0px; }
+.topstrip.is-fullscreen,
 :root[data-fullscreen="on"] .topstrip { --tb-l: 0px; --tb-r: 0px; }
 /* Phone: the strip is the only top bar left, so it carries the status-bar safe area and the title. */
 .app-phone > .topstrip { height: calc(max(var(--strip-h, 44px), 48px) + var(--safe-top)); min-height: calc(max(var(--strip-h, 44px), 48px) + var(--safe-top)); padding-top: var(--safe-top); padding-left: var(--s3); padding-right: var(--s2); }
@@ -185,7 +189,7 @@
 /* ---------------- Unified 12px rounded workspace sheet with delicate 1px hairline + seamless left-rail fusion ---------------- */
 .app:not(.app-phone) > .topstrip {
   background: var(--bg);
-  border-bottom-color: transparent;
+  border-bottom: 0;
 }
 .app:not(.app-phone) > .topstrip[data-panel-open="on"] .strip-panel {
   border-left-color: transparent;

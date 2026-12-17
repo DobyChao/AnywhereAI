@@ -4,7 +4,7 @@
  *  flight) is recorded as `unknown` and is NEVER re-sent automatically (dev-standards §4.7) - the caller must verify and use a new clientMessageId.
  */
 import { randomUUID, createHash } from 'node:crypto'
-import { ProtocolError, QUEUE_LIMIT, FEATURES, LeaseTakenDetailsSchema, utf8ByteLength, LIMITS, isSuperAgentEligibleForMcp, isBuiltinMonitorBotName, isBuiltinReporterBotName, nativeModeForTier, tierForNativeMode, toolArgs, toolPaths, deliveryCapabilitiesOf, isUserQueueOrigin, type AgentDeliveryCapabilities, type AskMode, type BotExecutionMode, type BotPermissionMode, type BotRegistryRecord, type BotSwitchModeRequest, type BotSwitchModeResult, type DeliveryMode, type SessionMeta, type SessionQueueState, type DeliverParams, type DeliverResult, type NodeHello, type LiveSessionReport, type SessionStatusReport, type SessionEventDraft, type MethodName, type ParamsOf, type ResultOf, type Presence, type AgentCatalog, type AgentDecl, type ToolDecl, type JsonValue } from '@anywhereai/protocol'
+import { ProtocolError, QUEUE_LIMIT, FEATURES, LeaseTakenDetailsSchema, utf8ByteLength, LIMITS, isSuperAgentEligibleForMcp, isBuiltinMonitorBotName, isBuiltinReporterBotName, ENGINE_PERMISSION_CATALOGS, isNativePermissionMode, nativeModeForTier, permissionCatalogFor, tierForNativeMode, toolArgs, toolPaths, deliveryCapabilitiesOf, isUserQueueOrigin, type AgentDeliveryCapabilities, type AskMode, type BotExecutionMode, type BotPermissionMode, type BotRegistryRecord, type BotSwitchModeRequest, type BotSwitchModeResult, type DeliveryMode, type SessionMeta, type SessionQueueState, type DeliverParams, type DeliverResult, type NodeHello, type LiveSessionReport, type SessionStatusReport, type SessionEventDraft, type MethodName, type ParamsOf, type ResultOf, type Presence, type AgentCatalog, type AgentDecl, type ToolDecl, type JsonValue } from '@anywhereai/protocol'
 import { executeBotFallbackToDefault, executeBotModeSwitch, replayPendingRebindQueuesForDevice } from '../bots/switch.ts'
 import { loadActiveBuiltinBotPrompt } from '../bots/builtin-rules.ts'
 import { expectedMemoryToolsForKind } from '../bots/memory-mcp.ts'
@@ -132,8 +132,42 @@ function extractEventFilePaths(
 export const SINGLE_SESSION_KINDS: ReadonlySet<string> = new Set(['super', 'server-bot'])
 export const isSingleSessionKind = (kind: string): boolean => SINGLE_SESSION_KINDS.has(kind)
 
+const ALL_CONCRETE_NATIVE_MODES = new Set<string>(
+  ENGINE_PERMISSION_CATALOGS.flatMap((c) => c.modes.map((m) => m.id)),
+)
+const ACP_FALLBACK_MODES = new Set<string>(['default', 'accept-edits', 'auto', 'plan'])
+
+/** Strip optional `<deviceId>:` UI prefix from an agent id when it matches `deviceId`. */
+export function stripDeviceAgentPrefix(agentId: string | undefined | null, deviceId?: string | null): string | undefined {
+  const trimmed = typeof agentId === 'string' ? agentId.trim() : ''
+  if (!trimmed) return undefined
+  if (deviceId && trimmed.startsWith(`${deviceId}:`)) {
+    const stripped = trimmed.slice(deviceId.length + 1).trim()
+    return stripped || undefined
+  }
+  return trimmed
+}
+
+/**
+ * True when `modeId` is safe to apply on `engine` (rejects native modes belonging exclusively
+ * to another concrete engine, while preserving `plan` and unknown live custom CLI/ACP modes).
+ */
+export function isModeCompatibleWithEngine(engine: string | undefined, modeId: string | undefined | null): boolean {
+  if (!modeId) return false
+  if (modeId === 'plan') return true
+  if (!engine) return true
+  const cat = permissionCatalogFor(engine)
+  if (!cat) return true
+  if (cat.engine !== 'acp') {
+    if (isNativePermissionMode(engine, modeId)) return true
+    return !ALL_CONCRETE_NATIVE_MODES.has(modeId)
+  }
+  if (ACP_FALLBACK_MODES.has(modeId)) return true
+  return !ALL_CONCRETE_NATIVE_MODES.has(modeId)
+}
+
 /** Resolve the permission-modes catalog engine id from a device agent declaration (matches web `permissionEngineOf`). */
-function engineIdOfAgentDecl(decl: AgentDecl | undefined): string | undefined {
+export function engineIdOfAgentDecl(decl: AgentDecl | undefined): string | undefined {
   if (!decl) return undefined
   const rt = decl.engine?.runtime?.trim().toLowerCase()
   if (rt && rt !== 'acp') {
@@ -442,6 +476,8 @@ export class Hub {
   private readonly connectReconcileTimers = new Map<string, ReturnType<typeof setTimeout>>()
   /** Per-device sessions deferred on connect (`pendingOutboxSessions`) awaiting `core.outbox.drained` before reconciliation. */
   private readonly pendingOutboxReconcile = new Map<string, Set<string>>()
+  /** Bounded set of recently permanently-deleted session IDs so late offline device `core.session.upsert` frames never resurrect them. */
+  private readonly deletedSessionIds = new Set<string>()
   /** Digest store (core.digest.push + imported session summary extraction); set by boot, undefined in unit setups that do not need it. */
   digest: {
     push(deviceId: string, p: ParamsOf<'core.digest.push'>): Promise<number>
@@ -1807,8 +1843,9 @@ export class Hub {
    * session is created; an unanswered acquire is E_OUTCOME_UNKNOWN (best-effort release is attempted so a half-granted lease does not linger).
    */
   async openSession(input: OpenSessionInput): Promise<{ session: SessionMeta }> {
+    if (input.sessionId) this.deletedSessionIds.delete(input.sessionId)
     let resolvedDeviceId = input.deviceId
-    let resolvedAgentId = input.agentId
+    let resolvedAgentId = stripDeviceAgentPrefix(input.agentId, resolvedDeviceId)
     if (input.projectId !== undefined) {
       const proj = (await this.db.query<{
         id: string; status: string; device_id: string; root_path: string
@@ -1827,7 +1864,9 @@ export class Hub {
         })
       }
       resolvedDeviceId = proj.device_id
-      resolvedAgentId = resolvedAgentId ?? proj.default_agent_id ?? undefined
+      // Project default agent is only a fallback when the caller omitted `agentId`; an explicit agent always wins.
+      resolvedAgentId = stripDeviceAgentPrefix(input.agentId, proj.device_id)
+        ?? stripDeviceAgentPrefix(proj.default_agent_id, proj.device_id)
     }
     if (!resolvedDeviceId) throw new ProtocolError('E_VALIDATION', 'deviceId or projectId is required')
     if (!resolvedAgentId) throw new ProtocolError('E_VALIDATION', 'agentId is required')
@@ -2010,8 +2049,12 @@ export class Hub {
     if (!explicitPermission && input.writes !== true && !effectiveCwd && permissionMode !== 'read') {
       permissionMode = 'read'
     }
+    const engineId = engineIdOfAgentDecl(decl)
+    const projectDefaultAgentId = lockedProject
+      ? stripDeviceAgentPrefix(lockedProject.default_agent_id, lockedProject.device_id)
+      : undefined
     const matchesProjectDefaultAgent = Boolean(
-      lockedProject && (!lockedProject.default_agent_id || input.agentId === lockedProject.default_agent_id),
+      lockedProject && projectDefaultAgentId && input.agentId === projectDefaultAgentId,
     )
     const projectModel = input.mode === 'new' && matchesProjectDefaultAgent ? lockedProject?.default_model ?? undefined : undefined
     const projectEffort = input.mode === 'new' && matchesProjectDefaultAgent ? lockedProject?.default_effort ?? undefined : undefined
@@ -2019,19 +2062,30 @@ export class Hub {
     const explicitOrProjectModel = input.model ?? projectModel
     const modelChangedFromPref = explicitOrProjectModel !== undefined && agentPref?.model !== undefined && explicitOrProjectModel !== agentPref.model
     const effort = input.effort ?? projectEffort ?? (!modelChangedFromPref ? agentPref?.effort : undefined)
+    const sanitizedCallerModeId = input.modeId !== undefined
+      ? (isModeCompatibleWithEngine(engineId, input.modeId)
+          ? input.modeId
+          : nativeModeForTier(engineId, permissionMode))
+      : undefined
+    const projectDefaultModeCompatible = Boolean(
+      lockedProject?.default_mode_id && isModeCompatibleWithEngine(engineId, lockedProject.default_mode_id),
+    )
+    const agentPrefModeCompatible = Boolean(
+      agentPref?.modeId && isModeCompatibleWithEngine(engineId, agentPref.modeId),
+    )
     const modeId =
-      input.modeId ??
+      sanitizedCallerModeId ??
       (input.mode === 'new' &&
-      matchesProjectDefaultAgent &&
-      lockedProject?.default_mode_id &&
-      permissionMode === lockedProject.default_permission
-        ? lockedProject.default_mode_id
+      (matchesProjectDefaultAgent || (lockedProject && !projectDefaultAgentId)) &&
+      projectDefaultModeCompatible &&
+      permissionMode === lockedProject!.default_permission
+        ? lockedProject!.default_mode_id ?? undefined
         : (!lockedProject &&
            !explicitPermission &&
            input.planMode === undefined &&
-           agentPref?.modeId &&
-           (agentPref.permissionMode === undefined || agentPref.permissionMode === permissionMode)
-          ? agentPref.modeId
+           agentPrefModeCompatible &&
+           (agentPref!.permissionMode === undefined || agentPref!.permissionMode === permissionMode)
+          ? agentPref!.modeId
           : undefined))
     input = {
       ...input,
@@ -2039,7 +2093,7 @@ export class Hub {
       permissionMode,
       ...(model !== undefined ? { model } : {}),
       ...(effort !== undefined ? { effort } : {}),
-      ...(modeId !== undefined ? { modeId, ...(modeId === 'plan' && input.planMode === undefined ? { planMode: true } : {}) } : {}),
+      ...(modeId !== undefined ? { modeId, ...(modeId === 'plan' && input.planMode === undefined ? { planMode: true } : {}) } : { modeId: undefined }),
     }
     const writes = permissionMode!=='read'
     const needsUserWriteLease = writes && !workerBotRuntime
@@ -2114,15 +2168,27 @@ export class Hub {
       if (input.persistPreferences === true && input.mode === 'new' && input.worker !== true) {
         const prefPatch: AgentPreferencePatch = {}
         const echoesProjectPerm = Boolean(lockedProject && callerExplicitPermissionMode === lockedProject.default_permission)
-        const echoesProjectMode = Boolean(lockedProject && matchesProjectDefaultAgent && callerExplicitModeId !== undefined && callerExplicitModeId === lockedProject.default_mode_id)
+        const projectDerivedNativeMode = lockedProject ? nativeModeForTier(engineId, lockedProject.default_permission) : undefined
+        const echoesProjectMode = Boolean(
+          lockedProject &&
+          callerExplicitModeId !== undefined &&
+          (
+            (matchesProjectDefaultAgent && callerExplicitModeId === lockedProject.default_mode_id) ||
+            (echoesProjectPerm && projectDerivedNativeMode !== undefined && (
+              callerExplicitModeId === projectDerivedNativeMode ||
+              sanitizedCallerModeId === projectDerivedNativeMode
+            ))
+          ),
+        )
         const echoesProjectModel = Boolean(lockedProject && matchesProjectDefaultAgent && callerExplicitModel !== undefined && callerExplicitModel === lockedProject.default_model)
         const echoesProjectEffort = Boolean(lockedProject && matchesProjectDefaultAgent && callerExplicitEffort !== undefined && callerExplicitEffort === lockedProject.default_effort)
         if (decl.kind !== 'super') {
           if (callerExplicitPermissionMode !== undefined && !echoesProjectPerm) {
             prefPatch.permissionMode = saved.permissionMode ?? callerExplicitPermissionMode
           }
-          if (callerExplicitModeId !== undefined && !echoesProjectMode) {
-            prefPatch.modeId = saved.modeId ?? callerExplicitModeId
+          const candidatePrefMode = saved.modeId ?? sanitizedCallerModeId ?? callerExplicitModeId
+          if (callerExplicitModeId !== undefined && !echoesProjectMode && isModeCompatibleWithEngine(engineId, candidatePrefMode)) {
+            prefPatch.modeId = candidatePrefMode
             if (prefPatch.permissionMode === undefined && !echoesProjectPerm && saved.permissionMode) {
               prefPatch.permissionMode = saved.permissionMode
             }
@@ -3684,7 +3750,7 @@ export class Hub {
 
   async discoverExternalSessions(
     deviceId: string,
-    query: { agentId?: string; cwd?: string; query?: string; limit?: number } = {},
+    query: { agentId?: string; cwd?: string; query?: string; limit?: number; includeBackgroundPlugins?: boolean } = {},
   ): Promise<ResultOf<'node.session.discover'>> {
     const dev = await this.auth.getDevice(deviceId)
     if (!dev || dev.revoked_at !== null) throw new ProtocolError('E_NOT_FOUND', 'device not found')
@@ -3696,6 +3762,7 @@ export class Hub {
         ...(query.agentId ? { agentId: query.agentId } : {}),
         ...(query.cwd ? { cwd: query.cwd } : {}),
         ...(query.query ? { query: query.query } : {}),
+        ...(query.includeBackgroundPlugins ? { includeBackgroundPlugins: true } : {}),
         limit: query.limit ?? 100,
       },
       30_000,
@@ -3733,6 +3800,7 @@ export class Hub {
         }
       }),
       ...(res.total !== undefined ? { total: res.total } : {}),
+      ...(res.hiddenBackgroundCount !== undefined ? { hiddenBackgroundCount: res.hiddenBackgroundCount } : {}),
     }
   }
 
@@ -7572,6 +7640,150 @@ export class Hub {
       this.fanout.publishGlobal({ type: 'project_updated', projectId: s.project_id, at: Date.now() })
     }
     return { session: meta }
+  }
+
+  /** True if `sessionId` was permanently deleted in this Hub lifetime (prevents stale offline device upserts from resurrecting it). */
+  isRecentlyDeletedSession(sessionId: string): boolean {
+    return this.deletedSessionIds.has(sessionId)
+  }
+
+  private markSessionDeleted(sessionId: string): void {
+    if (this.deletedSessionIds.size >= 2000 && !this.deletedSessionIds.has(sessionId)) {
+      const oldest = this.deletedSessionIds.values().next().value
+      if (oldest !== undefined) this.deletedSessionIds.delete(oldest)
+    }
+    this.deletedSessionIds.add(sessionId)
+  }
+
+  /**
+   * Permanently delete a direct session from the Hub database (idempotent).
+   * - Permanent Bot conversations (Chief, Project Keepers, Custom Bots, built-in worker Bots) are refused unless `allowBotSession` is set (internal project cleanup).
+   * - If the session is active/running and its device is online, stops any active turn/tasks and archives runtime state on the device
+   *   (which releases the write lease, closes terminals, and marks discovery baseline archived WITHOUT touching local code or external CLI disk files).
+   * - If the device is offline, proceeds cleanly to remove Hub DB state and leases.
+   */
+  async deleteSession(
+    sessionId: string,
+    opts?: {
+      by?: 'human' | 'bot' | 'system' | undefined
+      allowBotSession?: boolean | undefined
+      emitProjectUpdated?: boolean | undefined
+    },
+  ): Promise<{ deleted: true; alreadyDeleted?: boolean; sessionId: string; projectId?: string | null }> {
+    const s = await this.store.getRow(sessionId)
+    if (!s) {
+      this.markSessionDeleted(sessionId)
+      return { deleted: true, alreadyDeleted: true, sessionId }
+    }
+    const by = opts?.by ?? (s.worker === true ? 'system' : 'human')
+
+    if (opts?.allowBotSession !== true && s.worker !== true) {
+      const dev = s.device_id ? await this.auth.getDevice(s.device_id) : undefined
+      const decl = (dev?.node_hello as NodeHello | undefined)?.agents.find((a) => a.id === s.agent_id)
+      const isBuiltinAgent = s.agent_id === 'chief' || s.agent_id === 'ag_monitor' || s.agent_id === 'ag_reporter'
+      let isManagedBotSession = Boolean(s.bot_id) || isBuiltinAgent || (decl !== undefined && isSingleSessionKind(decl.kind))
+      if (!isManagedBotSession) {
+        const projHit = (await this.db.query<{ id: string }>(
+          `SELECT id FROM projects WHERE bot_session_id = $1 OR (bot_agent_id = $2 AND status <> 'archived') LIMIT 1`,
+          [sessionId, s.agent_id],
+        )).rows[0]
+        if (projHit) isManagedBotSession = true
+      }
+      if (!isManagedBotSession) {
+        const botHit = (await this.db.query<{ id: string }>(
+          `SELECT id FROM bots WHERE (primary_session_id = $1 OR id = $2) AND status <> 'deleted' LIMIT 1`,
+          [sessionId, s.agent_id],
+        )).rows[0]
+        if (botHit) isManagedBotSession = true
+      }
+      if (isManagedBotSession) {
+        throw new ProtocolError('E_FORBIDDEN', 'Bot has one permanent conversation', {
+          reason: 'bot_permanent_session',
+          sessionId,
+        })
+      }
+    }
+
+    if (s.state !== 'archived') {
+      if (by === 'human' && s.worker !== true && isCollabFlagEnabled('humanStopHardHalt')) {
+        await this.markHumanStopped([sessionId], { reason: 'deleted_by_human' }).catch(() => undefined)
+      }
+      if (s.device_id && this.isOnline(s.device_id)) {
+        const isActive = s.turn_active
+          || s.state === 'running'
+          || s.state === 'waiting_user'
+          || s.state === 'queued'
+          || s.queued_count > 0
+        if (isActive) {
+          await this.callDevice(s.device_id, 'node.session.stop', {
+            sessionId,
+            dropQueue: true,
+            stopBackgroundTasks: true,
+            reason: 'deleted',
+            ...(s.writes ? { releaseLease: true } : {}),
+          }, 15_000).catch((err: unknown) => {
+            if (!(err instanceof ProtocolError && (err.code === 'E_SESSION_NOT_FOUND' || err.code === 'E_DEVICE_OFFLINE'))) {
+              this.log.warn({ sessionId, deviceId: s.device_id, err: err instanceof Error ? err.message : String(err) }, 'node.session.stop before delete failed')
+            }
+          })
+        }
+        await this.callDevice(s.device_id, 'node.session.archive', { sessionId }, 15_000).catch((err: unknown) => {
+          if (!(err instanceof ProtocolError && (err.code === 'E_SESSION_NOT_FOUND' || err.code === 'E_DEVICE_OFFLINE'))) {
+            this.log.warn({ sessionId, deviceId: s.device_id, err: err instanceof Error ? err.message : String(err) }, 'node.session.archive before delete failed')
+          }
+        })
+        if (s.writes) {
+          await this.releaseOnDevice(s.device_id, sessionId, 'archived').catch(() => undefined)
+        }
+      }
+    }
+
+    // Clear all Hub-side in-memory per-session state before removing the DB row.
+    this.markSessionDeleted(sessionId)
+    this.clearPendingSessionConfig(sessionId)
+    this.externalAutoImportQueued.delete(sessionId)
+    this.importOnlyCache.delete(sessionId)
+    this.hydratedBotSessionLinks.delete(sessionId)
+    this.hubInjectionState.delete(sessionId)
+    for (const key of [...this.externalSyncNoticeAt.keys()]) {
+      if (key.startsWith(`${sessionId}\u0000`)) this.externalSyncNoticeAt.delete(key)
+    }
+    for (const set of this.pendingOutboxReconcile.values()) {
+      set.delete(sessionId)
+    }
+
+    const removed = await this.store.deleteSession(sessionId)
+    this.fanout.closeSession(sessionId, 'session_deleted')
+    const now = Date.now()
+    const projectId = removed.row?.project_id ?? s.project_id ?? null
+    if (removed.deleted) {
+      this.fanout.publishGlobal({
+        type: 'session_deleted',
+        sessionId,
+        projectId,
+        at: now,
+      })
+      if (projectId && opts?.emitProjectUpdated !== false) {
+        this.fanout.publishGlobal({ type: 'project_updated', projectId, at: now })
+      }
+      if ((removed.row?.pending_requests?.length ?? s.pending_requests?.length ?? 0) > 0) {
+        this.fanout.publishGlobal({ type: 'inbox_changed', at: now })
+      }
+      this.analytics?.recordSessionLifecycle({
+        eventType: 'session.deleted',
+        actorKind: s.worker === true ? 'system' : (by === 'human' ? 'user' : 'system'),
+        sessionId,
+        deviceId: s.device_id,
+        agentId: s.agent_id,
+        payload: { worker: s.worker === true, previousState: s.state, deletedBy: by },
+      })
+    }
+    return {
+      deleted: true,
+      ...(!removed.deleted ? { alreadyDeleted: true } : {}),
+      sessionId,
+      projectId,
+    }
   }
 
   /**

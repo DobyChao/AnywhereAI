@@ -20,6 +20,7 @@ import {
   type AcceptanceTodoLink,
   type AcceptanceTurnState,
   type AcceptanceUrlLink,
+  type AgentDecl,
   type AssessmentDraft as Assessment,
   type BlockerKind,
   type EvidenceRef,
@@ -31,7 +32,7 @@ import {
 } from '@anywhereai/protocol'
 import type { Db, Tx } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
-import { deviceIdentityKeys, type Hub } from '../hub/hub.ts'
+import { deviceIdentityKeys, engineIdOfAgentDecl, isModeCompatibleWithEngine, stripDeviceAgentPrefix, type Hub } from '../hub/hub.ts'
 import type { ChiefEvents } from '../chief/events.ts'
 import {
   ACCEPTANCE_REPLY_TIMEOUT_DEFAULT_HOURS,
@@ -167,19 +168,35 @@ export async function createProposal(db: Db, input: CreateProposalInput, now = D
       [target.projectId],
     )).rows[0]
     if (proj && proj.status !== 'archived') {
-      const resolvedAgentId = target.agentId ?? proj.default_agent_id ?? undefined
+      const resolvedAgentId = stripDeviceAgentPrefix(target.agentId, proj.device_id)
+        ?? stripDeviceAgentPrefix(proj.default_agent_id, proj.device_id)
+      const normDefaultAgent = stripDeviceAgentPrefix(proj.default_agent_id, proj.device_id)
       const resolvedPermission = target.permission ?? proj.default_permission
-      const matchesDefaultAgent = !proj.default_agent_id || resolvedAgentId === proj.default_agent_id
+      const matchesDefaultAgent = Boolean(normDefaultAgent && resolvedAgentId === normDefaultAgent)
+      const devHello = resolvedAgentId
+        ? (await db.query<{ node_hello: NodeHello | null }>(`SELECT node_hello FROM devices WHERE id=$1`, [proj.device_id])).rows[0]?.node_hello
+        : null
+      const agentDecl = resolvedAgentId ? devHello?.agents?.find((a) => a.id === resolvedAgentId) : undefined
+      const engineId = engineIdOfAgentDecl(agentDecl)
+      const cleanedTargetModeId = target.modeId !== undefined
+        ? (isModeCompatibleWithEngine(engineId, target.modeId) ? target.modeId : undefined)
+        : undefined
+      const canInheritDefaultMode = Boolean(
+        (matchesDefaultAgent || !normDefaultAgent)
+        && proj.default_mode_id
+        && resolvedPermission === proj.default_permission
+        && isModeCompatibleWithEngine(engineId, proj.default_mode_id),
+      )
+      const resolvedModeId = cleanedTargetModeId ?? (canInheritDefaultMode ? proj.default_mode_id ?? undefined : undefined)
+      const { modeId: _droppedMode, ...targetWithoutMode } = target
       target = {
-        ...target,
+        ...targetWithoutMode,
         projectId: proj.id,
         deviceId: target.deviceId ?? proj.device_id,
         cwd: target.cwd ?? proj.root_path,
         ...(resolvedAgentId !== undefined ? { agentId: resolvedAgentId } : {}),
         permission: resolvedPermission,
-        ...(target.modeId === undefined && matchesDefaultAgent && proj.default_mode_id && resolvedPermission === proj.default_permission
-          ? { modeId: proj.default_mode_id }
-          : {}),
+        ...(resolvedModeId !== undefined ? { modeId: resolvedModeId } : {}),
         ...(target.model === undefined && matchesDefaultAgent && proj.default_model ? { model: proj.default_model } : {}),
         ...(target.effort === undefined && matchesDefaultAgent && proj.default_effort ? { effort: proj.default_effort } : {}),
       }
@@ -518,7 +535,9 @@ async function decideProposalLocked(deps: DecideProposalDeps, id: string, input:
             return { ok: false, code: 'E_FORBIDDEN' }
           }
         }
-        const nextAgentId = override.agentId ?? proj.default_agent_id ?? undefined
+        const nextAgentId = stripDeviceAgentPrefix(override.agentId, proj.device_id)
+          ?? stripDeviceAgentPrefix(proj.default_agent_id, proj.device_id)
+        let targetDecl: AgentDecl | undefined
         if (nextAgentId) {
           if (
             nextAgentId === 'chief' ||
@@ -536,11 +555,12 @@ async function decideProposalLocked(deps: DecideProposalDeps, id: string, input:
           if (botProj) {
             return { ok: false, code: 'E_FORBIDDEN' }
           }
-          const devRow = (await deps.db.query<{ node_hello: { agents?: Array<{ id: string; kind?: string }> } | null }>(
+          const devRow = (await deps.db.query<{ node_hello: NodeHello | null }>(
             `SELECT node_hello FROM devices WHERE id=$1`,
             [proj.device_id],
           )).rows[0]
           const decl = devRow?.node_hello?.agents?.find((a) => a.id === nextAgentId)
+          targetDecl = decl
           if (decl && (decl.kind === 'super' || decl.kind === 'server-bot')) {
             return { ok: false, code: 'E_FORBIDDEN' }
           }
@@ -558,13 +578,19 @@ async function decideProposalLocked(deps: DecideProposalDeps, id: string, input:
             return { ok: false, code: 'E_FORBIDDEN' }
           }
         }
+        const overrideEngine = engineIdOfAgentDecl(targetDecl)
+        const nextModeId = override.modeId !== undefined && isModeCompatibleWithEngine(overrideEngine, override.modeId)
+          ? override.modeId
+          : undefined
+        const { modeId: _droppedOverrideMode, ...overrideWithoutMode } = override
         override = {
-          ...override,
+          ...overrideWithoutMode,
           projectId: proj.id,
           deviceId: proj.device_id,
           cwd: nextCwd,
           ...(nextAgentId ? { agentId: nextAgentId } : {}),
           permission: override.permission ?? proj.default_permission,
+          ...(nextModeId !== undefined ? { modeId: nextModeId } : {}),
         }
       } else {
         if (!proj.bot_agent_id) return { ok: false, code: 'E_CONFLICT' }

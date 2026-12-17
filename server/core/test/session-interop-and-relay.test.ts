@@ -1673,3 +1673,75 @@ test('manual POST /api/v1/sessions/import uses mode=attach, sets engine titleSou
     else dev.handlers.delete('node.session.import_history')
   }
 })
+
+test('GET /api/v1/devices/:id/external-sessions forwards includeBackgroundPlugins flag and preserves hiddenBackgroundCount', async () => {
+  const prevDiscover = dev.handlers.get('node.session.discover')
+  const calls: Array<Record<string, unknown>> = []
+  dev.handlers.set('node.session.discover', (p: Record<string, unknown>) => {
+    calls.push({ ...p })
+    const includeBg = p['includeBackgroundPlugins'] === true
+    return {
+      total: includeBg ? 2 : 1,
+      hiddenBackgroundCount: includeBg ? 0 : 1,
+      sessions: [
+        {
+          agentId: 'claude',
+          engine: 'claude',
+          engineRef: 'real-1',
+          title: 'Real session',
+          cwd: '/work/app',
+          sourceStore: 'claude-code',
+          sourceLabel: 'Claude Code',
+          canImportHistory: true,
+        },
+        ...(includeBg
+          ? [{
+              agentId: 'claude',
+              engine: 'claude',
+              engineRef: 'obs-1',
+              title: 'Condense the tool payload below',
+              cwd: '/Users/dev/.claude-mem/observer-sessions/1',
+              sourceStore: 'claude-code',
+              sourceLabel: 'Claude Code',
+              canImportHistory: true,
+              isBackgroundPlugin: true,
+              backgroundPlugin: 'claude-mem',
+            }]
+          : []),
+      ],
+    }
+  })
+
+  try {
+    // Default (omitted) & explicit false must NOT pass includeBackgroundPlugins: true
+    const rDefault = await env.http('GET', `/api/v1/devices/${devId}/external-sessions`, {
+      query: { query: 'claude -observer' },
+    })
+    assert.equal(rDefault.status, 200)
+    assert.equal(rDefault.body.sessions.length, 1)
+    assert.equal(rDefault.body.hiddenBackgroundCount, 1)
+    assert.equal(calls[0]?.['includeBackgroundPlugins'], undefined)
+    assert.equal(calls[0]?.['query'], 'claude -observer')
+
+    const rFalse = await env.http('GET', `/api/v1/devices/${devId}/external-sessions`, {
+      query: { includeBackgroundPlugins: 'false' },
+    })
+    assert.equal(rFalse.status, 200)
+    assert.equal(rFalse.body.hiddenBackgroundCount, 1)
+    assert.equal(calls[1]?.['includeBackgroundPlugins'], undefined)
+
+    // Explicit includeBackgroundPlugins=1 forwards boolean true and returns background plugin fields
+    const rTrue = await env.http('GET', `/api/v1/devices/${devId}/external-sessions`, {
+      query: { includeBackgroundPlugins: '1' },
+    })
+    assert.equal(rTrue.status, 200)
+    assert.equal(rTrue.body.sessions.length, 2)
+    assert.equal(rTrue.body.hiddenBackgroundCount, 0)
+    assert.equal(rTrue.body.sessions[1]?.isBackgroundPlugin, true)
+    assert.equal(rTrue.body.sessions[1]?.backgroundPlugin, 'claude-mem')
+    assert.equal(calls[2]?.['includeBackgroundPlugins'], true)
+  } finally {
+    if (prevDiscover) dev.handlers.set('node.session.discover', prevDiscover)
+    else dev.handlers.delete('node.session.discover')
+  }
+})

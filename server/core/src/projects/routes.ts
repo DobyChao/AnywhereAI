@@ -164,9 +164,35 @@ export function registerProjectRoutes(app: FastifyInstance, d: ProjectRoutesDeps
     return projects.update(id, body, p)
   })
 
+  app.post('/api/v1/projects/:id/archive', async (req) => {
+    const p = await userAuth(req, 'write')
+    const { id } = parse(IdParam, req.params)
+    return projects.archive(id, p)
+  })
+
   app.delete('/api/v1/projects/:id', async (req) => {
     const p = await userAuth(req, 'write')
     const { id } = parse(IdParam, req.params)
+    const rawQuery = (req.query ?? {}) as Record<string, unknown>
+    const rawBody = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>
+    const q = parse(
+      z.object({
+        permanent: z.union([z.boolean(), z.enum(['true', 'false', '1', '0'])]).optional(),
+        deleteSessions: z.union([z.boolean(), z.enum(['true', 'false', '1', '0'])]).optional(),
+      }),
+      pickDefined(
+        {
+          ...rawBody,
+          ...rawQuery,
+        },
+        [['deleteSessions', 'delete_sessions']],
+      ),
+    )
+    const permanent = q.permanent === true || q.permanent === 'true' || q.permanent === '1'
+    if (permanent) {
+      const deleteSessions = q.deleteSessions === true || q.deleteSessions === 'true' || q.deleteSessions === '1'
+      return projects.delete(id, p, { deleteSessions })
+    }
     return projects.archive(id, p)
   })
 

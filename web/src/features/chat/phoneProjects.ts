@@ -45,7 +45,7 @@ export interface PhoneChatListModel {
 }
 
 export interface PhoneProjectAction {
-  id: 'newSession' | 'settings' | 'openDoc' | 'archive'
+  id: 'newSession' | 'settings' | 'openDoc' | 'archive' | 'delete'
   label: string
   danger?: boolean
 }
@@ -237,6 +237,7 @@ export function buildPhoneProjectActions(
   if (project.docPath) {
     actions.push({ id: 'openDoc', label: t('projects.menu.openDoc') })
   }
-  actions.push({ id: 'archive', label: t('projects.menu.archive'), danger: true })
+  actions.push({ id: 'archive', label: t('projects.menu.archive') })
+  actions.push({ id: 'delete', label: t('projects.menu.delete'), danger: true })
   return actions
 }

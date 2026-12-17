@@ -244,6 +244,9 @@ export class DeviceLink {
       }
       case 'core.session.upsert': {
         const p = params as ParamsOf<'core.session.upsert'>
+        if (hub.isRecentlyDeletedSession(p.session.id)) {
+          return { session: { ...p.session, state: 'archived' as const } }
+        }
         return { session: await hub.store.upsertSession(this.dev(), p.session, leases) }
       }
       case 'core.sessions.sync': {

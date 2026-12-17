@@ -167,6 +167,10 @@ export interface EngineSessionMeta {
   externalState?: ExternalRunState | undefined
   /** Non-agent background monitoring sub-mode observed from the native transcript. */
   workingMode?: WorkingMode | undefined
+  /** True when identified as a background plugin observer session (e.g. claude-mem). */
+  isBackgroundPlugin?: boolean | undefined
+  /** Short identifier of the background plugin that created this session (e.g. 'claude-mem', 'observer'). */
+  backgroundPlugin?: string | undefined
 }
 
 export interface OpenOptions {

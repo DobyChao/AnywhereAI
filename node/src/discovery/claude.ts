@@ -16,6 +16,7 @@ import {
   isFreshExternalActivity,
   TRANSCRIPT_RUNNING_RECENCY_MS,
 } from './transcript-import.ts'
+import { classifyBackgroundPluginSession, extractBackgroundPluginMeta } from './external-filter.ts'
 
 const claudeTranscriptCache = new TranscriptReadCache<FileInfo>(1024)
 
@@ -34,6 +35,7 @@ interface FileInfo {
   recent: RecentMessage[]; skipped: number; format: string
   turnLifecycle: 'working' | 'completed' | 'interrupted' | undefined
   hasOpenBgMonitor: boolean
+  backgroundPluginMeta: string | undefined
 }
 
 export function parseClaudeTranscript(file: string, opts: Pick<ScanOptions, 'recentLimit' | 'headBytes' | 'tailBytes'> = {}): FileInfo {
@@ -42,6 +44,7 @@ export function parseClaudeTranscript(file: string, opts: Pick<ScanOptions, 'rec
     sessionId: undefined, cwd: undefined, title: undefined, firstUser: undefined,
     startedAt: undefined, lastAt: undefined, parent: undefined, sidechain: false, agentId: undefined,
     recent: [], skipped: w.skipped, format: 'unknown', turnLifecycle: undefined, hasOpenBgMonitor: false,
+    backgroundPluginMeta: undefined,
   }
   const openBg = new Set<string>()
   const consider = (rec: unknown, isHead: boolean): void => {
@@ -51,6 +54,7 @@ export function parseClaudeTranscript(file: string, opts: Pick<ScanOptions, 'rec
     info.sessionId ??= str(rec.sessionId) ?? str(rec.session_id)
     info.cwd ??= str(rec.cwd)
     info.agentId ??= str(rec.agentId)
+    info.backgroundPluginMeta ??= extractBackgroundPluginMeta(rec)
     if (rec.isSidechain === true) info.sidechain = true
     const at = toMs(rec.timestamp)
     if (at !== undefined) { info.lastAt = Math.max(info.lastAt ?? 0, at); if (isHead) info.startedAt = Math.min(info.startedAt ?? at, at) }
@@ -146,6 +150,7 @@ export function scanClaudeSessions(opts: ScanOptions): DiscoveredSession[] {
   const projects = join(opts.root, 'projects')
   if (!existsSync(projects)) return []
   const includeSubagents = opts.includeSubagents !== false
+  const includeBackgroundPlugins = opts.includeBackgroundPlugins ?? (opts.files !== undefined)
   const candidates: Array<{ file: string; mtime: number; parentRef?: string; agentPath?: string[] }> = []
   let projDirs
   if (opts.files !== undefined) {
@@ -185,14 +190,42 @@ export function scanClaudeSessions(opts: ScanOptions): DiscoveredSession[] {
 
   const out: DiscoveredSession[] = []
   const max = opts.maxFiles ?? 5_000
+  const maxVisited = Math.max(max * 5, 5_000)
+  let visited = 0
   const useDefaultWindow = opts.headBytes === undefined && opts.tailBytes === undefined && opts.recentLimit === undefined
   for (const cand of candidates) {
-    if (out.length >= max) break
+    if (out.length >= max || visited >= maxVisited) break
+    visited++
     const { file, mtime, parentRef, agentPath } = cand
     const info = (useDefaultWindow ? claudeTranscriptCache.getOrParse(file, () => parseClaudeTranscript(file, opts)) : undefined) ?? parseClaudeTranscript(file, opts)
     const id = info.sessionId ?? basename(file, '.jsonl')
     const isSub = parentRef !== undefined || info.sidechain || basename(file).startsWith('agent-')
     if (!includeSubagents && isSub) continue
+    const title = clip((info.title ?? info.firstUser ?? '(untitled)').replace(/\s+/g, ' ').trim(), 200)
+    const lastAt = info.lastAt ?? Math.round(mtime)
+    const bgMatch = !isSub
+      ? classifyBackgroundPluginSession({
+          engine: 'claude',
+          cwd: info.cwd,
+          title: info.title,
+          firstUser: info.firstUser,
+          file,
+          metaPlugin: info.backgroundPluginMeta,
+        })
+      : undefined
+    if (bgMatch && !includeBackgroundPlugins) {
+      opts.onSkippedBackgroundPlugin?.({
+        engineRef: id,
+        title,
+        ...(info.cwd ? { cwd: info.cwd } : {}),
+        lastAt,
+        ...(info.startedAt !== undefined ? { createdAt: info.startedAt } : {}),
+        file,
+        backgroundPlugin: bgMatch.plugin,
+        backgroundPluginReason: bgMatch.reason,
+      })
+      continue
+    }
     const engineRef = isSub ? (info.agentId !== undefined ? `${info.sessionId ?? parentRef ?? id}:${info.agentId}` : `${id}:${basename(file, '.jsonl')}`) : id
     const parent = parentRef ?? (info.sidechain ? info.sessionId : undefined)
     const monitoringFresh = info.hasOpenBgMonitor
@@ -205,10 +238,11 @@ export function scanClaudeSessions(opts: ScanOptions): DiscoveredSession[] {
     const workingMode = monitoringFresh && info.turnLifecycle !== 'working' ? ('monitoring' as const) : undefined
     out.push({
       engine: 'claude', engineRef, cwd: info.cwd,
-      title: clip((info.title ?? info.firstUser ?? '(untitled)').replace(/\s+/g, ' ').trim(), 200),
-      lastAt: info.lastAt ?? Math.round(mtime), createdAt: info.startedAt, startedBy: 'device',
+      title,
+      lastAt, createdAt: info.startedAt, startedBy: 'device',
       externalState,
       ...(workingMode ? { workingMode } : {}),
+      ...(bgMatch ? { isBackgroundPlugin: true, backgroundPlugin: bgMatch.plugin } : {}),
       ...(isSub ? { isSubagent: true } : {}),
       ...(isSub && parent !== undefined && parent !== engineRef ? { parentEngineRef: parent, agentPath: agentPath ?? [info.agentId ?? basename(file, '.jsonl')] } : {}),
       file, recent: info.recent, skippedLines: info.skipped, format: info.format,

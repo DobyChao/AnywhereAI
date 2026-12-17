@@ -6,7 +6,7 @@
  *                   & PhoneWorkerPeekSheet (background CLI executions & device terminals).
  */
 import { memo, useMemo, useRef, useState } from 'react'
-import { Archive, ChevronDown, ChevronRight, Copy, Cpu, FileText, Files, Folder, FolderPlus, Loader2, RotateCcw, SlidersHorizontal, Zap } from 'lucide-react'
+import { Archive, ChevronDown, ChevronRight, Copy, Cpu, FileText, Files, Folder, FolderPlus, Loader2, RotateCcw, SlidersHorizontal, Trash2, Zap } from 'lucide-react'
 import { Bot, Ellipsis, Plus, Search, Server, Terminal, X } from '../../ui/icons'
 import type { Agent, ProjectView, Session } from '../../data/types'
 import { useLang, useT } from '../../lib/i18n'
@@ -182,6 +182,7 @@ export const PhoneKeeperRoster = memo(function PhoneKeeperRoster({
   onPickPlainProject,
   onLongPressProject,
   onRestoreProject,
+  onDeleteArchivedProject,
   onLongPressArchivedProject,
   onPickDeviceAgent,
   onLongPressDeviceAgent,
@@ -208,6 +209,7 @@ export const PhoneKeeperRoster = memo(function PhoneKeeperRoster({
   onPickPlainProject?: (projectId: string) => void
   onLongPressProject?: (project: ProjectView) => void
   onRestoreProject?: (project: ProjectView) => void
+  onDeleteArchivedProject?: (project: ProjectView) => void
   onLongPressArchivedProject?: (project: ProjectView) => void
   onPickDeviceAgent: (agent: Agent) => void
   onLongPressDeviceAgent?: (agent: Agent) => void
@@ -572,17 +574,29 @@ export const PhoneKeeperRoster = memo(function PhoneKeeperRoster({
                               <span className="ph-session-l1"><b>{p.name}</b></span>
                               <span className="ph-session-meta">{p.deviceName || p.rootPath}</span>
                             </span>
-                            {onRestoreProject && (
-                              <Button
-                                size="sm"
-                                variant="secondary"
-                                icon={RotateCcw}
-                                data-testid={`phone-restore-project-${p.id}`}
-                                onClick={(e) => { e.stopPropagation(); onRestoreProject(p) }}
-                              >
-                                {t('projects.archived.restore')}
-                              </Button>
-                            )}
+                            <div className="row gap-1">
+                              {onRestoreProject && (
+                                <Button
+                                  size="sm"
+                                  variant="secondary"
+                                  icon={RotateCcw}
+                                  data-testid={`phone-restore-project-${p.id}`}
+                                  onClick={(e) => { e.stopPropagation(); onRestoreProject(p) }}
+                                >
+                                  {t('projects.archived.restore')}
+                                </Button>
+                              )}
+                              {onDeleteArchivedProject && (
+                                <Button
+                                  size="sm"
+                                  variant="danger"
+                                  icon={Trash2}
+                                  aria-label={t('projects.menu.delete')}
+                                  data-testid={`phone-delete-archived-project-${p.id}`}
+                                  onClick={(e) => { e.stopPropagation(); onDeleteArchivedProject(p) }}
+                                />
+                              )}
+                            </div>
                           </div>
                         </li>
                       )
@@ -840,6 +854,8 @@ export function PhoneWorkerPeekSheet({
   onPickPlainProject,
   onLongPressProject,
   onRestoreProject,
+  onDeleteArchivedProject,
+  onLongPressArchivedProject,
   onPickDeviceAgent,
   onLongPressDeviceAgent,
 }: {
@@ -855,6 +871,8 @@ export function PhoneWorkerPeekSheet({
   onPickPlainProject?: (projectId: string) => void
   onLongPressProject?: (project: ProjectView) => void
   onRestoreProject?: (project: ProjectView) => void
+  onDeleteArchivedProject?: (project: ProjectView) => void
+  onLongPressArchivedProject?: (project: ProjectView) => void
   onPickDeviceAgent: (agent: Agent) => void
   onLongPressDeviceAgent?: (agent: Agent) => void
 }) {
@@ -863,6 +881,7 @@ export function PhoneWorkerPeekSheet({
   const sorted = useMemo(() => workers.slice(0, 16), [workers])
   const workerLP = useListLongPress<Session>((s) => { onClose(); onLongPressWorkerSession?.(s) }, { disabled: !onLongPressWorkerSession })
   const projLP = useListLongPress<ProjectView>((p) => { onClose(); onLongPressProject?.(p) }, { disabled: !onLongPressProject })
+  const archProjLP = useListLongPress<ProjectView>((p) => { onClose(); onLongPressArchivedProject?.(p) }, { disabled: !onLongPressArchivedProject })
   const agentLP = useListLongPress<Agent>((a) => { onClose(); onLongPressDeviceAgent?.(a) }, { disabled: !onLongPressDeviceAgent })
 
   return (
@@ -947,22 +966,46 @@ export function PhoneWorkerPeekSheet({
           <>
             <div className="ph-sec">{t('projects.archived.heading', { n: archivedProjects.length })}</div>
             <ul className="ph-group">
-              {archivedProjects.map((p) => (
+              {archivedProjects.map((p) => {
+                const lp = archProjLP.bind(p)
+                return (
                 <li key={p.id}>
-                  <div className="ph-row ph-archived-proj-row" data-archived-project={p.id}>
+                  <div
+                    className="ph-row ph-archived-proj-row"
+                    data-archived-project={p.id}
+                    onPointerDown={lp.onPointerDown}
+                    onPointerMove={lp.onPointerMove}
+                    onPointerUp={lp.onPointerUp}
+                    onPointerCancel={lp.onPointerCancel}
+                    onClickCapture={lp.onClickCapture}
+                    onContextMenu={onLongPressArchivedProject ? (e) => { e.preventDefault(); e.stopPropagation(); onClose(); onLongPressArchivedProject(p) } : undefined}
+                  >
                     <span className="ph-tile t-slate" aria-hidden><Archive strokeWidth={2} /></span>
                     <span className="ph-row-copy">
                       <span className="ph-row-title">{p.name}</span>
                       <span className="ph-row-sub">{p.deviceName || p.rootPath}</span>
                     </span>
-                    {onRestoreProject && (
-                      <Button size="sm" variant="secondary" icon={RotateCcw} onClick={() => { onClose(); onRestoreProject(p) }}>
-                        {t('projects.archived.restore')}
-                      </Button>
-                    )}
+                    <div className="row gap-1">
+                      {onRestoreProject && (
+                        <Button size="sm" variant="secondary" icon={RotateCcw} onClick={() => { onClose(); onRestoreProject(p) }}>
+                          {t('projects.archived.restore')}
+                        </Button>
+                      )}
+                      {onDeleteArchivedProject && (
+                        <Button
+                          size="sm"
+                          variant="danger"
+                          icon={Trash2}
+                          aria-label={t('projects.menu.delete')}
+                          data-testid={`phone-peek-delete-archived-project-${p.id}`}
+                          onClick={(e) => { e.stopPropagation(); onClose(); onDeleteArchivedProject(p) }}
+                        />
+                      )}
+                    </div>
                   </div>
                 </li>
-              ))}
+                )
+              })}
             </ul>
           </>
         )}

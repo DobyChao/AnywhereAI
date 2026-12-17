@@ -200,7 +200,7 @@ describe('@anywhereai/protocol project mechanism schemas', () => {
   })
 
   test('StreamMsgSchema accepts project lifecycle events', () => {
-    for (const type of ['project_created', 'project_updated', 'project_archived', 'project_status_updated'] as const) {
+    for (const type of ['project_created', 'project_updated', 'project_archived', 'project_deleted', 'project_status_updated'] as const) {
       const r = StreamMsgSchema.safeParse({
         type,
         projectId: 'prj_1',

@@ -466,10 +466,26 @@ export function createUpgraderDaemon(opts = {}) {
   const persisted = readPersistedState()
   const initialStaged = inspectStagedEntry(installRoot, persisted?.staged) || discoverExistingStaged(installRoot)
   const currentAtBoot = readInstalledVersion(installRoot)
+  const persistedTarget = typeof persisted?.targetVersion === 'string' && parseSemver(persisted.targetVersion)
+    ? parseSemver(persisted.targetVersion).raw
+    : null
+  const bootSatisfiedPersistedTarget = Boolean(
+    currentAtBoot && persistedTarget && compareSemver(currentAtBoot, persistedTarget) >= 0,
+  )
 
   let initialPhase = 'idle'
-  if (persisted?.phase === 'done' || persisted?.phase === 'error') {
-    initialPhase = persisted.phase
+  let initialLastResult = persisted?.lastResult || null
+  let initialError = null
+  if (persisted?.phase === 'done') {
+    initialPhase = 'done'
+  } else if (persisted?.phase === 'applying' && bootSatisfiedPersistedTarget) {
+    initialPhase = 'done'
+    initialLastResult = persisted?.lastResult?.ok === true
+      ? persisted.lastResult
+      : { ok: true, toVersion: currentAtBoot }
+  } else if (persisted?.phase === 'error' && !bootSatisfiedPersistedTarget) {
+    initialPhase = 'error'
+    initialError = persisted?.error || null
   } else if (initialStaged && (!currentAtBoot || compareSemver(initialStaged.version, currentAtBoot) > 0)) {
     initialPhase = 'staged'
   }
@@ -478,11 +494,11 @@ export function createUpgraderDaemon(opts = {}) {
     phase: initialPhase, // idle | staging | staged | applying | done | error
     activeJobId: null,
     activeJobKind: null, // 'stage' | 'apply' | null
-    targetVersion: persisted?.targetVersion || initialStaged?.version || null,
+    targetVersion: persistedTarget || initialStaged?.version || null,
     staged: initialStaged && (!currentAtBoot || compareSemver(initialStaged.version, currentAtBoot) > 0) ? initialStaged : null,
-    progress: null,
-    lastResult: persisted?.lastResult || null,
-    error: persisted?.phase === 'error' ? (persisted?.error || null) : null,
+    progress: initialPhase === 'done' && currentAtBoot ? { phase: 'done', percent: 100, message: `Upgraded server to v${currentAtBoot}` } : null,
+    lastResult: initialLastResult,
+    error: initialError,
     updatedAt: persisted?.updatedAt || Date.now(),
   }
 
@@ -501,6 +517,34 @@ export function createUpgraderDaemon(opts = {}) {
         if (runtime.phase === 'staged') runtime.phase = 'idle'
       } else {
         runtime.staged = verified
+      }
+    }
+    const curSatisfiesTarget = Boolean(
+      curVer
+      && runtime.targetVersion
+      && parseSemver(curVer)
+      && parseSemver(runtime.targetVersion)
+      && compareSemver(curVer, runtime.targetVersion) >= 0,
+    )
+    if (!activeChild && !runtime.activeJobId && !pendingApplyParams) {
+      if (runtime.phase === 'applying') {
+        if (curSatisfiesTarget) {
+          runtime.phase = 'done'
+          runtime.staged = null
+          runtime.error = null
+          runtime.progress = { phase: 'done', percent: 100, message: `Upgraded server to v${curVer}` }
+          runtime.lastResult = runtime.lastResult?.ok === true ? runtime.lastResult : { ok: true, toVersion: curVer }
+        } else {
+          runtime.phase = runtime.staged ? 'staged' : 'idle'
+          runtime.progress = null
+        }
+      } else if (runtime.phase === 'staging') {
+        runtime.phase = runtime.staged ? 'staged' : 'idle'
+        runtime.progress = null
+      } else if (runtime.phase === 'error' && curSatisfiesTarget) {
+        runtime.phase = 'idle'
+        runtime.error = null
+        runtime.progress = null
       }
     }
     return {
@@ -746,8 +790,14 @@ export function createUpgraderDaemon(opts = {}) {
 
     let resolveDone
     activeChildDonePromise = new Promise((r) => { resolveDone = r })
+    let settled = false
+    let exitFallbackTimer = null
 
     const finalize = () => {
+      if (exitFallbackTimer) {
+        clearTimeout(exitFallbackTimer)
+        exitFallbackTimer = null
+      }
       if (activeChild === child) {
         activeChild = null
         activeCancelable = false
@@ -758,7 +808,9 @@ export function createUpgraderDaemon(opts = {}) {
       resolveDone()
     }
 
-    child.on('close', (code) => {
+    const handleChildComplete = (code) => {
+      if (settled) return
+      settled = true
       finalize()
       const parsed = parseUpgradeResultJson(stdoutBuf)
 
@@ -816,12 +868,22 @@ export function createUpgraderDaemon(opts = {}) {
       }
 
       // kind === 'apply'
-      if (parsed?.ok) {
+      const installedAfter = readInstalledVersion(installRoot)
+      const implicitSuccess = Boolean(
+        !parsed
+        && code === 0
+        && installedAfter
+        && parseSemver(installedAfter)
+        && parseSemver(params.version)
+        && compareSemver(installedAfter, params.version) >= 0,
+      )
+      if (parsed?.ok || implicitSuccess) {
+        const finalVer = parsed?.toVersion || installedAfter || params.version
         runtime.staged = null
         runtime.phase = 'done'
-        runtime.targetVersion = parsed.toVersion || params.version
-        runtime.progress = { phase: 'done', percent: 100, message: `Upgraded server to v${parsed.toVersion || params.version}` }
-        runtime.lastResult = parsed
+        runtime.targetVersion = finalVer
+        runtime.progress = { phase: 'done', percent: 100, message: `Upgraded server to v${finalVer}` }
+        runtime.lastResult = parsed?.ok ? parsed : { ok: true, toVersion: finalVer }
         runtime.error = null
         persist()
 
@@ -856,9 +918,28 @@ export function createUpgraderDaemon(opts = {}) {
         ...(failResult.detail ? { detail: scrubSecrets(failResult.detail).slice(0, 600) } : {}),
       }
       persist()
+    }
+
+    // Guard against leaked stdout/stderr pipe FDs from grandchildren holding `close` open after `upgrade-server.sh` exits.
+    child.on('exit', (code) => {
+      if (settled || exitFallbackTimer) return
+      exitFallbackTimer = setTimeout(() => {
+        exitFallbackTimer = null
+        if (settled) return
+        try { child.stdout?.destroy() } catch { /* ignore */ }
+        try { child.stderr?.destroy() } catch { /* ignore */ }
+        handleChildComplete(code)
+      }, 1_500)
+      exitFallbackTimer.unref?.()
+    })
+
+    child.on('close', (code) => {
+      handleChildComplete(code)
     })
 
     child.on('error', (err) => {
+      if (settled) return
+      settled = true
       finalize()
       pendingApplyParams = null
       runtime.activeJobId = null

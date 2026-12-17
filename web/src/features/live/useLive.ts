@@ -7,15 +7,15 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { Agent, AgentPreferences, Device, ProjectBoard, ProjectStatus, ProjectView, Session, Source } from '../../data/types'
 import type { InfoSource } from '../../lib/api/sources'
 import type { AgentEvent, Transcript } from '../../lib/agentEvents'
-import { put, snapshot, useCached } from '../../lib/cache'
+import { invalidate, keysByPrefix, put, snapshot, useCached } from '../../lib/cache'
 import { getHub, hubClient, hubKey, stableHubKey, useHub } from '../../lib/api'
 import { invalidateAgentCatalog } from '../../lib/api/catalog'
 import { ApiError, isApiError } from '../../lib/api/client'
 import { AnswerTracker, IDLE, submitAnswer, type AnswerPayload, type AnswerState } from '../../lib/api/answers'
 import type { PendingRequestSummary } from '../../../../packages/protocol/src/recovery.ts'
 import { mapAgent, mapDevice, mapProjectBoard, mapSession, parseProjectsResponse, parseTasks, wireAgentId, type HubAgent, type HubDevice, type MappedSession, type MappedTask } from '../../lib/api/mappers'
-import { isVisibleLiveSession, patchCachedSessionMeta, sessionAnswerKey, stripHeavySessionListFields } from './liveSessionHelpers'
-export { isVisibleLiveSession, patchCachedSessionMeta, sessionAnswerKey, stripHeavySessionListFields }
+import { isVisibleLiveSession, patchCachedSessionMeta, removeCachedSession, sessionAnswerKey, stripHeavySessionListFields } from './liveSessionHelpers'
+export { isVisibleLiveSession, patchCachedSessionMeta, removeCachedSession, sessionAnswerKey, stripHeavySessionListFields }
 import type { DeliverResult, SessionEvent, SessionMeta, SessionQueueState } from '../../lib/api/protocol'
 import type { InputAttachment } from '../../../../packages/protocol/src/deliver.ts'
 import type { ConnState } from '../../lib/api/stream'
@@ -197,6 +197,26 @@ export function removeCachedBotAgent(wireId: string, deviceId?: string | null): 
   if (next.length !== cur.value.length) {
     put(key, next, persistKey)
   }
+}
+
+/** Optimistically drop a permanently deleted project from every cached `projects:*` list variant and drop its board cache. */
+export function removeCachedProject(projectId: string): void {
+  const hub = getHub()
+  if (!hub || !projectId) return
+  const hk = hubKey(hub)
+  const shk = stableHubKey(hub)
+  const prefix = `live:${hk}:projects:`
+  for (const key of keysByPrefix(prefix)) {
+    const suffix = key.slice(prefix.length)
+    const persistKey = `live:${shk}:projects:${suffix}`
+    const cur = snapshot<ProjectView[]>(key, persistKey)
+    if (!cur) continue
+    const next = cur.value.filter((p) => p.id !== projectId)
+    if (next.length !== cur.value.length) {
+      put(key, next, persistKey)
+    }
+  }
+  invalidate(`live:${hk}:project-board:${projectId}`, `live:${shk}:project-board:${projectId}`)
 }
 
 export interface RecheckAgentResult {
@@ -383,6 +403,10 @@ export function useLiveSessions(): LiveList<Session> {
     }
     const offFrames = stream.subscribe((frame) => {
       const m = frame.msg
+      if (m.type === 'session_deleted') {
+        removeCachedSession(hk!, m.sessionId, persistKey)
+        return
+      }
       if (m.type === 'meta') {
         const patched = patchCachedSessionMeta(hk!, m.session, persistKey)
         if (!patched) schedule()
@@ -393,7 +417,10 @@ export function useLiveSessions(): LiveList<Session> {
         if (!patched) schedule()
       }
     })
-    const offProjects = stream.subscribeProjects(schedule)
+    const offProjects = stream.subscribeProjects((ev) => {
+      if (ev.type === 'project_deleted') removeCachedProject(ev.projectId)
+      schedule()
+    })
     const offBots = stream.subscribeBots(schedule)
     const offPresence = stream.subscribePresence((frame) => {
       if (frame.online) schedule()
@@ -451,7 +478,10 @@ export function useLiveProjects(opts?: { status?: ProjectStatus | 'all'; deviceI
       if (due !== null) return
       due = window.setTimeout(() => { due = null; void refresh({ coalesceMs: 1_500 }) }, 200)
     }
-    const offProjects = stream.subscribeProjects(schedule)
+    const offProjects = stream.subscribeProjects((ev) => {
+      if (ev.type === 'project_deleted') removeCachedProject(ev.projectId)
+      schedule()
+    })
     const offBots = stream.subscribeBots(schedule)
     const offPresence = stream.subscribePresence(schedule)
     const offFrames = stream.subscribe((frame) => {
@@ -519,7 +549,7 @@ export function useLiveProjectBoard(projectId: string | undefined, enabled = tru
     const offReset = stream.subscribeReset(() => { void c.refresh({ coalesceMs: 2_500 }) })
     const offPresence = stream.subscribePresence(schedule)
     const offProjects = stream.subscribeProjects((ev) => {
-      if (ev.projectId === projectId) schedule()
+      if (ev.projectId === projectId && ev.type !== 'project_deleted') schedule()
     })
     const offFrames = stream.subscribe((frame) => {
       const m = frame.msg

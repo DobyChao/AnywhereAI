@@ -241,6 +241,14 @@ export interface CreateProjectResponse {
   collectedSessionIds: string[]
 }
 
+export interface DeleteProjectResponse {
+  deleted: true
+  alreadyDeleted?: boolean
+  projectId: string
+  deletedSessionIds: string[]
+  detachedSessionIds: string[]
+}
+
 /** Creating/configuring/archiving a project with a Project Bot invokes device bot RPCs + doc commits; exceed the 15 s default. */
 export const PROJECT_BOT_MUTATION_TIMEOUT_MS = 60_000
 
@@ -301,6 +309,26 @@ export function createProjectsApi(client: HubClient) {
       const project = mapProjectView(res.project)
       if (!project) throw new Error(`Invalid project payload from archive ${id}`)
       return project
+    },
+
+    async remove(id: string, opts?: { deleteSessions?: boolean }): Promise<DeleteProjectResponse> {
+      const query: Record<string, string> = { permanent: 'true' }
+      if (opts?.deleteSessions === true) query.deleteSessions = 'true'
+      const res = await client.delete<Partial<DeleteProjectResponse>>(`/api/v1/projects/${encodeURIComponent(id)}`, {
+        query,
+        timeoutMs: PROJECT_BOT_MUTATION_TIMEOUT_MS,
+      })
+      return {
+        deleted: true,
+        ...(res?.alreadyDeleted ? { alreadyDeleted: true } : {}),
+        projectId: typeof res?.projectId === 'string' ? res.projectId : id,
+        deletedSessionIds: Array.isArray(res?.deletedSessionIds)
+          ? res.deletedSessionIds.filter((x): x is string => typeof x === 'string')
+          : [],
+        detachedSessionIds: Array.isArray(res?.detachedSessionIds)
+          ? res.detachedSessionIds.filter((x): x is string => typeof x === 'string')
+          : [],
+      }
     },
 
     async configureBot(id: string, action: ProjectBotAction): Promise<ProjectView> {

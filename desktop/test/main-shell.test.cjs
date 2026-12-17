@@ -848,3 +848,114 @@ test('main-shell: createSystemProxyFetch routes via net.request with manual 302 
   assert.match(src, /const updaterFetch = createSystemProxyFetch\(net\b/)
   assert.equal((src.match(/fetchImpl: updaterFetch/g) || []).length, 2, 'app updater and web hot updater both use updaterFetch')
 })
+
+// =========================================================================
+// 9. macOS Traffic-Light Safe Area & Fullscreen State Synchronization
+// =========================================================================
+
+test('main-shell: isWindowFullscreen handles normal, native fullscreen, simple fullscreen, destroyed, and throwing windows', () => {
+  assert.equal(typeof mainShell.isWindowFullscreen, 'function')
+  assert.equal(mainShell.isWindowFullscreen(null), false)
+  assert.equal(mainShell.isWindowFullscreen({ isDestroyed: () => true, isFullScreen: () => true }), false)
+  assert.equal(mainShell.isWindowFullscreen({ isDestroyed: () => false, isFullScreen: () => false, isSimpleFullScreen: () => false }), false)
+  assert.equal(mainShell.isWindowFullscreen({ isDestroyed: () => false, isFullScreen: () => true, isSimpleFullScreen: () => false }), true)
+  assert.equal(mainShell.isWindowFullscreen({ isDestroyed: () => false, isFullScreen: () => false, isSimpleFullScreen: () => true }), true)
+  assert.equal(mainShell.isWindowFullscreen({ isDestroyed: () => false, isFullScreen: () => { throw new Error('gone') } }), false)
+
+  // macOS inset must match between main.cjs and preload.cjs and clear macOS 26/27 wider traffic lights (~74px).
+  const mainSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'main.cjs'), 'utf8')
+  const preloadSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'preload.cjs'), 'utf8')
+  const mainInset = mainSrc.match(/const INSET_LEFT = MAC \? (\d+) : 8/)
+  const preloadInset = preloadSrc.match(/insetLeft:\s*MAC \? (\d+) : 8/)
+  assert.ok(mainInset && preloadInset, 'main.cjs and preload.cjs must declare MAC INSET_LEFT')
+  assert.equal(mainInset[1], preloadInset[1], 'main.cjs and preload.cjs MAC INSET_LEFT must stay in sync')
+  assert.ok(Number(mainInset[1]) >= 78, `macOS INSET_LEFT (${mainInset[1]}) must clear Liquid Glass traffic lights (~74px)`)
+
+  // Fullscreen sync must cover reload (did-finish-load), hide/show, restore, native & HTML fullscreen.
+  for (const evt of ['did-finish-load', 'show', 'restore', 'enter-full-screen', 'leave-full-screen', 'enter-html-full-screen', 'leave-html-full-screen']) {
+    assert.ok(mainSrc.includes(`'${evt}'`), `main.cjs must sync fullscreen on ${evt}`)
+  }
+})
+
+test('preload: aaNative.onFullscreen updates cachedFullscreen before callbacks and deduplicates redundant sync events', () => {
+  const preloadPath = path.join(__dirname, '..', 'src', 'preload.cjs')
+  const exposed = {}
+  const ipcListeners = new Map()
+  let syncCalls = 0
+  let mockMainFs = false
+
+  const fakeElectron = {
+    contextBridge: {
+      exposeInMainWorld: (key, val) => { exposed[key] = val },
+    },
+    ipcRenderer: {
+      on: (ch, fn) => {
+        if (!ipcListeners.has(ch)) ipcListeners.set(ch, new Set())
+        ipcListeners.get(ch).add(fn)
+      },
+      removeListener: (ch, fn) => { ipcListeners.get(ch)?.delete(fn) },
+      send: () => {},
+      sendSync: (ch) => {
+        if (ch === 'aa:version') return '0.1.7'
+        if (ch === 'aa:is-fullscreen') { syncCalls += 1; return mockMainFs }
+        return null
+      },
+      invoke: async () => ({ ok: true }),
+    },
+  }
+
+  const origLoad = Module._load
+  delete require.cache[require.resolve(preloadPath)]
+  Module._load = function (request, parent, isMain) {
+    if (request === 'electron') return fakeElectron
+    return origLoad.call(this, request, parent, isMain)
+  }
+  try {
+    require(preloadPath)
+  } finally {
+    Module._load = origLoad
+    delete require.cache[require.resolve(preloadPath)]
+  }
+
+  const native = exposed.aaNative
+  assert.ok(native, 'preload must expose aaNative')
+  assert.equal(native.isFullscreen(), false)
+  assert.equal(syncCalls, 1)
+
+  const seen = []
+  const off = native.onFullscreen((on) => {
+    // Cache must already reflect the new state inside the callback so isFullscreen() is never stale.
+    seen.push({ arg: on, cached: native.isFullscreen() })
+  })
+
+  const emitFs = (val) => {
+    for (const fn of ipcListeners.get('aa:fullscreen') || []) fn({}, val)
+  }
+
+  // Redundant false sync (e.g. did-finish-load / show when already false) must not spam callbacks.
+  emitFs(false)
+  assert.deepEqual(seen, [])
+
+  // Enter fullscreen -> callback receives true and isFullscreen() already returns true.
+  emitFs(true)
+  assert.deepEqual(seen, [{ arg: true, cached: true }])
+  assert.equal(native.isFullscreen(), true)
+
+  // Duplicate true ignored.
+  emitFs(true)
+  assert.equal(seen.length, 1)
+
+  // Leave fullscreen -> callback receives false and isFullscreen() already returns false.
+  emitFs(false)
+  assert.deepEqual(seen, [
+    { arg: true, cached: true },
+    { arg: false, cached: false },
+  ])
+  assert.equal(native.isFullscreen(), false)
+
+  // Unsubscribe stops notifications.
+  off()
+  emitFs(true)
+  assert.equal(seen.length, 2)
+  assert.equal(native.isFullscreen(), true)
+})

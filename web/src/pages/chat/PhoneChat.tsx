@@ -566,6 +566,7 @@ export function PhoneProjectDetail({
   onEditProject,
   onOpenDoc,
   onArchiveProject,
+  onDeleteProject,
 }: {
   project: ProjectView
   botAgent?: Agent
@@ -587,6 +588,7 @@ export function PhoneProjectDetail({
   onEditProject: () => void
   onOpenDoc?: (docPath: string) => void
   onArchiveProject: () => void
+  onDeleteProject?: () => void
 }) {
   const t = useT()
   const lang = useLang()
@@ -611,9 +613,10 @@ export function PhoneProjectDetail({
           else if (act.id === 'settings') onEditProject()
           else if (act.id === 'openDoc' && project.docPath) onOpenDoc?.(project.docPath)
           else if (act.id === 'archive') onArchiveProject()
+          else if (act.id === 'delete') onDeleteProject?.()
         },
       })),
-    [project, t, onNewSession, onEditProject, onOpenDoc, onArchiveProject],
+    [project, t, onNewSession, onEditProject, onOpenDoc, onArchiveProject, onDeleteProject],
   )
 
   return (

@@ -84,7 +84,7 @@ export type McpChangedEvent = {
   at?: number
 }
 
-export type ProjectStreamEventType = 'project_created' | 'project_updated' | 'project_archived' | 'project_status_updated'
+export type ProjectStreamEventType = 'project_created' | 'project_updated' | 'project_archived' | 'project_deleted' | 'project_status_updated'
 export type ProjectStreamEvent = {
   type: ProjectStreamEventType
   projectId: string
@@ -136,6 +136,7 @@ const FRAME_TYPES = [
   'event',
   'meta',
   'queue',
+  'session_deleted',
   'reset',
   'snapshot_required',
   'device_presence',
@@ -144,6 +145,7 @@ const FRAME_TYPES = [
   'project_created',
   'project_updated',
   'project_archived',
+  'project_deleted',
   'project_status_updated',
   'agent_preferences_updated',
   'bot_registry_updated',
@@ -207,6 +209,7 @@ export function sessionIdOf(m: StreamMsg): string | undefined {
     case 'event': return m.event.sessionId
     case 'meta': return m.session.id
     case 'queue': return m.queue.sessionId
+    case 'session_deleted': return m.sessionId
     case 'reset': return m.sessionId
     default: return undefined
   }
@@ -854,7 +857,7 @@ export class ClientEventStream {
       for (const fn of this.mcpListeners) { try { fn(ev) } catch { /* isolate bad listener */ } }
       return
     }
-    if (msg.type === 'project_created' || msg.type === 'project_updated' || msg.type === 'project_archived' || msg.type === 'project_status_updated') {
+    if (msg.type === 'project_created' || msg.type === 'project_updated' || msg.type === 'project_archived' || msg.type === 'project_deleted' || msg.type === 'project_status_updated') {
       const ev: ProjectStreamEvent = {
         type: msg.type,
         projectId: msg.projectId,

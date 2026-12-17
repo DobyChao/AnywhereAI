@@ -20,7 +20,7 @@ import {
   isHtmlDocPath, extractHtmlTitle,
   type PackId, type ResetScope, type TodoItem,
 } from '@anywhereai/docs'
-import { isSuperAgent, type Hub } from '../hub/hub.ts'
+import { engineIdOfAgentDecl, isModeCompatibleWithEngine, isSuperAgent, stripDeviceAgentPrefix, type Hub } from '../hub/hub.ts'
 import type { Db } from '../db/pool.ts'
 import type { Config } from '../config.ts'
 import type { Principal } from '../auth/service.ts'
@@ -159,6 +159,80 @@ const CandidateInputItem = z.object({
 
 /** Device tool tier -> the permission the Chief needs to call it (`never` tools are listed but can never run). */
 const requiredTier = (t: ToolDecl['tier']): PermissionTier | 'never' => (t === 'read' ? 'read' : t === 'never' ? 'never' : 'act')
+
+interface ProjectExecutionDefaults {
+  deviceId: string
+  defaultAgentId: string | null
+  defaultPermission: 'read' | 'write' | 'full'
+  defaultModeId: string | null
+  defaultModel: string | null
+  defaultEffort: string | null
+}
+
+function resolveProjectModeForAgent(opts: {
+  agentId: string
+  decl: AgentDecl | undefined
+  requestedModeId: string | undefined
+  resolvedPermission: 'read' | 'write' | 'full' | undefined
+  projectDefaults: ProjectExecutionDefaults | undefined
+  allowInherit: boolean
+}): string | undefined {
+  const { agentId, decl, requestedModeId, resolvedPermission, projectDefaults, allowInherit } = opts
+  const engineId = engineIdOfAgentDecl(decl)
+  const normDefault = projectDefaults
+    ? stripDeviceAgentPrefix(projectDefaults.defaultAgentId, projectDefaults.deviceId)
+    : undefined
+  const matchesDefault = Boolean(normDefault && agentId === normDefault)
+  const overridingOtherAgent = Boolean(normDefault && agentId !== normDefault)
+
+  if (requestedModeId !== undefined) {
+    if (overridingOtherAgent && !isModeCompatibleWithEngine(engineId, requestedModeId)) {
+      return undefined
+    }
+    return requestedModeId
+  }
+  if (!allowInherit || !projectDefaults?.defaultModeId) return undefined
+  if (resolvedPermission !== undefined && resolvedPermission !== projectDefaults.defaultPermission) return undefined
+  if (!matchesDefault && normDefault) return undefined
+  return isModeCompatibleWithEngine(engineId, projectDefaults.defaultModeId) ? projectDefaults.defaultModeId : undefined
+}
+
+async function resolveProjectModelEffortForAgent(opts: {
+  hub: Hub
+  deviceId: string
+  agentId: string
+  requestedModel: string | undefined
+  requestedEffort: string | undefined
+  projectDefaults: ProjectExecutionDefaults | undefined
+  allowInherit: boolean
+}): Promise<{ model?: string; effort?: string }> {
+  const { hub, deviceId, agentId, requestedModel, requestedEffort, projectDefaults, allowInherit } = opts
+  const normDefault = projectDefaults
+    ? stripDeviceAgentPrefix(projectDefaults.defaultAgentId, projectDefaults.deviceId)
+    : undefined
+  const matchesDefault = Boolean(normDefault && agentId === normDefault)
+  const overridingOtherAgent = Boolean(normDefault && agentId !== normDefault)
+
+  if (requestedModel !== undefined || requestedEffort !== undefined) {
+    try {
+      return await resolveModelEffort(hub, deviceId, agentId, requestedModel, requestedEffort)
+    } catch (err) {
+      if (!(err instanceof ProtocolError) || err.code !== 'E_VALIDATION' || !overridingOtherAgent || !projectDefaults) throw err
+      const echoedDefaultModel = requestedModel !== undefined && projectDefaults.defaultModel !== null && requestedModel === projectDefaults.defaultModel
+      const echoedDefaultEffort = requestedEffort !== undefined && projectDefaults.defaultEffort !== null && requestedEffort === projectDefaults.defaultEffort
+      if (!echoedDefaultModel && !(requestedModel === undefined && echoedDefaultEffort)) throw err
+      const nextModel = echoedDefaultModel ? undefined : requestedModel
+      const nextEffort = echoedDefaultEffort ? undefined : requestedEffort
+      if (nextModel === undefined && nextEffort === undefined) return {}
+      return await resolveModelEffort(hub, deviceId, agentId, nextModel, nextEffort)
+    }
+  }
+  if (!allowInherit || !matchesDefault || !projectDefaults) return {}
+  return {
+    ...(projectDefaults.defaultModel ? { model: projectDefaults.defaultModel } : {}),
+    ...(projectDefaults.defaultEffort ? { effort: projectDefaults.defaultEffort } : {}),
+  }
+}
 
 interface DevRow { id: string; name: string; revoked_at?: number | string | null; node_hello: { agents?: AgentDecl[]; tools?: ToolDecl[] } | null }
 interface Ctx { actor: string; principal: Principal; tool: string }
@@ -1377,14 +1451,15 @@ export class ToolRouter {
       setPropDefault(props, 'device', scope.deviceId, `(locked to project device: ${scope.deviceId})`)
       setPropDefault(props, 'cwd', scope.rootPath, `(project default: ${scope.rootPath})`)
       setPropDefault(props, 'permission', scope.defaultPermission, `(project default: ${scope.defaultPermission})`)
+      const agentScopedHint = agentDisp ? ` for ${agentDisp}; omit when overriding agent` : ''
       if (scope.defaultModeId) {
-        setPropDefault(props, 'mode_id', scope.defaultModeId, `(project default: ${scope.defaultModeId})`)
+        setPropDefault(props, 'mode_id', scope.defaultModeId, `(project default: ${scope.defaultModeId}${agentScopedHint})`)
       }
       if (scope.defaultModel) {
-        setPropDefault(props, 'model', scope.defaultModel, `(project default: ${scope.defaultModel})`)
+        setPropDefault(props, 'model', scope.defaultModel, `(project default: ${scope.defaultModel}${agentScopedHint})`)
       }
       if (scope.defaultEffort) {
-        setPropDefault(props, 'effort', scope.defaultEffort, `(project default: ${scope.defaultEffort})`)
+        setPropDefault(props, 'effort', scope.defaultEffort, `(project default: ${scope.defaultEffort}${agentScopedHint})`)
       }
       return { ...info, description: `${info.description} ${scopeNote}`, inputSchema: schema }
     }
@@ -1398,9 +1473,10 @@ export class ToolRouter {
       setPropDefault(targetProps, 'device', scope.deviceId, `(locked to project device: ${scope.deviceId})`)
       setPropDefault(targetProps, 'cwd', scope.rootPath, `(project default: ${scope.rootPath})`)
       setPropDefault(targetProps, 'permission', scope.defaultPermission, `(project default: ${scope.defaultPermission})`)
-      if (scope.defaultModeId) setPropDefault(targetProps, 'mode_id', scope.defaultModeId, `(project default: ${scope.defaultModeId})`)
-      if (scope.defaultModel) setPropDefault(targetProps, 'model', scope.defaultModel, `(project default: ${scope.defaultModel})`)
-      if (scope.defaultEffort) setPropDefault(targetProps, 'effort', scope.defaultEffort, `(project default: ${scope.defaultEffort})`)
+      const agentScopedHint = agentDisp ? ` for ${agentDisp}; omit when overriding agent` : ''
+      if (scope.defaultModeId) setPropDefault(targetProps, 'mode_id', scope.defaultModeId, `(project default: ${scope.defaultModeId}${agentScopedHint})`)
+      if (scope.defaultModel) setPropDefault(targetProps, 'model', scope.defaultModel, `(project default: ${scope.defaultModel}${agentScopedHint})`)
+      if (scope.defaultEffort) setPropDefault(targetProps, 'effort', scope.defaultEffort, `(project default: ${scope.defaultEffort}${agentScopedHint})`)
       return { ...info, description: `${info.description} ${scopeNote}`, inputSchema: schema }
     }
 
@@ -4449,9 +4525,11 @@ export class ToolRouter {
           }
         } else if (a.writes && !sess.writes) throw new ProtocolError('E_VALIDATION', 'writes applies when a session is opened; use permission="write" to switch an existing session, or session_open / session="new" to open one')
       } else {
-        const targetAgent = a.agent ?? (scope?.defaultAgentId ?? undefined)
+        const targetDeviceHint = scope ? scope.deviceId : a.device
+        const targetAgent = stripDeviceAgentPrefix(a.agent, targetDeviceHint)
+          ?? stripDeviceAgentPrefix(scope?.defaultAgentId, scope?.deviceId)
         if (!targetAgent) throw new ProtocolError('E_VALIDATION', 'agent is required unless session is an existing session id')
-        const r = await this.resolveAgent(targetAgent, scope ? scope.deviceId : a.device)
+        const r = await this.resolveAgent(targetAgent, targetDeviceHint)
         dev = r.dev; decl = r.decl; agentId = targetAgent
         await this.assertNotBuiltinWorkerTarget(agentId, decl, 'agent_send')
         if (scope) {
@@ -4487,15 +4565,15 @@ export class ToolRouter {
       }
       // 3) session selection when none was named: task hit -> same cwd idle -> new
       const callerIsUserInitiated = await this.isCallerTurnUserInitiated(fromSession)
-      const matchesScopeDefaultAgent = Boolean(scope && (!scope.defaultAgentId || agentId === scope.defaultAgentId))
       const desiredTierForNew = resolveRequestedTier({ permission: a.permission, writes: rawWrites }, scope?.defaultPermission)
-      const desiredModeIdForNew =
-        a.mode_id ??
-        (matchesScopeDefaultAgent &&
-        scope?.defaultModeId &&
-        (desiredTierForNew === undefined || desiredTierForNew === scope.defaultPermission)
-          ? scope.defaultModeId
-          : undefined)
+      const desiredModeIdForNew = resolveProjectModeForAgent({
+        agentId,
+        decl,
+        requestedModeId: a.mode_id,
+        resolvedPermission: desiredTierForNew,
+        projectDefaults: scope,
+        allowInherit: true,
+      })
       let savedRouteDecision: SessionRouteDecision | undefined
       if (!sess && a.session !== 'new' && dev) {
         const protectUser = isCollabFlagEnabled('protectUserSessions')
@@ -4724,10 +4802,25 @@ export class ToolRouter {
       if (a.model !== undefined || a.effort !== undefined) {
         if (sess) throw new ProtocolError('E_VALIDATION', 'model / effort can only be set when a new session is opened (session="new"); this call targets an existing session')
         if (!deviceId) throw new ProtocolError('E_NO_AGENT', 'no device for this agent')
-        pick = await resolveModelEffort(this.hub, deviceId, agentId, a.model, a.effort)
-      } else if (!sess && matchesScopeDefaultAgent && scope) {
-        if (scope.defaultModel) pick.model = scope.defaultModel
-        if (scope.defaultEffort) pick.effort = scope.defaultEffort
+        pick = await resolveProjectModelEffortForAgent({
+          hub: this.hub,
+          deviceId,
+          agentId,
+          requestedModel: a.model,
+          requestedEffort: a.effort,
+          projectDefaults: scope,
+          allowInherit: true,
+        })
+      } else if (!sess && scope && deviceId) {
+        pick = await resolveProjectModelEffortForAgent({
+          hub: this.hub,
+          deviceId,
+          agentId,
+          requestedModel: undefined,
+          requestedEffort: undefined,
+          projectDefaults: scope,
+          allowInherit: true,
+        })
       }
       const effectiveNewWrites = desiredTierForNew !== undefined ? desiredTierForNew !== 'read' : (a.writes ?? true)
       const deliveryCaps = deliveryCapabilitiesOf(decl?.capabilities)
@@ -5269,7 +5362,9 @@ export class ToolRouter {
     if (a.permission !== undefined) a = { ...a, writes: a.permission !== 'read' }
     return this.idem(c, a.request_id, a, async () => {
       const scope = await this.requireProjectScope(c.principal)
-      const targetAgent = a.agent ?? (scope?.defaultAgentId ?? undefined)
+      const targetDeviceHint = scope ? scope.deviceId : a.device
+      const targetAgent = stripDeviceAgentPrefix(a.agent, targetDeviceHint)
+        ?? stripDeviceAgentPrefix(scope?.defaultAgentId, scope?.deviceId)
       if (!targetAgent) throw new ProtocolError('E_VALIDATION', 'agent is required')
       if (scope && a.device && a.device !== scope.deviceId) {
         throw new ProtocolError('E_FORBIDDEN', 'project bot cannot open sessions on another device', {
@@ -5326,23 +5421,26 @@ export class ToolRouter {
       })
       if (a.engine_ref) await this.engineFree(dev.id, a.engine_ref)
       if ((a.model !== undefined || a.effort !== undefined) && a.mode !== 'new') throw new ProtocolError('E_VALIDATION', 'model / effort apply only to mode="new"')
-      const matchesScopeDefaultAgent = Boolean(scope && (!scope.defaultAgentId || targetAgent === scope.defaultAgentId))
       const resolvedPermission = resolveRequestedTier({ permission: a.permission, writes: rawWrites }, scope?.defaultPermission)
-      const resolvedModeId =
-        a.mode_id ??
-        (a.mode === 'new' &&
-        matchesScopeDefaultAgent &&
-        scope?.defaultModeId &&
-        (resolvedPermission === undefined || resolvedPermission === scope.defaultPermission)
-          ? scope.defaultModeId
-          : undefined)
-      let pick: { model?: string; effort?: string } = {}
-      if (a.model !== undefined || a.effort !== undefined) {
-        pick = await resolveModelEffort(this.hub, dev.id, targetAgent, a.model, a.effort)
-      } else if (a.mode === 'new' && matchesScopeDefaultAgent && scope) {
-        if (scope.defaultModel) pick.model = scope.defaultModel
-        if (scope.defaultEffort) pick.effort = scope.defaultEffort
-      }
+      const resolvedModeId = resolveProjectModeForAgent({
+        agentId: targetAgent,
+        decl,
+        requestedModeId: a.mode_id,
+        resolvedPermission,
+        projectDefaults: scope,
+        allowInherit: a.mode === 'new',
+      })
+      const pick = a.mode === 'new'
+        ? await resolveProjectModelEffortForAgent({
+            hub: this.hub,
+            deviceId: dev.id,
+            agentId: targetAgent,
+            requestedModel: a.model,
+            requestedEffort: a.effort,
+            projectDefaults: scope,
+            allowInherit: true,
+          })
+        : {}
       const effectiveWrites = resolvedPermission !== undefined ? resolvedPermission !== 'read' : (a.writes ?? true)
       const lc: LedgerCtx = { actor: c.actor, tool: 'session_open', agentId: targetAgent, deviceId: dev.id, requestId: a.request_id, taskId: a.task }
       const intent = await this.d.ledger.intent(lc, `open ${a.mode} ${targetCwd ?? ''}`, {
@@ -8016,8 +8114,12 @@ export class ToolRouter {
         } else {
           lockedCwd = a.cwd ?? todo.launch?.cwd
         }
-        const agentPick = a.agent ?? resumeTarget?.agent_id ?? todo.launch?.agentId ?? proj?.default_agent_id ?? undefined
         const devicePick = proj ? proj.device_id : (a.device ?? resumeTarget?.device_id ?? todo.launch?.deviceId)
+        const agentPick = stripDeviceAgentPrefix(a.agent, devicePick)
+          ?? resumeTarget?.agent_id
+          ?? stripDeviceAgentPrefix(todo.launch?.agentId, devicePick)
+          ?? stripDeviceAgentPrefix(proj?.default_agent_id, proj?.device_id)
+          ?? undefined
         if (!agentPick) throw new ProtocolError('E_VALIDATION', 'agent is required to launch a todo')
         const resolved = await this.resolveAgent(agentPick, devicePick)
         dev = resolved.dev
@@ -8122,14 +8224,38 @@ export class ToolRouter {
         this.assertChannelHealthy(dev.id, agentId, dev)
       }
 
-      const matchesProjDefaultAgent = Boolean(proj && (!proj.default_agent_id || agentId === proj.default_agent_id))
+      const projDefaults: ProjectExecutionDefaults | undefined = proj
+        ? {
+            deviceId: proj.device_id,
+            defaultAgentId: proj.default_agent_id,
+            defaultPermission: proj.default_permission,
+            defaultModeId: proj.default_mode_id,
+            defaultModel: proj.default_model,
+            defaultEffort: proj.default_effort,
+          }
+        : undefined
       let pick: { model?: string; effort?: string } = {}
       if (a.model !== undefined || a.effort !== undefined) {
         if (mode !== 'new') throw new ProtocolError('E_VALIDATION', 'model / effort apply only when opening a new session')
-        pick = await resolveModelEffort(this.hub, dev.id, agentId, a.model, a.effort)
-      } else if (mode === 'new' && matchesProjDefaultAgent && proj) {
-        if (proj.default_model) pick.model = proj.default_model
-        if (proj.default_effort) pick.effort = proj.default_effort
+        pick = await resolveProjectModelEffortForAgent({
+          hub: this.hub,
+          deviceId: dev.id,
+          agentId,
+          requestedModel: a.model,
+          requestedEffort: a.effort,
+          projectDefaults: projDefaults,
+          allowInherit: true,
+        })
+      } else if (mode === 'new' && projDefaults) {
+        pick = await resolveProjectModelEffortForAgent({
+          hub: this.hub,
+          deviceId: dev.id,
+          agentId,
+          requestedModel: undefined,
+          requestedEffort: undefined,
+          projectDefaults: projDefaults,
+          allowInherit: true,
+        })
       }
 
       let resolvedPermission: 'read' | 'write' | 'full' | undefined
@@ -8139,14 +8265,14 @@ export class ToolRouter {
         const inheritedPermission: 'read' | 'write' | 'full' =
           todo.launch?.writes === false ? 'read' : (proj?.default_permission ?? 'full')
         resolvedPermission = resolveRequestedTier(a, inheritedPermission) ?? inheritedPermission
-        resolvedModeId =
-          a.mode_id ??
-          (mode === 'new' &&
-          matchesProjDefaultAgent &&
-          proj?.default_mode_id &&
-          resolvedPermission === proj.default_permission
-            ? proj.default_mode_id
-            : undefined)
+        resolvedModeId = resolveProjectModeForAgent({
+          agentId,
+          decl,
+          requestedModeId: a.mode_id,
+          resolvedPermission,
+          projectDefaults: projDefaults,
+          allowInherit: mode === 'new',
+        })
         writes = resolvedPermission !== 'read'
         if (resolvedPermission === 'full') await this.needEffectiveTier(scope, dev.id, 'act', 'a full-access (no approval prompts) session', agentId)
       }
@@ -8675,25 +8801,46 @@ export class ToolRouter {
         if (!isPathWithinRoot(rawCwd, scope.rootPath)) {
           throw new ProtocolError('E_FORBIDDEN', 'cwd must be within project root_path', { projectId: scope.projectId, cwd: rawCwd })
         }
-        const agentId = targetRaw?.['agent'] !== undefined ? String(targetRaw['agent']) : (scope.defaultAgentId ?? undefined)
+        const agentId = stripDeviceAgentPrefix(
+          targetRaw?.['agent'] !== undefined ? String(targetRaw['agent']) : undefined,
+          scope.deviceId,
+        ) ?? stripDeviceAgentPrefix(scope.defaultAgentId, scope.deviceId)
+        let targetDecl: AgentDecl | undefined
         if (agentId) {
           const { decl } = await this.resolveAgent(agentId, scope.deviceId)
+          targetDecl = decl
           await this.assertNotBotTarget(agentId, decl)
         }
-        const matchesDefault = !scope.defaultAgentId || agentId === scope.defaultAgentId
         const resolvedPermission = (targetRaw?.['permission'] as 'read' | 'write' | 'full' | undefined) ?? scope.defaultPermission
-        const resolvedModeId =
-          targetRaw?.['mode_id'] !== undefined
-            ? String(targetRaw['mode_id'])
-            : (matchesDefault && scope.defaultModeId && resolvedPermission === scope.defaultPermission ? scope.defaultModeId : undefined)
-        const resolvedModel =
-          targetRaw?.['model'] !== undefined
-            ? String(targetRaw['model'])
-            : (matchesDefault && scope.defaultModel ? scope.defaultModel : undefined)
-        const resolvedEffort =
-          targetRaw?.['effort'] !== undefined
-            ? String(targetRaw['effort'])
-            : (matchesDefault && scope.defaultEffort ? scope.defaultEffort : undefined)
+        const resolvedModeId = agentId
+          ? resolveProjectModeForAgent({
+              agentId,
+              decl: targetDecl,
+              requestedModeId: targetRaw?.['mode_id'] !== undefined ? String(targetRaw['mode_id']) : undefined,
+              resolvedPermission,
+              projectDefaults: scope,
+              allowInherit: true,
+            })
+          : (targetRaw?.['mode_id'] !== undefined ? String(targetRaw['mode_id']) : undefined)
+        const requestedModel = targetRaw?.['model'] !== undefined ? String(targetRaw['model']) : undefined
+        const requestedEffort = targetRaw?.['effort'] !== undefined ? String(targetRaw['effort']) : undefined
+        let resolvedModel: string | undefined
+        let resolvedEffort: string | undefined
+        if (agentId) {
+          const picked = await resolveProjectModelEffortForAgent({
+            hub: this.hub,
+            deviceId: scope.deviceId,
+            agentId,
+            requestedModel,
+            requestedEffort,
+            projectDefaults: scope,
+            allowInherit: true,
+          })
+          resolvedModel = picked.model
+          resolvedEffort = picked.effort
+        } else if (requestedModel !== undefined || requestedEffort !== undefined) {
+          throw new ProtocolError('E_VALIDATION', 'model / effort need target.mode="new" with agent and device')
+        }
         target = ProposalTarget.parse({
           mode: 'new',
           projectId: scope.projectId,
@@ -8708,11 +8855,8 @@ export class ToolRouter {
           ...(resolvedEffort !== undefined ? { effort: resolvedEffort } : {}),
         })
       }
-      if (targetRaw?.['model'] !== undefined || targetRaw?.['effort'] !== undefined) {
-        if (target.mode !== 'new' || target.agentId === undefined || target.deviceId === undefined) {
-          throw new ProtocolError('E_VALIDATION', 'model / effort need target.mode="new" with agent and device')
-        }
-        await resolveModelEffort(this.hub, target.deviceId, target.agentId, target.model, target.effort)
+      if ((targetRaw?.['model'] !== undefined || targetRaw?.['effort'] !== undefined) && target.mode !== 'new') {
+        throw new ProtocolError('E_VALIDATION', 'model / effort need target.mode="new" with agent and device')
       }
       const propAt = this.now()
       const proposal = await createProposal(

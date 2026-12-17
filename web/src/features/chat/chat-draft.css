@@ -192,6 +192,17 @@
   white-space: nowrap;
 }
 .chat-draft-agent-row-name .dot { width: 6px; height: 6px; flex: none; }
+.chat-draft-agent-badge {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: var(--fw-semi, 500);
+  line-height: 1.4;
+  color: var(--text-2);
+  background: var(--surface-2);
+  border: 1px solid var(--line-inner);
+}
 .chat-draft-agent-row-sub {
   font-size: var(--fs-xs, 11px);
   color: var(--text-3);

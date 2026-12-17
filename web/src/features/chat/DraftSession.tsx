@@ -15,10 +15,9 @@ import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { useLiveMode } from '../../lib/api'
 import { isApiError } from '../../lib/api/client'
-import { isPathWithinRoot, pickDeepestProject } from '../../lib/api/projects'
 import { errText } from '../live/errors'
 import { patchAgentPreferences, recheckAgentAuth, type AgentPreferencePatch } from '../live/useLive'
-import { useAgentCatalog, wireCatalogAgentId } from '../../lib/api/catalog'
+import { useAgentCatalog } from '../../lib/api/catalog'
 import { useAgentCommands } from '../../lib/api/commands'
 import type { AgentModeDecl } from '../../lib/api/protocol'
 import { permissionCatalogFor } from '../../../../packages/protocol/src/permission-modes.ts'
@@ -26,7 +25,7 @@ import { AgentLoginModal } from './AgentLoginModal'
 import { Composer } from './Composer'
 import { findMatchingSlashCommand } from './slashCommands'
 import { WorkspaceControl } from './WorkspaceControl'
-import { deriveDraftPermissionTier, resolveInitialDraftConfig } from './agentConfig'
+import { deriveDraftPermissionTier, matchesProjectDefaultAgent, resolveDraftMatchedProject, resolveInitialDraftConfig } from './agentConfig'
 import { permissionEngineOf, permissionLabel, permissionView } from './permissionLabel'
 import { buildLoginTerminalCommand } from './terminalHandoff'
 import { defaultPrefs, type Draft } from './useChatRuns'
@@ -117,8 +116,9 @@ export function DraftSession({
   const draftTextRef = useRef(draft.text)
   draftTextRef.current = draft.text
   const submittedRef = useRef(false)
+  const switchedOutRef = useRef(false)
   const flushDraftSession = () => {
-    if (submittedRef.current) return
+    if (submittedRef.current || switchedOutRef.current) return
     try {
       if (typeof sessionStorage === 'undefined') return
       const cur = draftTextRef.current
@@ -146,30 +146,23 @@ export function DraftSession({
     [projects, agent.deviceId],
   )
   // Resolve the real project matching the user's chosen working directory (never forced to the seed project if changed).
-  const matchedProject = useMemo(() => {
-    if (cwd && !cwd.startsWith('~')) {
-      const fromList = pickDeepestProject(deviceProjects, cwd)
-      if (fromList) return fromList
-      if (deviceProjects.length === 0 && lockedProject && isPathWithinRoot(cwd, lockedProject.rootPath)) {
-        return lockedProject
-      }
-      return undefined
-    }
-    return cwd === undefined ? lockedProject : undefined
-  }, [cwd, deviceProjects, lockedProject])
+  const matchedProject = useMemo(
+    () => resolveDraftMatchedProject({ cwd, deviceProjects, lockedProject }),
+    [cwd, deviceProjects, lockedProject],
+  )
 
   useEffect(() => {
     onTargetProjectChange?.(matchedProject?.id ?? null)
   }, [matchedProject?.id, onTargetProjectChange])
 
-  const matchesProjectDefaultAgent = Boolean(
-    matchedProject && (!matchedProject.defaultAgentId || wireCatalogAgentId(agent.id) === matchedProject.defaultAgentId),
+  const isProjectDefaultAgent = Boolean(
+    matchedProject && matchesProjectDefaultAgent(agent.id, matchedProject.defaultAgentId),
   )
   const initialResolved = useMemo(
     () =>
       resolveInitialDraftConfig({
         agent,
-        lockedProject,
+        lockedProject: matchedProject,
         retry: {
           permissionMode: initialPermissionMode,
           modeId: initialModeId,
@@ -178,7 +171,7 @@ export function DraftSession({
           effort: initialEffort,
         },
       }),
-    [agent, lockedProject, initialPermissionMode, initialModeId, initialPlanMode, initialModel, initialEffort],
+    [agent, matchedProject, initialPermissionMode, initialModeId, initialPlanMode, initialModel, initialEffort],
   )
   const [mode, setMode] = useState<'read' | 'write' | 'full'>(initialResolved.permissionMode)
   const [model, setModel] = useState<string | undefined>(initialResolved.model)
@@ -207,13 +200,34 @@ export function DraftSession({
     initialResolved.model,
     initialResolved.effort,
   ])
+  // Validate untouched model/effort against the live catalog once loaded so a switched or stale agent
+  // never submits an incompatible model/effort left over from another engine or outdated preference.
+  useEffect(() => {
+    const models = catalog.data?.models
+    if (!models || models.length === 0) return
+    let activeModel = model
+    if (!dirtyRef.current.model && model && !models.some((m) => m.id === model)) {
+      activeModel = undefined
+      setModel(undefined)
+      if (!dirtyRef.current.effort && effort !== undefined) setEffort(undefined)
+      return
+    }
+    if (!dirtyRef.current.effort && effort) {
+      const resolvedModelId = activeModel ?? catalog.data?.model ?? models[0]?.id
+      const target = resolvedModelId ? models.find((m) => m.id === resolvedModelId) : undefined
+      if (target && (!target.efforts?.length || !target.efforts.some((e) => e.id === effort))) {
+        setEffort(undefined)
+      }
+    }
+  }, [catalog.data, model, effort])
+
   const persistPref = (patch: AgentPreferencePatch) => {
     if (!liveOn || !agent.deviceId) return
     const filtered: AgentPreferencePatch = {}
     if (patch.permissionMode !== undefined && !matchedProject) filtered.permissionMode = patch.permissionMode
     if (patch.modeId !== undefined && !matchedProject) filtered.modeId = patch.modeId
-    if (patch.model !== undefined && !(matchesProjectDefaultAgent && matchedProject?.defaultModel)) filtered.model = patch.model
-    if (patch.effort !== undefined && !(matchesProjectDefaultAgent && matchedProject?.defaultEffort)) filtered.effort = patch.effort
+    if (patch.model !== undefined && !(isProjectDefaultAgent && matchedProject?.defaultModel)) filtered.model = patch.model
+    if (patch.effort !== undefined && !(isProjectDefaultAgent && matchedProject?.defaultEffort)) filtered.effort = patch.effort
     if (Object.keys(filtered).length === 0) return
     void patchAgentPreferences(agent.id, agent.deviceId, filtered).catch(() => { /* best-effort: POST /sessions also persists on send */ })
   }
@@ -277,8 +291,8 @@ export function DraftSession({
   }, [availableAgents, agent])
 
   const groupedAgents = useMemo(() => {
-    const groups: Array<{ deviceId: string; device?: Device; deviceName: string; agents: Agent[] }> = []
-    const byKey = new Map<string, { deviceId: string; device?: Device; deviceName: string; agents: Agent[] }>()
+    const groups: Array<{ deviceId: string; device?: Device; deviceName: string; isProjectDevice: boolean; agents: Agent[] }> = []
+    const byKey = new Map<string, { deviceId: string; device?: Device; deviceName: string; isProjectDevice: boolean; agents: Agent[] }>()
     for (const candidate of switchableAgents) {
       const key = candidate.deviceId ?? '__local__'
       let group = byKey.get(key)
@@ -288,6 +302,7 @@ export function DraftSession({
           deviceId: key,
           device: d,
           deviceName: d?.name ?? candidate.deviceName ?? '',
+          isProjectDevice: Boolean(matchedProject && candidate.deviceId === matchedProject.deviceId),
           agents: [],
         }
         byKey.set(key, group)
@@ -295,12 +310,13 @@ export function DraftSession({
       }
       group.agents.push(candidate)
     }
-    // Keep the currently selected agent's device group at the top.
-    if (agent.deviceId) {
-      groups.sort((a, b) => Number(b.deviceId === agent.deviceId) - Number(a.deviceId === agent.deviceId))
+    // Keep the matched project's device (or current agent's device) group at the top.
+    const topDeviceId = matchedProject?.deviceId ?? agent.deviceId
+    if (topDeviceId) {
+      groups.sort((a, b) => Number(b.deviceId === topDeviceId) - Number(a.deviceId === topDeviceId))
     }
     return groups
-  }, [switchableAgents, devices, agent.deviceId])
+  }, [switchableAgents, devices, agent.deviceId, matchedProject])
 
   const canSwitchAgent = Boolean(onSelectAgent && switchableAgents.length > 1)
   const [agentMenuOpen, setAgentMenuOpen] = useState(false)
@@ -324,7 +340,9 @@ export function DraftSession({
   const handleChooseAgent = (candidate: Agent) => {
     closeAgentMenu(true)
     if (candidate.id === agent.id || !onSelectAgent) return
-    const sameDevice = Boolean(candidate.deviceId && agent.deviceId && candidate.deviceId === agent.deviceId)
+    switchedOutRef.current = true
+    try { if (typeof sessionStorage !== 'undefined') sessionStorage.removeItem(draftStorageKey) } catch { /* ignore */ }
+    const sameDevice = (!candidate.deviceId && !agent.deviceId) || Boolean(candidate.deviceId && agent.deviceId && candidate.deviceId === agent.deviceId)
     onSelectAgent(candidate, {
       text: draft.text,
       attachments: draft.attachments,
@@ -514,7 +532,11 @@ export function DraftSession({
                   return (
                     <div key={group.deviceId} className={cx('chat-draft-agent-group', gi > 0 && 'has-sep')}>
                       <div className="chat-draft-agent-group-head">
-                        <span>{gi === 0 ? t('chat.draft.selectAgent') : ''}</span>
+                        <span>
+                          {gi === 0
+                            ? t('chat.draft.selectAgent')
+                            : (matchedProject && !group.isProjectDevice ? t('chat.draft.leavesProject') : '')}
+                        </span>
                         {group.deviceName && (
                           <span className="chat-draft-agent-group-dev">
                             <Dot state={groupPresence} />
@@ -525,6 +547,7 @@ export function DraftSession({
                       </div>
                       {group.agents.map((candidate) => {
                         const active = candidate.id === agent.id
+                        const isProjDefault = Boolean(matchedProject && group.isProjectDevice && matchesProjectDefaultAgent(candidate.id, matchedProject.defaultAgentId))
                         const candBrand = brandOfAgent(candidate)
                         const candPresence = presenceOf(candidate, group.device, online)
                         const candNeedsLogin = candPresence !== 'offline' && (candidate.needsLogin === true || candidate.state === 'blocked')
@@ -551,6 +574,7 @@ export function DraftSession({
                             <span className="chat-draft-agent-row-copy">
                               <span className="chat-draft-agent-row-name">
                                 <span>{candidate.name}</span>
+                                {isProjDefault && <span className="chat-draft-agent-badge">{t('chat.draft.projectDefaultBadge')}</span>}
                                 <Dot state={candPresence} />
                               </span>
                               {subText && <span className={cx('chat-draft-agent-row-sub', candNeedsLogin && 'is-warn')}>{subText}</span>}

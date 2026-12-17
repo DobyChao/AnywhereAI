@@ -56,6 +56,7 @@ import {
   startPostRestartServerWatcher,
   triggerServerSelfUpgradeApply,
   useAppUpdate,
+  wakeServerWatchers,
 } from './useAppUpdate'
 import { ServerUpgradeModal } from './ServerUpgradeModal'
 
@@ -239,6 +240,7 @@ export function TopBarUpdateBadge({
   // Refresh server status and move keyboard focus into dialog when popover opens.
   useEffect(() => {
     if (!open) return
+    wakeServerWatchers()
     void refreshServerUpdateInfo()
     const id = window.requestAnimationFrame(() => {
       closeBtnRef.current?.focus()
@@ -688,7 +690,11 @@ export function TopBarUpdateBadge({
             open && 'is-open',
           )}
           onClick={() => {
-            if (pillOnlyPostRestart) return
+            if (pillOnlyPostRestart) {
+              wakeServerWatchers()
+              void refreshServerUpdateInfo()
+              return
+            }
             setOpen((v) => !v)
           }}
           aria-label={pillAriaLabel}

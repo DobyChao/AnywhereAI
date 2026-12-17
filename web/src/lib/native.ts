@@ -560,11 +560,27 @@ export function setStatusBarDark(dark: boolean, color?: string) {
  * Pure web/PWA keeps working: `env(titlebar-area-*)` (Window Controls Overlay) is honoured in CSS on top of this.
  */
 const ZERO_CHROME: TitleBarInfo = { style: 'overlay', insetLeft: 0, insetRight: 0, height: 44 }
+const MAC_DEFAULT_CHROME: TitleBarInfo = { style: 'hiddenInset', insetLeft: 80, insetRight: 8, height: 38 }
+const DESKTOP_OVERLAY_CHROME: TitleBarInfo = { style: 'overlay', insetLeft: 8, insetRight: 146, height: 38 }
 
-export function windowChrome(): TitleBarInfo {
-  const tb = window.aaNative?.titleBar
-  if (!tb) return ZERO_CHROME
-  const fullscreen = isFullscreen()
+export function windowChrome(fullscreenOverride?: boolean): TitleBarInfo {
+  const native = typeof window !== 'undefined' ? window.aaNative : undefined
+  if (!native) return ZERO_CHROME
+  const raw = native.titleBar
+  const fallback = native.platform === 'darwin'
+    ? MAC_DEFAULT_CHROME
+    : (native.platform === 'win32' || native.platform === 'linux')
+      ? DESKTOP_OVERLAY_CHROME
+      : ZERO_CHROME
+  const tb: TitleBarInfo = raw
+    ? {
+        style: raw.style === 'hiddenInset' || raw.style === 'overlay' ? raw.style : fallback.style,
+        insetLeft: typeof raw.insetLeft === 'number' && Number.isFinite(raw.insetLeft) && raw.insetLeft >= 0 ? raw.insetLeft : fallback.insetLeft,
+        insetRight: typeof raw.insetRight === 'number' && Number.isFinite(raw.insetRight) && raw.insetRight >= 0 ? raw.insetRight : fallback.insetRight,
+        height: typeof raw.height === 'number' && Number.isFinite(raw.height) && raw.height > 0 ? raw.height : fallback.height,
+      }
+    : fallback
+  const fullscreen = typeof fullscreenOverride === 'boolean' ? fullscreenOverride : isFullscreen()
   // Full screen: the OS hides its buttons, so the insets collapse and the strip may use the whole width.
   return fullscreen ? { ...tb, insetLeft: 0, insetRight: 0 } : tb
 }
@@ -603,24 +619,30 @@ export function installChrome(): () => void {
     const meta = document.querySelector<HTMLMetaElement>('meta[name="viewport"]')
     if (meta && !/user-scalable=no/.test(meta.content)) meta.content = `${meta.content}, maximum-scale=1, user-scalable=no`
   }
-  const apply = () => {
-    const c = windowChrome()
+  const apply = (fsOverride?: boolean) => {
+    const fs = typeof fsOverride === 'boolean' ? fsOverride : isFullscreen()
+    const c = windowChrome(fs)
     root.dataset.chrome = window.aaNative ? c.style : 'web'
     root.style.setProperty('--strip-inset-left', `${c.insetLeft}px`)
     root.style.setProperty('--strip-inset-right', `${c.insetRight}px`)
     root.style.setProperty('--strip-h', `${c.height}px`)
-    root.dataset.fullscreen = isFullscreen() ? 'on' : 'off'
+    root.dataset.fullscreen = fs ? 'on' : 'off'
   }
   apply()
-  const offFs = onFullscreenChange(() => apply())
+  const offFs = onFullscreenChange((on) => apply(Boolean(on)))
   // Theme switches (data-theme on <html>) and system dark mode both change the caption-button colours.
-  const mo = new MutationObserver(() => {
-    const dark = root.dataset.theme === 'dark' || (root.dataset.theme !== 'light' && matchMedia('(prefers-color-scheme: dark)').matches)
+  const darkMq = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+    ? window.matchMedia('(prefers-color-scheme: dark)')
+    : null
+  const syncOverlay = () => {
+    const dark = root.dataset.theme === 'dark' || (root.dataset.theme !== 'light' && Boolean(darkMq?.matches))
     syncTitleBarOverlay(dark ? 'dark' : 'light')
-  })
+  }
+  const mo = new MutationObserver(syncOverlay)
   mo.observe(root, { attributes: true, attributeFilter: ['data-theme', 'data-accent'] })
-  syncTitleBarOverlay(root.dataset.theme === 'dark' ? 'dark' : 'light')
-  return () => { offFs(); mo.disconnect() }
+  darkMq?.addEventListener?.('change', syncOverlay)
+  syncOverlay()
+  return () => { offFs(); mo.disconnect(); darkMq?.removeEventListener?.('change', syncOverlay) }
 }
 
 const backHandlers: Array<() => boolean> = []
