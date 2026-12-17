@@ -932,6 +932,29 @@ test('isolated Bot model changes hydrate before configure, defer while busy and 
     assert.equal(rejected.body.error?.code, 'E_VALIDATION', JSON.stringify(rejected.body))
     assert.equal((await env.store.require(sid)).model, 'from-chat')
     assert.equal((await env.core.botRegistry.getBot('chief'))?.model, 'from-chat')
+
+    // Mixed PATCH: when the device rejects a model change, committed non-model changes
+    // (permissionMode / role) must still sync to the session/runtime and broadcast registry updates.
+    const broadcastEvents: string[] = []
+    const detach = env.hub.fanout.attachAll((_sid, msg) => {
+      if (msg.type === 'bot_registry_updated' && msg.botId === 'chief') broadcastEvents.push(msg.type)
+    })
+    const callsBeforeMixed = calls.length
+    try {
+      const mixedRejected = await patch({ model: 'rejected', permissionMode: 'read', role: 'Updated Role' })
+      assert.equal(mixedRejected.body.error?.code, 'E_VALIDATION', JSON.stringify(mixedRejected.body))
+    } finally {
+      detach()
+    }
+    const chiefAfterMixed = await env.core.botRegistry.getBot('chief')
+    const sessionAfterMixed = await env.store.require(sid)
+    assert.equal(chiefAfterMixed?.model, 'from-chat', 'rejected model must remain unchanged')
+    assert.equal(sessionAfterMixed.model, 'from-chat', 'session model must remain unchanged')
+    assert.equal(chiefAfterMixed?.permissionMode, 'read', 'committed permissionMode must persist')
+    assert.equal(sessionAfterMixed.permission_mode, 'read', 'committed permissionMode must sync to session')
+    assert.equal(chiefAfterMixed?.role, 'Updated Role', 'committed role must persist')
+    assert.ok(calls.slice(callsBeforeMixed).includes('open:chief'), 'ACP permission change must re-open session before model rejection')
+    assert.equal(broadcastEvents.length, 1, 'committed non-model fields must still broadcast bot_registry_updated')
   } finally {
     await device.close()
     await env.close()

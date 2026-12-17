@@ -1067,6 +1067,38 @@ test('project Bot switches from ACP to dedicated server and local DSH agents and
       assert.equal(org.members.some(m => m.id === id), false)
       assert.equal(await registry.getBot(id), undefined)
     }
+    // Switching back off DSH to local CLI must keep previously bound DSH runtime IDs aliased in listBots(),
+    // and soft-deleting the platform Bot must hide both the platform Bot and its bound DSH runtime IDs.
+    const backToCli = await env.http('POST', url + '/switch-mode', {
+      body: { executionMode: 'local', executorKind: 'local-cli', targetDeviceId: local.deviceId, targetAgentId: 'claude-mcp' },
+    })
+    assert.equal(backToCli.status, 200, JSON.stringify(backToCli.body))
+    const visibleAfterCli = await env.hub.listBots()
+    assert.deepEqual(
+      visibleAfterCli.filter(b => b.agent.id === botId || created.includes(b.agent.id)).map(b => ({
+        id: b.agent.id,
+        deviceId: b.agent.deviceId,
+        executorKind: (b.agent as { executorKind?: string }).executorKind,
+      })),
+      [{ id: botId, deviceId: local.deviceId, executorKind: 'local-cli' }],
+    )
+    // Even if a stale non-archived session row references a bound DSH runtime ID after soft-delete,
+    // listBots() must suppress it via bot_dsh_bindings ownership.
+    await env.store.upsertSession(server.deviceId, {
+      id: `ses_${randomUUID()}`,
+      agentId: created[0]!,
+      title: 'Stale DSH residue',
+      state: 'idle',
+      startedBy: 'you',
+      writes: true,
+    })
+    await registry.markDeleted(botId)
+    const visibleAfterDelete = await env.hub.listBots()
+    assert.deepEqual(
+      visibleAfterDelete.filter(b => b.agent.id === botId || created.includes(b.agent.id)),
+      [],
+      'deleted Bot and its bound DSH runtimes must stay hidden in listBots()',
+    )
   } finally {
     server.device.close()
     local.device.close()

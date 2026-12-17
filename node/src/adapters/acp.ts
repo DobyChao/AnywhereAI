@@ -4865,10 +4865,15 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
             defaultCwd: effectiveCwd,
             isolatedBotRuntime: rt,
           })
-          // For shared host OAuth reuse only discovered model IDs, never credentials, config,
-          // active selections, sessions or the main host's ACP connection.
+          // For shared host OAuth reuse only discovered model IDs and display names, never credentials,
+          // config, active selections, sessions or the main host's ACP connection.
           if (rt.acpAuthMode === 'host_oauth' && bh.isAntigravity() && host.listed.rawModels.length) {
-            bh.rememberModels({ availableModels: host.listed.rawModels.map(({ id }) => ({ id })) })
+            bh.rememberModels({
+              availableModels: host.listed.rawModels.map(({ id, name }) => ({
+                id,
+                ...(name !== undefined ? { name } : {}),
+              })),
+            })
           }
           bh.onCapabilitiesChanged(notifyAdapterCapChanged)
           botHosts.set(hostKey, bh)

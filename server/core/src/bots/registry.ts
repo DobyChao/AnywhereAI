@@ -1143,10 +1143,12 @@ export class BotRegistryService {
          primary_session_id = COALESCE(EXCLUDED.primary_session_id, bots.primary_session_id),
          model = CASE
            WHEN bots.follow_chief_config = TRUE AND EXCLUDED.follow_chief_config = TRUE THEN NULL
+           WHEN EXCLUDED.legacy_mirror_source = 'node_hello' THEN COALESCE(bots.model, EXCLUDED.model)
            ELSE COALESCE(EXCLUDED.model, bots.model)
          END,
          effort = CASE
            WHEN bots.follow_chief_config = TRUE AND EXCLUDED.follow_chief_config = TRUE THEN NULL
+           WHEN EXCLUDED.legacy_mirror_source = 'node_hello' THEN COALESCE(bots.effort, EXCLUDED.effort)
            ELSE COALESCE(EXCLUDED.effort, bots.effort)
          END,
          follow_chief_config = CASE
@@ -1420,15 +1422,27 @@ export class BotRegistryService {
     }
     // Worker settings apply to future runs. Interactive Bots commit model defaults only after device acknowledgement.
     let pendingConfig: DeferredSessionConfig | undefined
+    let modelSyncErr: unknown
+    const changesNonModel = patch.name !== undefined
+      || patch.role !== undefined
+      || patch.instructions !== undefined
+      || patch.color !== undefined
+      || patch.permissionMode !== undefined
+      || patch.permissionModeId !== undefined
+      || patch.reportsTo !== undefined
+      || patch.status !== undefined
     if (!isSystemWorker) {
       const changesModel = patch.model !== undefined || patch.effort !== undefined
       try {
         pendingConfig = await this.hub.syncBotRuntimeAfterUpdate(updated, patch)
       } catch (err) {
         this.log.warn({ botId: updated.id, err: err instanceof Error ? err.message : String(err) }, 'syncBotRuntimeAfterUpdate failed')
-        if (changesModel) throw err
+        if (changesModel) {
+          if (!changesNonModel) throw err
+          modelSyncErr = err
+        }
       }
-      if (changesModel && !pendingConfig) updated = (await this.getBot(targetId)) ?? updated
+      if (changesModel && !pendingConfig && modelSyncErr === undefined) updated = (await this.getBot(targetId)) ?? updated
     }
     // Mirror name / role / reporting relationship into Vault `bots/org.md` when updated via server API
     if ((patch.name !== undefined || patch.role !== undefined || patch.reportsTo !== undefined) && this.hub.botOrg && targetId !== CHIEF_BOT_ID) {
@@ -1465,6 +1479,7 @@ export class BotRegistryService {
       hostDeviceId: updated.hostDeviceId,
       at: t,
     })
+    if (modelSyncErr !== undefined) throw modelSyncErr
     return { bot: updated, ...(pendingConfig ? { pendingConfig } : {}) }
   }
 
@@ -1639,7 +1654,7 @@ export class BotRegistryService {
             ? (existing?.model ?? null)
             : (existing?.model ?? ag.engine?.model ?? null),
         effort: followChiefForWorker ? null : (existing?.effort ?? null),
-        legacyMirrorSource: preserveServerMeta ? 'server_api' : 'node_hello',
+        legacyMirrorSource: 'node_hello',
       })
     }
   }

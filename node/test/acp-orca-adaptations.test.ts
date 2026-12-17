@@ -1000,3 +1000,72 @@ test('isolated Antigravity uses its own raw model listing for open and live effo
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('host_oauth isolated Antigravity preserves display names when seeded from host rawModels', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'aa-agy-seed-name-'))
+  const script = join(dir, 'fake-agy.mjs')
+  const log = join(dir, 'calls.log')
+  writeFileSync(script, `
+    import { appendFileSync } from 'node:fs'
+    import { createInterface } from 'node:readline'
+    const args = process.argv.slice(2)
+    const record = value => appendFileSync(process.env.LOG, value + '\\n')
+    if (args[0] === 'models') {
+      record(args.join(' ') + ':' + (process.env.PERSONAL ?? 'isolated'))
+      process.exit(1)
+    }
+    createInterface({ input: process.stdin }).on('line', line => {
+      const { id, method, params } = JSON.parse(line)
+      if (id === undefined) return
+      let result = {}
+      if (method === 'initialize') result = { protocolVersion: 1, agentCapabilities: {} }
+      if (method === 'session/new') {
+        result = process.env.PERSONAL === 'host'
+          ? {
+              sessionId: crypto.randomUUID(),
+              models: {
+                currentModelId: 'gemini-4-hydrogen-low',
+                availableModels: [
+                  { modelId: 'gemini-4-hydrogen-low', name: 'Hydrogen (Low)' },
+                  { modelId: 'gemini-4-hydrogen-high', name: 'Hydrogen (High)' },
+                ],
+              },
+            }
+          : { sessionId: crypto.randomUUID(), models: { currentModelId: 'gemini-4-hydrogen-low' } }
+      }
+      if (method === 'session/set_model') record(params.modelId)
+      console.log(JSON.stringify({ jsonrpc: '2.0', id, result }))
+    })
+  `)
+  const spec = getAcpAgentSpec('antigravity')!
+  const adapter = createAcpAdapter(
+    { command: process.execPath, args: [script, 'acp'], env: { PERSONAL: 'host', LOG: log } },
+    { dialectId: spec.id, agentSpec: spec, dialect: spec.dialect!, directSpawn: true, idleReclaimMs: 0 },
+  )
+  try {
+    const cat = await adapter.catalog!()
+    assert.equal(cat.models.find((m) => m.id === 'gemini-4-hydrogen')?.name, 'Hydrogen')
+    const sessionId = randomUUID()
+    const session = await adapter.open({
+      sessionId, cwd: dir, model: 'gemini-4-hydrogen', effort: 'high',
+      botRuntime: {
+        botId: 'project', botKind: 'project', executorEngine: 'antigravity', botToken: randomUUID(),
+        mcpUrl: 'https://hub.example.com/mcp', memoryMcpUrl: 'https://hub.example.com/memory', externalMcpServers: [],
+        expectedTools: [], expectedMemoryTools: [], isolated: true, strictMcp: true, permissionMode: 'read',
+        rootDir: dir, homeDir: dir, configDir: dir, workspaceDir: dir, workingDir: dir,
+        mcpConfigPath: join(dir, 'mcp.json'), allowedMcpServerNames: ['anywhere', 'anywhere-memory'],
+        acpAppDataDir: 'aa-bot-seed', acpAuthMode: 'host_oauth',
+        isolatedEnv: { HOME: dir, LOG: log, PATH: process.env['PATH'] ?? '' },
+      },
+    })
+    const botHostModels = (session as unknown as { host: { listed: { models: Array<{ id: string; name?: string }> } } }).host.listed.models
+    assert.equal(botHostModels.find((m) => m.id === 'gemini-4-hydrogen')?.name, 'Hydrogen')
+    assert.deepEqual(readFileSync(log, 'utf8').trim().split(/\r?\n/), [
+      'gemini-4-hydrogen-high',
+    ])
+    await session.close()
+  } finally {
+    await adapter.dispose()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
