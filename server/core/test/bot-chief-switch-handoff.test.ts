@@ -407,9 +407,13 @@ test('Cold-start Chief switch auto-creates primary session, SSH Relay devices ar
     assert.equal(createdSess?.bot_id, 'chief')
 
     // 3. After switching to Claude, explicitly setting Claude model & effort propagates to `node.session.open`!
-    await env.http('PATCH', '/api/v1/bots/chief', {
+    mac.device.handlers.set('node.session.configure', (p: any) => ({
+      session: { id: p.sessionId, agentId: 'claude', title: 'Anywhere', state: 'idle', startedBy: 'you', writes: true, model: p.model, effort: p.effort },
+    }))
+    const patched = await env.http('PATCH', '/api/v1/bots/chief', {
       body: { model: 'claude-opus-4-6', effort: 'max' },
     })
+    assert.equal(patched.status, 200, JSON.stringify(patched.body))
     mac.opens.length = 0
     await env.core.hub.ensureDeviceSession(coldSw.body.sessionId, { forceOpen: true })
     assert.equal(mac.opens.length, 1)
@@ -820,6 +824,187 @@ test('Rebound Chief (server/acp antigravity) is never hijacked by legacy POST /a
     const listedRow = (list.body.sessions as any[]).find((s) => s.id === primarySid)
     assert.ok(listedRow, 'primary session appears in list')
     assert.equal(listedRow.commands, undefined, 'GET /api/v1/sessions list omits heavy commands catalog')
+  } finally {
+    await env.close()
+  }
+})
+
+test('isolated Bot model changes hydrate before configure, defer while busy and propagate rejection', async () => {
+  const env = await makeEnv({})
+  const pair = await env.pairDevice('acp-test')
+  const device = new TestDevice(env, pair.token, 'acp-test')
+  device.meta = { capabilities: ['local-bot-host', 'bot-runtime-isolation'] }
+  device.agents = [decl('antigravity', 'cli', 'Antigravity', {
+    state: 'ready',
+    engine: { runtime: 'acp:antigravity' },
+    capabilities: { fork: 'none', ask: ['digest'], steer: false, queue: { supported: true, durable: false }, withdraw: false, discover: false, transport: 'acp', mcpServers: true },
+  })]
+  const calls: string[] = []
+  const meta = (id: string) => ({ id, agentId: 'antigravity', title: 'Chief', state: 'idle', startedBy: 'you', writes: true })
+  device.handlers.set('node.session.open', (p: any) => {
+    calls.push('open:' + p.botRuntime?.botId)
+    return { session: meta(p.sessionId), engineRef: 'test-ref' }
+  })
+  device.handlers.set('node.session.configure', (p: any) => {
+    calls.push('configure:' + p.model + ':' + p.effort)
+    if (p.model === 'rejected') throw Object.assign(new Error('unsupported model'), { code: 'E_VALIDATION' })
+    return { session: { ...meta(p.sessionId), model: p.model, effort: p.effort } }
+  })
+  try {
+    await device.connect()
+    const sw = await env.http('POST', '/api/v1/bots/chief/switch-mode', {
+      body: { executionMode: 'local', executorKind: 'acp', targetDeviceId: pair.deviceId, targetAgentId: 'antigravity' },
+    })
+    assert.equal(sw.status, 200, JSON.stringify(sw.body))
+    const sid = sw.body.sessionId as string
+    const patch = (body: object) => env.http('PATCH', '/api/v1/bots/chief', { body })
+    env.hub.clearHydratedBotSessionsForBot('chief')
+    calls.length = 0
+    const first = await patch({ model: 'gemini-4-hydrogen', effort: 'high' })
+    assert.equal(first.status, 200, JSON.stringify(first.body))
+    assert.deepEqual(calls, ['open:chief', 'configure:gemini-4-hydrogen:high'])
+    const settings = (value: { model?: string | null; effort?: string | null } | undefined | null) =>
+      [value?.model, value?.effort]
+    const assertApplied = async (model: string, effort: string) => {
+      const expected = [model, effort]
+      assert.deepEqual(settings(await env.store.require(sid)), expected)
+      assert.deepEqual(settings(await env.core.botRegistry.getBot('chief')), expected)
+      assert.deepEqual(settings(await env.hub.agentPreferences.get(pair.deviceId, 'chief')), expected)
+      for (const worker of ['ag_monitor', 'ag_reporter']) {
+        const follower = await env.core.botRegistry.resolveBotIdOrAlias(worker)
+        assert.equal(follower?.inheritedFromChief, true)
+        assert.deepEqual(settings(follower), expected, 'workers must inherit only acknowledged settings')
+      }
+    }
+    assert.deepEqual(settings(first.body.bot), ['gemini-4-hydrogen', 'high'])
+
+    await device.append(sid, [ev(sid, 'turn_started', 101)])
+    await waitFor(async () => (await env.store.require(sid)).state === 'running')
+    const queued = await patch({ model: 'next' })
+    assert.equal(queued.status, 200)
+    assert.equal(queued.body.deferred, true)
+    assert.deepEqual(queued.body.pendingConfig, { model: 'next' })
+    assert.equal((await patch({ effort: 'low' })).status, 200)
+    assert.deepEqual(env.hub.getPendingSessionConfig(sid), { model: 'next', effort: 'low' })
+    await assertApplied('gemini-4-hydrogen', 'high')
+    assert.deepEqual(settings(queued.body.bot), ['gemini-4-hydrogen', 'high'])
+    assert.equal(calls.length, 2)
+    await device.append(sid, [ev(sid, 'turn_ended', 102)])
+    await waitFor(async () => (await env.core.botRegistry.getBot('chief'))?.model === 'next')
+    await assertApplied('next', 'low')
+    assert.equal(calls.at(-1), 'configure:next:low')
+
+    await device.append(sid, [ev(sid, 'turn_started', 103)])
+    await waitFor(async () => (await env.store.require(sid)).state === 'running')
+    const pending = await patch({ model: 'rejected', effort: 'high', role: 'Coordinator' })
+    assert.equal(pending.body.deferred, true)
+    assert.deepEqual(pending.body.pendingConfig, { model: 'rejected', effort: 'high' })
+    assert.deepEqual(settings(pending.body.bot), ['next', 'low'])
+    await assertApplied('next', 'low')
+    await device.append(sid, [ev(sid, 'turn_ended', 104)])
+    await waitFor(async () => (await env.store.snapshot(sid)).events.some(e =>
+      e.kind === 'notice' && e.code === 'E_DEFERRED_CONFIG_FAILED'))
+    assert.equal(calls.at(-1), 'configure:rejected:high')
+    assert.equal(env.hub.getPendingSessionConfig(sid), undefined)
+    await assertApplied('next', 'low')
+    const detail = await env.http('GET', '/api/v1/bots/chief')
+    assert.deepEqual(settings(detail.body.bot), ['next', 'low'])
+    assert.equal(detail.body.bot.role, 'Coordinator')
+
+    const override = await env.http('PATCH', '/api/v1/bots/ag_monitor', { body: { model: 'independent' } })
+    assert.equal(override.status, 200)
+    assert.equal(override.body.bot.followChiefConfig, false)
+    assert.deepEqual(settings(override.body.bot), ['independent', 'low'])
+    assert.equal(override.body.bot.permissionMode, 'read')
+    const reset = await env.http('PATCH', '/api/v1/bots/ag_monitor', { body: { followChiefConfig: true } })
+    assert.equal(reset.status, 200)
+    assert.equal(reset.body.bot.inheritedFromChief, true)
+    await assertApplied('next', 'low')
+    assert.equal(calls.at(-1), 'configure:rejected:high', 'worker settings must not reconfigure the Chief')
+
+    const chat = await env.http('PATCH', '/api/v1/sessions/' + sid, { body: { model: 'from-chat', effort: 'medium' } })
+    assert.equal(chat.status, 200)
+    const bot = await env.core.botRegistry.getBot('chief')
+    assert.equal(bot?.model, 'from-chat')
+    assert.equal(bot?.effort, 'medium')
+    assert.equal(await env.hub.agentPreferences.get(pair.deviceId, 'antigravity'), null)
+    const rejected = await patch({ model: 'rejected' })
+    assert.equal(rejected.body.error?.code, 'E_VALIDATION', JSON.stringify(rejected.body))
+    assert.equal((await env.store.require(sid)).model, 'from-chat')
+    assert.equal((await env.core.botRegistry.getBot('chief'))?.model, 'from-chat')
+
+    // Mixed PATCH: when the device rejects a model change, committed non-model changes
+    // (permissionMode / role) must still sync to the session/runtime and broadcast registry updates.
+    const broadcastEvents: string[] = []
+    const detach = env.hub.fanout.attachAll((_sid, msg) => {
+      if (msg.type === 'bot_registry_updated' && msg.botId === 'chief') broadcastEvents.push(msg.type)
+    })
+    const callsBeforeMixed = calls.length
+    try {
+      const mixedRejected = await patch({ model: 'rejected', permissionMode: 'read', role: 'Updated Role' })
+      assert.equal(mixedRejected.body.error?.code, 'E_VALIDATION', JSON.stringify(mixedRejected.body))
+    } finally {
+      detach()
+    }
+    const chiefAfterMixed = await env.core.botRegistry.getBot('chief')
+    const sessionAfterMixed = await env.store.require(sid)
+    assert.equal(chiefAfterMixed?.model, 'from-chat', 'rejected model must remain unchanged')
+    assert.equal(sessionAfterMixed.model, 'from-chat', 'session model must remain unchanged')
+    assert.equal(chiefAfterMixed?.permissionMode, 'read', 'committed permissionMode must persist')
+    assert.equal(sessionAfterMixed.permission_mode, 'read', 'committed permissionMode must sync to session')
+    assert.equal(chiefAfterMixed?.role, 'Updated Role', 'committed role must persist')
+    assert.ok(calls.slice(callsBeforeMixed).includes('open:chief'), 'ACP permission change must re-open session before model rejection')
+    assert.equal(broadcastEvents.length, 1, 'committed non-model fields must still broadcast bot_registry_updated')
+  } finally {
+    await device.close()
+    await env.close()
+  }
+})
+
+test('deferred Bot model changes reach the cached DSH declaration only after acceptance', async () => {
+  const env = await makeEnv({})
+  const { device, deviceId } = await setupServerHost(env)
+  try {
+    const { id } = await env.store.createBotPrimarySession({
+      botId: 'chief', deviceId, agentId: 'chief', title: 'Chief', executionMode: 'server', executorKind: 'dsh-builtin',
+    })
+    await env.core.botRegistry.bindPrimarySession('chief', id, deviceId, 'chief')
+    const declaredModel = async () => {
+      const deviceRow = await env.core.auth.getDevice(deviceId)
+      const hello = deviceRow?.node_hello as ReturnType<typeof nodeHello>
+      return hello.agents.find(a => a.kind === 'super')?.engine?.model
+    }
+    device.handlers.set('node.session.configure', p => ({
+      session: { id, agentId: 'chief', title: 'Chief', state: 'idle', startedBy: 'you', writes: true, model: p.model },
+    }))
+    await device.append(id, [ev(id, 'turn_started', 1)])
+    await waitFor(async () => (await env.store.require(id)).state === 'running')
+    const queued = await env.http('PATCH', '/api/v1/bots/chief', { body: { model: 'accepted' } })
+    assert.equal(queued.body.deferred, true)
+    assert.equal(await declaredModel(), 'dsh-default')
+    await device.append(id, [ev(id, 'turn_ended', 2)])
+    await waitFor(async () => (await declaredModel()) === 'accepted')
+    assert.equal((await env.core.botRegistry.getBot('chief'))?.model, 'accepted')
+  } finally {
+    await device.close()
+    await env.close()
+  }
+})
+
+test('a Bot without a device can still save partial defaults and explicitly clear them', async () => {
+  const env = await makeEnv({})
+  try {
+    const id = randomUUID()
+    await env.core.botRegistry.upsertBot({ id, kind: 'custom', name: 'Offline draft', model: 'initial', effort: 'low' })
+    const patch = (body: object) => env.http('PATCH', '/api/v1/bots/' + id, { body })
+    const changed = await patch({ effort: 'high' })
+    assert.equal(changed.status, 200)
+    assert.equal(changed.body.deferred, undefined)
+    assert.equal(changed.body.bot.model, 'initial')
+    assert.equal(changed.body.bot.effort, 'high')
+    const cleared = await patch({ model: null, effort: null })
+    assert.equal(cleared.body.bot.model, null)
+    assert.equal(cleared.body.bot.effort, null)
   } finally {
     await env.close()
   }

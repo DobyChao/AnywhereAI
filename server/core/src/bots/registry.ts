@@ -61,7 +61,8 @@ import {
 import type { Db, Tx } from '../db/pool.ts'
 import type { Config } from '../config.ts'
 import type { Log } from '../util/logger.ts'
-import type { Hub } from '../hub/hub.ts'
+import { KeyedQueue } from '../util/sync.ts'
+import type { DeferredSessionConfig, Hub } from '../hub/hub.ts'
 import type { DocWriter } from '../docs/paths.ts'
 import { SecretVault } from '../sources/secrets.ts'
 import { MONITOR_BOT_NAME, MONITOR_BOT_TOOLS } from '../extract/worker.ts'
@@ -305,6 +306,22 @@ export function inferExecutionModeFromDeviceHello(hello: NodeHello | null | unde
   return DEFAULT_BOT_EXECUTION_MODE
 }
 
+/** A super declaration proves host support but only the Chief can run as that agent. */
+export function resolveDshAgent(
+  bot: BotRegistryRecord, deviceId: string, agents: AgentDecl[], bindings: Map<string, string>,
+): AgentDecl | undefined {
+  if (bot.kind === 'chief') return agents.find(a => a.kind === 'super')
+  const active = bot.executorKind === 'dsh-builtin' && bot.hostDeviceId === deviceId ? bot.hostAgentId : null
+  for (const id of [active, bindings.get(deviceId), bot.id]) {
+    const agent = id && agents.find(a => a.kind === 'server-bot' && a.id === id)
+    if (agent) return agent
+  }
+  // Older DSH hosts can advertise the built-in workers under host-specific IDs.
+  if (bot.kind === 'monitor') return agents.find(a => a.kind === 'server-bot' && isBuiltinMonitorBotName(a.name))
+  if (bot.kind === 'reporter') return agents.find(a => a.kind === 'server-bot' && isBuiltinReporterBotName(a.name))
+  return undefined
+}
+
 export function inferExecutorKindForAgent(agent: AgentDecl | undefined): BotExecutorKind {
   if (!agent) return 'dsh-builtin'
   if (agent.kind === 'super' || agent.kind === 'server-bot') return 'dsh-builtin'
@@ -390,6 +407,7 @@ export class BotRegistryService {
   private readonly log: Log
   private readonly vault: SecretVault
   private readonly now: () => number
+  private readonly dshCreates = new KeyedQueue()
 
   constructor(deps: BotRegistryDeps) {
     this.db = deps.db
@@ -398,6 +416,51 @@ export class BotRegistryService {
     this.log = deps.log
     this.vault = deps.vault ?? SecretVault.fromDataDir(deps.cfg.AA_DATA_DIR, deps.cfg.AA_SOURCE_SECRET_KEY)
     this.now = deps.now ?? Date.now
+  }
+
+  async dshBindings(botId: string): Promise<Map<string, string>> {
+    const rows = await this.db.query<{ device_id: string; agent_id: string }>(
+      'SELECT device_id, agent_id FROM bot_dsh_bindings WHERE bot_id = $1', [botId],
+    )
+    return new Map(rows.rows.map(r => [r.device_id, r.agent_id]))
+  }
+
+  /** DeviceNode publishes hello before answering create. Wait for ownership before mirroring runtime IDs. */
+  async dshOwners(deviceId: string): Promise<Map<string, string>> {
+    return this.dshCreates.run(deviceId, async () => {
+      const rows = await this.db.query<{ bot_id: string; agent_id: string }>(
+        'SELECT bot_id, agent_id FROM bot_dsh_bindings WHERE device_id = $1 AND agent_id <> bot_id', [deviceId],
+      )
+      return new Map(rows.rows.map(r => [r.agent_id, r.bot_id]))
+    })
+  }
+
+  async provisionDshAgent(bot: BotRegistryRecord, deviceId: string, agents: AgentDecl[]): Promise<AgentDecl> {
+    return this.dshCreates.run(deviceId, async () => {
+      const project = bot.kind === 'project' && bot.projectId
+        ? (await this.db.query<{ name: string; slug: string }>(
+            'SELECT name, slug FROM projects WHERE id = $1', [bot.projectId],
+          )).rows[0]
+        : undefined
+      const { agent } = await this.hub.callDevice(deviceId, 'node.bot.create', {
+        name: bot.name,
+        ...(bot.role ? { role: bot.role } : {}),
+        ...(bot.instructions ? { instructions: bot.instructions } : {}),
+        ...(bot.color ? { color: bot.color } : {}),
+        ...(project && bot.projectId ? { projectMeta: { projectId: bot.projectId, name: project.name, slug: project.slug } } : {}),
+      })
+      if (agent.kind !== 'server-bot' || agents.some(a => a.id === agent.id)
+          || (agent.id !== bot.id && await this.getBot(agent.id))) {
+        throw new ProtocolError('E_CONFLICT', 'DSH host did not create a dedicated Bot agent')
+      }
+      await this.db.query(
+        `INSERT INTO bot_dsh_bindings (bot_id, device_id, agent_id) VALUES ($1, $2, $3)
+         ON CONFLICT (bot_id, device_id) DO UPDATE SET agent_id = EXCLUDED.agent_id`,
+        [bot.id, deviceId, agent.id],
+      )
+      await this.hub.rememberBotAgent(deviceId, agent)
+      return agent
+    })
   }
 
   /** Boot reconciliation: ensure Chief & built-in worker bots exist and mirror existing devices/projects/org into `bots`. */
@@ -1080,10 +1143,12 @@ export class BotRegistryService {
          primary_session_id = COALESCE(EXCLUDED.primary_session_id, bots.primary_session_id),
          model = CASE
            WHEN bots.follow_chief_config = TRUE AND EXCLUDED.follow_chief_config = TRUE THEN NULL
+           WHEN EXCLUDED.legacy_mirror_source = 'node_hello' THEN COALESCE(bots.model, EXCLUDED.model)
            ELSE COALESCE(EXCLUDED.model, bots.model)
          END,
          effort = CASE
            WHEN bots.follow_chief_config = TRUE AND EXCLUDED.follow_chief_config = TRUE THEN NULL
+           WHEN EXCLUDED.legacy_mirror_source = 'node_hello' THEN COALESCE(bots.effort, EXCLUDED.effort)
            ELSE COALESCE(EXCLUDED.effort, bots.effort)
          END,
          follow_chief_config = CASE
@@ -1169,8 +1234,29 @@ export class BotRegistryService {
     return saved
   }
 
-  /** Update server-authoritative metadata on a Bot (human/admin operation; validates org cycle safety). */
+  /** Store only applied fields. Omission preserves the other field and explicit null clears it. */
+  async saveModelDefaults(id: string, patch: Pick<UpdateBotPatch, 'model' | 'effort'>, at: number): Promise<BotRegistryRecord | undefined> {
+    const result = await this.db.query<BotRow>(
+      `UPDATE bots
+          SET model = CASE WHEN $2 THEN $3 ELSE model END,
+              effort = CASE WHEN $4 THEN $5 ELSE effort END,
+              updated_at = $6
+        WHERE id = $1 AND status <> 'deleted'
+        RETURNING ${BOT_COLS}`,
+      [id, patch.model !== undefined, patch.model ?? null, patch.effort !== undefined, patch.effort ?? null, at],
+    )
+    return result.rows[0] ? rowToRecord(result.rows[0]) : undefined
+  }
+
   async updateBot(id: string, patch: UpdateBotPatch): Promise<BotRegistryRecord> {
+    return (await this.updateBotWithResult(id, patch)).bot
+  }
+
+  /** Return the queue decision from the serialized configure call, even if the turn ends during this request. */
+  async updateBotWithResult(id: string, patch: UpdateBotPatch): Promise<{
+    bot: BotRegistryRecord
+    pendingConfig?: DeferredSessionConfig
+  }> {
     let existing = await this.resolveBotIdOrAlias(id)
     if (!existing && id === CHIEF_BOT_ID) {
       existing = await this.ensureChiefRow()
@@ -1278,8 +1364,8 @@ export class BotRegistryService {
               role = $3,
               instructions = $4,
               color = $5,
-              model = $6,
-              effort = $7,
+              model = CASE WHEN kind IN ('monitor', 'reporter') THEN $6 ELSE model END,
+              effort = CASE WHEN kind IN ('monitor', 'reporter') THEN $7 ELSE effort END,
               follow_chief_config = $13,
               execution_mode = $14,
               executor_kind = $15,
@@ -1320,7 +1406,7 @@ export class BotRegistryService {
       ],
     )
     const rawUpdated = rowToRecord(res.rows[0]!)
-    const updated = this.resolveEffectiveRecord(
+    let updated = this.resolveEffectiveRecord(
       rawUpdated,
       isSystemWorker && rawUpdated.followChiefConfig ? await this.getRawBot(CHIEF_BOT_ID) : undefined,
     )
@@ -1333,22 +1419,30 @@ export class BotRegistryService {
       if (updated.kind === 'reporter' && (patch.model !== undefined || patch.effort !== undefined || patch.followChiefConfig !== undefined)) {
         await this.retireActiveReportWorkerSessions().catch(() => undefined)
       }
-      this.hub.fanout.publishGlobal({
-        type: 'bot_registry_updated',
-        botId: updated.id,
-        executionMode: updated.executionMode,
-        executorKind: updated.executorKind,
-        ...(updated.executorEngine ? { executorEngine: updated.executorEngine } : {}),
-        hostDeviceId: updated.hostDeviceId ?? null,
-        at: t,
-      })
     }
-    // Propagate authoritative metadata changes to node_hello, primary session, preferences, injection state, and live runtime
-    await this.hub.syncBotRuntimeAfterUpdate?.(updated, patch).catch((err: unknown) => {
-      this.log.warn({ botId: updated.id, err: err instanceof Error ? err.message : String(err) }, 'syncBotRuntimeAfterUpdate failed')
-    })
-    if (targetId === CHIEF_BOT_ID && (patch.model !== undefined || patch.effort !== undefined)) {
-      await this.notifyChiefFollowers({ revokeStaleTokens: false, retireReporterWorkers: true }).catch(() => undefined)
+    // Worker settings apply to future runs. Interactive Bots commit model defaults only after device acknowledgement.
+    let pendingConfig: DeferredSessionConfig | undefined
+    let modelSyncErr: unknown
+    const changesNonModel = patch.name !== undefined
+      || patch.role !== undefined
+      || patch.instructions !== undefined
+      || patch.color !== undefined
+      || patch.permissionMode !== undefined
+      || patch.permissionModeId !== undefined
+      || patch.reportsTo !== undefined
+      || patch.status !== undefined
+    if (!isSystemWorker) {
+      const changesModel = patch.model !== undefined || patch.effort !== undefined
+      try {
+        pendingConfig = await this.hub.syncBotRuntimeAfterUpdate(updated, patch)
+      } catch (err) {
+        this.log.warn({ botId: updated.id, err: err instanceof Error ? err.message : String(err) }, 'syncBotRuntimeAfterUpdate failed')
+        if (changesModel) {
+          if (!changesNonModel) throw err
+          modelSyncErr = err
+        }
+      }
+      if (changesModel && !pendingConfig && modelSyncErr === undefined) updated = (await this.getBot(targetId)) ?? updated
     }
     // Mirror name / role / reporting relationship into Vault `bots/org.md` when updated via server API
     if ((patch.name !== undefined || patch.role !== undefined || patch.reportsTo !== undefined) && this.hub.botOrg && targetId !== CHIEF_BOT_ID) {
@@ -1385,7 +1479,8 @@ export class BotRegistryService {
       hostDeviceId: updated.hostDeviceId,
       at: t,
     })
-    return updated
+    if (modelSyncErr !== undefined) throw modelSyncErr
+    return { bot: updated, ...(pendingConfig ? { pendingConfig } : {}) }
   }
 
   /** Soft-delete a Bot in the registry and reparent any direct subordinates back to `chief`. */
@@ -1445,6 +1540,7 @@ export class BotRegistryService {
     const botAgents = agents.filter((a) => a.kind === 'super' || a.kind === 'server-bot')
     if (botAgents.length === 0) return
 
+    const aliases = await this.dshOwners(deviceId)
     const inferredMode = inferExecutionModeFromDeviceHello(hello)
     const projRows = (await this.db.query<{ id: string; slug: string; name: string; bot_agent_id: string; bot_session_id: string | null }>(
       `SELECT id, slug, name, bot_agent_id, bot_session_id FROM projects WHERE status <> 'archived' AND bot_agent_id IS NOT NULL`,
@@ -1461,6 +1557,7 @@ export class BotRegistryService {
     const sessByAgent = new Map(sessRows.map((s) => [s.agent_id, s.id]))
 
     for (const ag of botAgents) {
+      if (ag.kind === 'server-bot' && aliases.has(ag.id)) continue
       const botId = ag.kind === 'super' ? CHIEF_BOT_ID : ag.id.trim()
       if (!botId) continue
       const existing = await this.getRawBot(botId)
@@ -1557,7 +1654,7 @@ export class BotRegistryService {
             ? (existing?.model ?? null)
             : (existing?.model ?? ag.engine?.model ?? null),
         effort: followChiefForWorker ? null : (existing?.effort ?? null),
-        legacyMirrorSource: preserveServerMeta ? 'server_api' : 'node_hello',
+        legacyMirrorSource: 'node_hello',
       })
     }
   }
@@ -1952,6 +2049,7 @@ export class BotRegistryService {
       bot.kind === 'monitor' || bot.kind === 'reporter' ? this.getRawBot(CHIEF_BOT_ID) : Promise.resolve(undefined),
     ])
 
+    const bindings = await this.dshBindings(bot.id)
     const candidates: BotExecutorCandidate[] = []
     let fallbackServerAvailable = false
     const seenCliEngines = new Set<string>()
@@ -1972,12 +2070,12 @@ export class BotRegistryService {
       const mode: BotExecutionMode = isServerHost ? 'server' : 'local'
 
       // 1. Server / Local built-in DSH host candidate
-      const dshAgent = bot.kind === 'chief'
-        ? agents.find((a) => a.kind === 'super')
-        : (agents.find((a) => a.id === bot.id && a.kind === 'server-bot') ?? agents.find((a) => a.kind === 'super'))
+      const runtime = resolveDshAgent(bot, d.id, agents, bindings)
+      const worker = bot.kind === 'monitor' || bot.kind === 'reporter'
+      const dshAgent = runtime ?? (worker ? undefined : agents.find(a => a.kind === 'super'))
       if (dshAgent) {
         if (isServerHost && online) fallbackServerAvailable = true
-        const targetAgentId = bot.kind === 'chief' ? dshAgent.id : (dshAgent.kind === 'server-bot' ? dshAgent.id : bot.id)
+        const targetAgentId = runtime?.id ?? bot.id
         const declared = resolveExecutorCapabilities({
           executionMode: mode,
           executorKind: 'dsh-builtin',
@@ -1985,6 +2083,7 @@ export class BotRegistryService {
           agentDecl: dshAgent,
           targetAgentId,
           deviceCapabilities: caps,
+          deviceTransport,
           hasLocalVaultMirror: isServerHost ? Boolean(this.cfg.AA_VAULT) : true,
         })
         const parity = evaluateCapabilityParity({
@@ -1997,6 +2096,7 @@ export class BotRegistryService {
           now: this.now(),
         })
         const isCurrent = bot.executorKind === 'dsh-builtin' && bot.executionMode === mode && bot.hostDeviceId === d.id
+          && runtime !== undefined && (bot.hostAgentId ?? bot.id) === runtime.id
         candidates.push({
           key: `${mode}:dsh:${d.id}:${targetAgentId}`,
           executionMode: mode,

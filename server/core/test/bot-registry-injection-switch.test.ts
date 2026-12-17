@@ -703,6 +703,7 @@ test('Batch 2.3: Capability parity matrix across server vs local executors, expl
     assert.ok(localCliSwitch.body.capabilityParity.promptCompensatedBehaviors.includes('no_reply_convention_prompt'))
 
     // 6. Local DSH host -> full parity, native pre-turn hook + native silent reply filter
+    laptop.device.handlers.set('node.bot.create', p => ({ agent: serverBotDecl(randomUUID(), p.name) }))
     const localDshSwitch = await env.http('POST', `/api/v1/bots/${encodeURIComponent(botId)}/switch-mode`, {
       body: {
         executionMode: 'local',
@@ -712,6 +713,7 @@ test('Batch 2.3: Capability parity matrix across server vs local executors, expl
       },
     })
     assert.equal(localDshSwitch.status, 200, JSON.stringify(localDshSwitch.body))
+    assert.notEqual(localDshSwitch.body.bot.hostAgentId, 'chief')
     assert.equal(localDshSwitch.body.capabilityParity.status, 'full')
     assert.deepEqual(localDshSwitch.body.capabilityParity.promptCompensatedBehaviors, [])
   } finally {
@@ -965,5 +967,183 @@ test('Batch 2.4: Lossless mode switching (server -> local CLI -> offline target 
     laptop.device.close()
     await env.close()
     await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('project Bot switches from ACP to dedicated server and local DSH agents and reuses them on return', async () => {
+  const env = await makeEnv({})
+  const server = await setupServerBotHost(env)
+  const local = await setupLaptopDevice(env, 'local-test', { withLocalDsh: true, withMcpCli: true })
+  const registry = env.core.botRegistry
+  const botId = randomUUID()
+  const url = '/api/v1/bots/' + botId
+  const created: string[] = []
+  const opened: string[] = []
+  const projectId = randomUUID()
+  try {
+    await env.hub.db.query(
+      `INSERT INTO projects (id, name, slug, device_id, root_path, bot_agent_id, created_at, updated_at)
+       VALUES ($1, 'Sample', 'sample', $2, $3, $4, 1, 1)`,
+      [projectId, local.deviceId, tmpdir(), botId],
+    )
+    await registry.upsertBot({
+      id: botId, kind: 'project', projectId, name: 'Project keeper', executionMode: 'local',
+      executorKind: 'acp', executorEngine: 'antigravity', hostDeviceId: local.deviceId, hostAgentId: 'antigravity',
+    })
+    const primary = await env.store.createBotPrimarySession({
+      botId, agentId: 'antigravity', deviceId: local.deviceId, title: 'Project keeper', executionMode: 'local', executorKind: 'acp',
+    })
+    await registry.bindPrimarySession(botId, primary.id, local.deviceId, 'antigravity')
+    for (const host of [server, local]) {
+      const open = host.device.handlers.get('node.session.open')!
+      host.device.handlers.set('node.session.open', params => {
+        opened.push(params.engineRef)
+        return open(params)
+      })
+      host.device.handlers.set('node.bot.create', async (params) => {
+        assert.equal(params.projectMeta.projectId, projectId)
+        assert.equal(params.model, undefined)
+        const agent = serverBotDecl(randomUUID(), params.name, params.role)
+        created.push(agent.id)
+        host.device.agents = [...(host.device.agents ?? []), agent]
+        if (host === local) {
+          // DeviceNode can publish the new declaration before replying to the create RPC.
+          await host.device.rpc('core.node.update', {
+            node: { ...nodeHello(host.device.name, 5, host.device.agents), meta: host.device.meta },
+          })
+        }
+        return { agent }
+      })
+    }
+    const candidate = async (deviceId: string) => {
+      const res = await env.http('GET', url + '/executors')
+      assert.equal(res.status, 200)
+      const dsh = res.body.candidates.find((c: any) => c.deviceId === deviceId && c.executorKind === 'dsh-builtin')
+      assert.equal(dsh?.selectable, true)
+      return dsh
+    }
+    const switchTo = async (deviceId: string, expectedId: string) => {
+      const c = await candidate(deviceId)
+      assert.equal(c.agentId, expectedId)
+      assert.equal(c.isCurrent, false)
+      const res = await env.http('POST', url + '/switch-mode', {
+        body: { executionMode: c.executionMode, executorKind: c.executorKind, targetDeviceId: deviceId, targetAgentId: c.agentId },
+      })
+      assert.equal(res.status, 200, JSON.stringify(res.body))
+      return res.body
+    }
+    const checkBinding = async (deviceId: string, id: string) => {
+      const c = await candidate(deviceId)
+      assert.equal(c.isCurrent, true)
+      assert.equal(c.agentId, id)
+      const bot = await registry.getBot(botId)
+      assert.equal(bot?.hostAgentId, id)
+      assert.equal(bot?.primarySessionId, primary.id)
+      const session = await env.store.require(primary.id)
+      assert.equal(session.bot_id, botId)
+      assert.equal(session.agent_id, id)
+      assert.equal(opened.at(-1), id, 'resume the dedicated runtime, even if the adapter returns its own engine reference')
+      assert.equal(await registry.getBot(id), undefined, 'the runtime must not become a second platform Bot')
+      const visible = await env.hub.listBots()
+      assert.deepEqual(visible.filter(b => b.sessionId === primary.id).map(b => b.agent.id), [botId])
+    }
+    const first = await switchTo(server.deviceId, botId)
+    assert.equal(first.sessionId, primary.id)
+    assert.equal(created.length, 1)
+    await checkBinding(server.deviceId, created[0]!)
+    await switchTo(local.deviceId, botId)
+    assert.equal(created.length, 2)
+    await checkBinding(local.deviceId, created[1]!)
+    const fallback = await env.http('POST', url + '/fallback-default', { body: {} })
+    assert.equal(fallback.status, 200, JSON.stringify(fallback.body))
+    await checkBinding(server.deviceId, created[0]!)
+    await switchTo(local.deviceId, created[1]!)
+    await checkBinding(local.deviceId, created[1]!)
+    assert.equal(created.length, 2)
+    await registry.reconcileFromExistingState()
+    const org = await env.core.botOrg.getOrgSnapshot()
+    assert.equal(org.members.filter(m => m.id === botId).length, 1)
+    for (const id of created) {
+      assert.equal(org.members.some(m => m.id === id), false)
+      assert.equal(await registry.getBot(id), undefined)
+    }
+    // Switching back off DSH to local CLI must keep previously bound DSH runtime IDs aliased in listBots(),
+    // and soft-deleting the platform Bot must hide both the platform Bot and its bound DSH runtime IDs.
+    const backToCli = await env.http('POST', url + '/switch-mode', {
+      body: { executionMode: 'local', executorKind: 'local-cli', targetDeviceId: local.deviceId, targetAgentId: 'claude-mcp' },
+    })
+    assert.equal(backToCli.status, 200, JSON.stringify(backToCli.body))
+    const visibleAfterCli = await env.hub.listBots()
+    assert.deepEqual(
+      visibleAfterCli.filter(b => b.agent.id === botId || created.includes(b.agent.id)).map(b => ({
+        id: b.agent.id,
+        deviceId: b.agent.deviceId,
+        executorKind: (b.agent as { executorKind?: string }).executorKind,
+      })),
+      [{ id: botId, deviceId: local.deviceId, executorKind: 'local-cli' }],
+    )
+    // Even if a stale non-archived session row references a bound DSH runtime ID after soft-delete,
+    // listBots() must suppress it via bot_dsh_bindings ownership.
+    await env.store.upsertSession(server.deviceId, {
+      id: `ses_${randomUUID()}`,
+      agentId: created[0]!,
+      title: 'Stale DSH residue',
+      state: 'idle',
+      startedBy: 'you',
+      writes: true,
+    })
+    await registry.markDeleted(botId)
+    const visibleAfterDelete = await env.hub.listBots()
+    assert.deepEqual(
+      visibleAfterDelete.filter(b => b.agent.id === botId || created.includes(b.agent.id)),
+      [],
+      'deleted Bot and its bound DSH runtimes must stay hidden in listBots()',
+    )
+  } finally {
+    server.device.close()
+    local.device.close()
+    await env.close()
+  }
+})
+
+test('unknown DSH targets and failed provisioning cannot rebind an isolated Bot to the Chief', async () => {
+  const env = await makeEnv({})
+  const server = await setupServerBotHost(env)
+  const botId = randomUUID()
+  const url = '/api/v1/bots/' + botId
+  try {
+    await env.core.botRegistry.upsertBot({
+      id: botId, kind: 'custom', name: 'Isolated', executionMode: 'local',
+      executorKind: 'local-cli', hostDeviceId: server.deviceId, hostAgentId: 'claude',
+    })
+    let attempts = 0
+    server.device.handlers.set('node.bot.create', () => {
+      attempts++
+      throw Object.assign(new Error('duplicate name'), { code: 'E_CONFLICT' })
+    })
+    const request = (targetAgentId: string) => env.http('POST', url + '/switch-mode', {
+      body: { executionMode: 'server', executorKind: 'dsh-builtin', targetDeviceId: server.deviceId, targetAgentId },
+    })
+    assert.equal((await request(randomUUID())).body.error.code, 'E_NO_AGENT')
+    assert.equal(attempts, 0)
+    assert.equal((await request(botId)).body.error.code, 'E_CONFLICT')
+    assert.equal((await env.http('POST', url + '/fallback-default', { body: {} })).body.error.code, 'E_CONFLICT')
+    assert.equal(attempts, 2)
+    assert.equal((await env.core.botRegistry.getBot(botId))?.hostAgentId, 'claude')
+    const agent = serverBotDecl(randomUUID(), 'Isolated')
+    server.device.handlers.set('node.bot.create', () => ({ agent }))
+    let resumed: string | undefined
+    const open = server.device.handlers.get('node.session.open')!
+    server.device.handlers.set('node.session.open', params => {
+      resumed = params.engineRef
+      return open(params)
+    })
+    const cold = await request(botId)
+    assert.equal(cold.status, 200, JSON.stringify(cold.body))
+    assert.equal(resumed, agent.id)
+    assert.equal(cold.body.bot.hostAgentId, agent.id)
+  } finally {
+    server.device.close()
+    await env.close()
   }
 })

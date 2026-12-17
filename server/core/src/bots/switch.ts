@@ -10,8 +10,6 @@
 import { CHIEF_BOT_ID } from '@anywhereai/docs'
 import {
   ProtocolError,
-  isBuiltinMonitorBotName,
-  isBuiltinReporterBotName,
   isExternalBotRoleAllowed,
   nativeModeForTier,
   resolveTierForNativeMode,
@@ -31,7 +29,7 @@ import type { SessionRow } from '../store/rows.ts'
 import { newId } from '../util/ids.ts'
 import { evaluateCapabilityParity, filterAdaptivePlatformTools, resolveAcpDialectId, resolveExecutorCapabilities, resolveExecutorEngine } from './capabilities.ts'
 import { buildExecutorTakeoverWakeText, requestOutgoingAgentHandover, writeSwitchHandoffDocument } from './handoff.ts'
-import { inferExecutorKindForAgent } from './registry.ts'
+import { inferExecutorKindForAgent, resolveDshAgent } from './registry.ts'
 
 interface PreservedQueueEntry {
   inputId: string
@@ -176,6 +174,10 @@ export async function executeBotModeSwitch(
   }
   const isBackgroundWorkerBot = bot.kind === 'monitor' || bot.kind === 'reporter'
 
+  if ((req.permissionMode !== undefined || req.permissionModeId !== undefined) && isBackgroundWorkerBot) {
+    throw new ProtocolError('E_FORBIDDEN', 'built-in worker bot permission mode is locked', { botId: bot.id, kind: bot.kind })
+  }
+
   // Fast path: built-in system worker bots (`monitor` / `reporter`) resetting back to dynamically follow Chief.
   if (req.followChiefConfig === true) {
     if (!isBackgroundWorkerBot) {
@@ -309,7 +311,7 @@ export async function executeBotModeSwitch(
     targetAgentId = req.targetAgentId
   } else if (bot.kind === 'chief') {
     const superAgent = agents.find((a) => a.kind === 'super')
-    targetAgentId = superAgent?.id ?? bot.hostAgentId ?? CHIEF_BOT_ID
+    targetAgentId = superAgent?.id ?? (req.executorKind === 'dsh-builtin' ? CHIEF_BOT_ID : bot.hostAgentId ?? CHIEF_BOT_ID)
   } else if (agents.some((a) => a.id === bot.id)) {
     targetAgentId = bot.id
   } else if (agents.length === 1) {
@@ -318,16 +320,36 @@ export async function executeBotModeSwitch(
     targetAgentId = bot.hostAgentId ?? bot.id
   }
 
-  const targetDecl: AgentDecl | undefined = agents.find((a) => a.id === targetAgentId)
+  let targetDecl = agents.find(a => a.id === targetAgentId)
+  let provisionDsh = false
+  const targetExecutorKind = req.executorKind
+    ?? (targetDeviceId === null ? 'external-mcp' : inferExecutorKindForAgent(targetDecl))
+  if (targetExecutorKind === 'dsh-builtin' && bot.kind === 'chief' && targetDecl && targetDecl.kind !== 'super') {
+    throw new ProtocolError('E_NO_AGENT', 'the Chief requires a super agent on the target device')
+  }
+  if (targetExecutorKind === 'dsh-builtin' && bot.kind !== 'chief') {
+    if (!targetDeviceId) throw new ProtocolError('E_NO_AGENT', 'DSH requires a target device')
+    const runtime = resolveDshAgent(bot, targetDeviceId, agents, await registry.dshBindings(bot.id))
+    const host = isBackgroundWorkerBot ? undefined : agents.find(a => a.kind === 'super')
+    // Older clients select the host's super ID. It must never become a subordinate's runtime.
+    const requested = req.targetAgentId
+    if ((!runtime && !host)
+        || (requested != null && requested !== bot.id && requested !== host?.id && requested !== runtime?.id)) {
+      throw new ProtocolError('E_NO_AGENT', 'no matching DSH Bot on target device', { deviceId: targetDeviceId, agentId: targetAgentId })
+    }
+    if (!runtime && !hub.isOnline(targetDeviceId)) {
+      throw new ProtocolError('E_DEVICE_OFFLINE', 'DSH host must be online to create a Bot')
+    }
+    provisionDsh = !runtime
+    targetDecl = runtime ?? host
+    targetAgentId = runtime?.id ?? bot.id
+  }
   if (targetDeviceId !== null && agents.length > 0 && !targetDecl && req.executorKind !== 'external-mcp') {
     throw new ProtocolError('E_NO_AGENT', 'target agent is not declared on target device', {
       deviceId: targetDeviceId,
       agentId: targetAgentId,
     })
   }
-
-  const targetExecutorKind = req.executorKind
-    ?? (targetDeviceId === null ? 'external-mcp' : inferExecutorKindForAgent(targetDecl))
 
   // Batch 3 External Bot Role Gate (Policy 2): ONLY custom/external, chief, and project manager roles are open.
   if (targetExecutorKind === 'external-mcp' && !isExternalBotRoleAllowed(bot.kind)) {
@@ -374,55 +396,59 @@ export async function executeBotModeSwitch(
       }
     }
   }
-  const declared = resolveExecutorCapabilities({
-    executionMode: targetMode,
-    executorKind: targetExecutorKind,
-    botKind: bot.kind,
-    agentDecl: targetDecl,
-    targetAgentId,
-    deviceCapabilities: targetDeviceCaps,
-    deviceTransport: targetDeviceTransport,
-    hasLocalVaultMirror: targetMode === 'server' && targetExecutorKind === 'dsh-builtin' ? Boolean(hub.cfg.AA_VAULT) : undefined,
-    overrides: {
-      ...(hasIsolatedBotAuth ? { authReady: true } : {}),
-      ...externalConnectorOverrides,
-      ...(req.declaredCapabilities ?? {}),
-    },
-  })
-  const parity = evaluateCapabilityParity({
-    botKind: bot.kind,
-    executionMode: targetMode,
-    executorKind: targetExecutorKind,
-    declared,
-    ...(targetExecutorKind === 'acp' ? { dialectId: resolveAcpDialectId(targetDecl, targetAgentId) } : {}),
-    allowedTools: filterAdaptivePlatformTools(bot.permissionProfile.allowedTools, declared),
-    vaultWriteScope: bot.permissionProfile.vaultWriteScope,
-  })
+  const checkCapabilities = (targetDecl: AgentDecl | undefined, targetAgentId: string) => {
+    const declared = resolveExecutorCapabilities({
+      executionMode: targetMode,
+      executorKind: targetExecutorKind,
+      botKind: bot.kind,
+      agentDecl: targetDecl,
+      targetAgentId,
+      deviceCapabilities: targetDeviceCaps,
+      deviceTransport: targetDeviceTransport,
+      hasLocalVaultMirror: targetMode === 'server' && targetExecutorKind === 'dsh-builtin' ? Boolean(hub.cfg.AA_VAULT) : undefined,
+      overrides: {
+        ...(hasIsolatedBotAuth ? { authReady: true } : {}),
+        ...externalConnectorOverrides,
+        ...(req.declaredCapabilities ?? {}),
+      },
+    })
+    const parity = evaluateCapabilityParity({
+      botKind: bot.kind,
+      executionMode: targetMode,
+      executorKind: targetExecutorKind,
+      declared,
+      ...(targetExecutorKind === 'acp' ? { dialectId: resolveAcpDialectId(targetDecl, targetAgentId) } : {}),
+      allowedTools: filterAdaptivePlatformTools(bot.permissionProfile.allowedTools, declared),
+      vaultWriteScope: bot.permissionProfile.vaultWriteScope,
+    })
 
-  if (parity.status === 'rejected') {
-    throw new ProtocolError('E_CAPABILITY_UNSUPPORTED', `cannot switch bot ${bot.id} to ${targetMode}/${targetExecutorKind} (${targetExecutorEngine}): required capabilities unsupported`, {
-      botId: bot.id,
-      executorEngine: targetExecutorEngine,
-      capabilityParity: parity as unknown as JsonValue,
-    })
+    if (parity.status === 'rejected') {
+      throw new ProtocolError('E_CAPABILITY_UNSUPPORTED', `cannot switch bot ${bot.id} to ${targetMode}/${targetExecutorKind} (${targetExecutorEngine}): required capabilities unsupported`, {
+        botId: bot.id,
+        executorEngine: targetExecutorEngine,
+        capabilityParity: parity as unknown as JsonValue,
+      })
+    }
+    if (parity.status === 'degraded' && req.allowDegraded !== true) {
+      throw new ProtocolError('E_CAPABILITY_DEGRADED', `switching bot ${bot.id} to ${targetMode}/${targetExecutorKind} (${targetExecutorEngine}) runs in degraded mode; pass allowDegraded=true to confirm`, {
+        botId: bot.id,
+        executorEngine: targetExecutorEngine,
+        capabilityParity: parity as unknown as JsonValue,
+      })
+    }
+    return { declared, parity }
   }
-  if (parity.status === 'degraded' && req.allowDegraded !== true) {
-    throw new ProtocolError('E_CAPABILITY_DEGRADED', `switching bot ${bot.id} to ${targetMode}/${targetExecutorKind} (${targetExecutorEngine}) runs in degraded mode; pass allowDegraded=true to confirm`, {
-      botId: bot.id,
-      executorEngine: targetExecutorEngine,
-      capabilityParity: parity as unknown as JsonValue,
-    })
-  }
+  let { declared, parity } = checkCapabilities(targetDecl, targetAgentId)
 
   // Locate primary session to preserve
-  let sessionId = bot.primarySessionId ?? null
-  if (!sessionId) {
+  let sessionId = isBackgroundWorkerBot ? null : bot.primarySessionId ?? null
+  if (!sessionId && !isBackgroundWorkerBot) {
     const found = (await hub.db.query<{ id: string }>(
       `SELECT id FROM sessions
-        WHERE (bot_id = $1 OR agent_id = $1 OR ($2::text IS NOT NULL AND agent_id = $2))
+        WHERE (bot_id = $1 OR (bot_id IS NULL AND (agent_id = $1 OR agent_id = $2)))
           AND kind = 'normal' AND worker = false AND state <> 'archived'
         ORDER BY created_at ASC, id ASC LIMIT 1`,
-      [bot.id, bot.hostAgentId ?? null],
+      [bot.id, bot.executorKind === 'dsh-builtin' ? bot.hostAgentId ?? null : null],
     )).rows[0]
     sessionId = found?.id ?? null
   }
@@ -437,20 +463,26 @@ export async function executeBotModeSwitch(
     }
   }
 
-  if (sess && (sess.state === 'running' || sess.state === 'waiting_user')) {
-    if (req.force !== true) {
-      throw new ProtocolError('E_CONFLICT', 'finish or stop the active turn before switching execution mode (or set force=true)', {
-        sessionId: sess.id,
-        state: sess.state,
-      })
-    }
-    if (sess.device_id && hub.isOnline(sess.device_id)) {
-      await hub.callDevice(sess.device_id, 'node.session.stop', {
-        sessionId: sess.id,
-        dropQueue: false,
-        reason: 'execution_mode_switch',
-      }).catch(() => undefined)
-    }
+  const busy = sess && (sess.state === 'running' || sess.state === 'waiting_user')
+  if (sess && busy && req.force !== true) {
+    throw new ProtocolError('E_CONFLICT', 'finish or stop the active turn before switching execution mode (or set force=true)', {
+      sessionId: sess.id,
+      state: sess.state,
+    })
+  }
+  if (provisionDsh && targetDeviceId) {
+    const agent = await registry.provisionDshAgent(bot, targetDeviceId, agents)
+    targetAgentId = agent.id
+    const actual = checkCapabilities(agent, targetAgentId)
+    declared = actual.declared
+    parity = actual.parity
+  }
+  if (busy && sess?.device_id && hub.isOnline(sess.device_id)) {
+    await hub.callDevice(sess.device_id, 'node.session.stop', {
+      sessionId: sess.id,
+      dropQueue: false,
+      reason: 'execution_mode_switch',
+    }).catch(() => undefined)
   }
 
   if (sess) {
@@ -521,16 +553,12 @@ export async function executeBotModeSwitch(
   }
 
   const now = Date.now()
-  const nextEngineRef = sameRuntime
-    ? prevEngineRef
-    : (targetExecutorKind === 'dsh-builtin' && bot.kind !== 'chief' ? targetAgentId : null)
+  const dshRef = targetExecutorKind === 'dsh-builtin' && bot.kind !== 'chief' ? targetAgentId : null
+  const nextEngineRef = sameRuntime ? prevEngineRef ?? dshRef : dshRef
 
   // Cold-start safety: if this Bot/Chief had no primary session yet, provision one immediately so
   // wakes, Web/Mobile/Desktop Pet views, and future handoffs have a durable anchor.
   let createdPrimarySession = false
-  if ((req.permissionMode !== undefined || req.permissionModeId !== undefined) && (bot.kind === 'monitor' || bot.kind === 'reporter')) {
-    throw new ProtocolError('E_FORBIDDEN', 'built-in worker bot permission mode is locked', { botId: bot.id, kind: bot.kind })
-  }
   const targetPermEngine = targetExecutorKind === 'dsh-builtin' ? 'dsh' : (targetExecutorEngine ?? 'dsh')
   const rawReqModeId = req.permissionModeId === undefined
     ? undefined
@@ -566,6 +594,7 @@ export async function executeBotModeSwitch(
     sess = await hub.store.createBotPrimarySession({
       botId: bot.id,
       agentId: targetAgentId,
+      engineRef: nextEngineRef,
       deviceId: targetDeviceId,
       title: bot.name,
       executionMode: targetMode,
@@ -896,42 +925,6 @@ export async function executeBotFallbackToDefault(
     throw new ProtocolError('E_NO_AGENT', 'no server default host (dsh-builtin) is available for fallback', { botId })
   }
 
-  let targetAgentId: string
-  if (bot.kind === 'chief') {
-    targetAgentId = serverHost.agents.find((a) => a.kind === 'super')?.id ?? CHIEF_BOT_ID
-  } else if (serverHost.agents.some((a) => a.id === bot.id)) {
-    targetAgentId = bot.id
-  } else if (bot.kind === 'monitor') {
-    targetAgentId = serverHost.agents.find((a) => a.kind === 'server-bot' && isBuiltinMonitorBotName(a.name))?.id ?? bot.id
-  } else if (bot.kind === 'reporter') {
-    targetAgentId = serverHost.agents.find((a) => a.kind === 'server-bot' && isBuiltinReporterBotName(a.name))?.id ?? bot.id
-  } else if (serverHost.online) {
-    // Bot was originally created directly on a CLI executor without a DSH runtime object yet:
-    // provision a matching runtime Bot on the server host transparently so fallback always succeeds!
-    const created = await hub.callDevice(serverHost.deviceId, 'node.bot.create', {
-      name: bot.name,
-      ...(bot.role ? { role: bot.role } : {}),
-      ...(bot.instructions ? { instructions: bot.instructions } : {}),
-      ...(bot.color ? { color: bot.color } : {}),
-    }).catch(() => undefined)
-    if (created?.agent?.id) {
-      targetAgentId = created.agent.id
-      const dev = await hub.auth.getDevice(serverHost.deviceId)
-      const hello = dev?.node_hello as NodeHello | undefined
-      if (hello && !hello.agents.some((a) => a.id === created.agent.id)) {
-        await hub.saveNodeHello(serverHost.deviceId, {
-          ...hello,
-          agents: [...hello.agents, created.agent],
-          revision: Math.max(hello.revision + 1, 1),
-        }, { force: true })
-      }
-    } else {
-      targetAgentId = serverHost.agents.find((a) => a.kind === 'super')?.id ?? bot.id
-    }
-  } else {
-    targetAgentId = bot.id
-  }
-
   return executeBotModeSwitch(
     hub,
     botId,
@@ -939,7 +932,6 @@ export async function executeBotFallbackToDefault(
       executionMode: 'server',
       executorKind: 'dsh-builtin',
       targetDeviceId: serverHost.deviceId,
-      targetAgentId,
       force: true,
       reason,
     },

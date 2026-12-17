@@ -344,6 +344,11 @@ export function resolveAntigravityWireModel(
 
 /** Parse `agy models` stdout (`<id>   <Name>` or `<id>\t<Name>`) into grouped `ModelInfo[]`. */
 export function parseAgyModelListing(stdout: string): ModelInfo[] {
+  return groupAntigravityModels(parseRawAgyModelListing(stdout)).models
+}
+
+/** Keep the exact wire IDs for session/set_model, even when the picker groups variants. */
+export function parseRawAgyModelListing(stdout: string): ModelInfo[] {
   const seen = new Set<string>()
   const raw: ModelInfo[] = []
   for (const rawLine of stripAnsiAndSpinner(stdout).split(/\r?\n/)) {
@@ -357,7 +362,7 @@ export function parseAgyModelListing(stdout: string): ModelInfo[] {
     seen.add(id)
     raw.push({ id, name })
   }
-  return groupAntigravityModels(raw).models
+  return raw
 }
 
 /**

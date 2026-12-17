@@ -44,6 +44,7 @@ import {
   extraSearchDirsForAcp,
   isBundledDshRuntimePath,
   parseLineModelListing,
+  parseRawAgyModelListing,
   probeAcpAuthStatus,
   specFromCustomAcp,
   stripAnsiAndSpinner,
@@ -2764,28 +2765,42 @@ class AcpHost {
     const agentSpec = this.opts.agentSpec
     if (!agentSpec?.modelListArgs || agentSpec.modelListArgs.length === 0) return false
     try {
+      const bot = this.opts.isolatedBotRuntime
+      const spec = this.effectiveLaunchSpec()
+      const args = [...agentSpec.modelListArgs]
+      if (bot && this.isAntigravity()) {
+        args.push('--app-data-dir', this.antigravityAppDataDir()!)
+        // Preserve an interpreter's script argument, as in start().
+        if (spec.args?.[0] && spec.args[1] === 'acp') args.unshift(spec.args[0])
+      }
+      const env = this.effectiveEnv()
+      const cwd = bot ? { cwd: this.opts.defaultCwd ?? bot.workingDir ?? bot.workspaceDir } : {}
       let stdout = ''
       if (this.opts.remote) {
-        const bin = await resolveRemoteAcpBinary(this.spec.command, this.opts)
+        const bin = await resolveRemoteAcpBinary(spec.command, this.opts)
         if (!bin) return false
         const res = await this.opts.remote.exec({
           command: bin,
-          args: [...agentSpec.modelListArgs],
-          env: { ...(this.spec.env ?? {}) },
+          args, env, ...cwd,
           timeoutMs: 12_000,
         })
         if (res.code === 0) stdout = res.stdout
       } else {
-        const bin = resolveLocalAcpBinary(this.spec.command, this.opts)
+        const bin = resolveLocalAcpBinary(spec.command, this.opts)
         if (!bin) return false
-        const env = cleanEnv(process.env, this.spec.env ?? {})
-        const launch = resolveSpawnLaunch(bin, agentSpec.modelListArgs)
+        const launch = resolveSpawnLaunch(bin, args)
         const execEnv = launch.env ? { ...env, ...launch.env } : env
         stdout = await new Promise<string>((resolve) => {
-          execFile(launch.file, launch.args, { encoding: 'utf8', timeout: 12_000, env: execEnv, windowsHide: true, ...(launch.options ?? {}) }, (err, out) => {
+          execFile(launch.file, launch.args, { encoding: 'utf8', timeout: 12_000, env: execEnv, ...cwd, windowsHide: true, ...(launch.options ?? {}) }, (err, out) => {
             resolve(err ? '' : out)
           })
         })
+      }
+      if (this.isAntigravity()) {
+        const availableModels = parseRawAgyModelListing(stdout)
+        if (availableModels.length === 0) return false
+        this.rememberModels({ availableModels })
+        return true
       }
       const parsed = (agentSpec.parseModelList ?? parseLineModelListing)(stdout)
       if (parsed.length > 0) {
@@ -3182,6 +3197,12 @@ class AcpHost {
 
   private async doProbeCatalog(): Promise<void> {
     const agentSpec = this.opts.agentSpec
+    // Generic disposable probes may touch a personal app-data directory or session history.
+    // An isolated Bot may only list models under its own environment and app-data directory.
+    if (this.opts.isolatedBotRuntime && this.isAntigravity()) {
+      await this.probeCommandModels()
+      return
+    }
     const strategy = agentSpec?.modelDiscovery ?? 'initialize'
     if (strategy === 'none') return
 
@@ -3423,6 +3444,15 @@ class AcpHost {
 
     const resolveWire = this.opts.dialect?.resolveWireModel
     if (resolveWire) {
+      if (s.botRuntime && this.isAntigravity() && !this.listed.rawModels.length) {
+        await this.probeCatalogIfNeeded()
+        // session/load can report just the current wire ID, without availableModels.
+        if (s.model && this.listed.rawModels.length && this.opts.dialect?.transformModels) {
+          const current = this.opts.dialect.transformModels(this.listed.rawModels, s.model)
+          s.model = current.model ?? s.model
+          s.effort = current.effort ?? s.effort
+        }
+      }
       const targetModel = wantModel ?? s.model ?? this.listed.currentModel
       const targetEffort = wantEffort ?? s.effort ?? this.listed.currentEffort
       if (targetModel && (targetModel !== s.model || targetEffort !== s.effort)) {
@@ -4835,6 +4865,16 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
             defaultCwd: effectiveCwd,
             isolatedBotRuntime: rt,
           })
+          // For shared host OAuth reuse only discovered model IDs and display names, never credentials,
+          // config, active selections, sessions or the main host's ACP connection.
+          if (rt.acpAuthMode === 'host_oauth' && bh.isAntigravity() && host.listed.rawModels.length) {
+            bh.rememberModels({
+              availableModels: host.listed.rawModels.map(({ id, name }) => ({
+                id,
+                ...(name !== undefined ? { name } : {}),
+              })),
+            })
+          }
           bh.onCapabilitiesChanged(notifyAdapterCapChanged)
           botHosts.set(hostKey, bh)
         }

@@ -4,7 +4,8 @@
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, realpathSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
+import { mkdtempSync, mkdirSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DeviceNode, type DeviceBotHost } from '../src/node.ts'
@@ -395,5 +396,36 @@ test('node.bot.create, node.bot.delete, and refreshAgents update declarations in
   } finally {
     await node.stop()
     await hub.close()
+  }
+})
+
+test('same-device return to a built-in Bot drops isolated executor settings and workspace', async () => {
+  const { root, hub, node, created, workspace } = await setup()
+  const sessionId = randomUUID()
+  const botId = randomUUID()
+  try {
+    await hub.call('node.session.open', {
+      sessionId, agentId: 'base', mode: 'new', writes: false, model: 'external-model', effort: 'high',
+      botRuntime: {
+        botId, botKind: 'project', executorEngine: 'antigravity', botToken: randomUUID(),
+        mcpPath: '/api/v1/mcp', memoryMcpPath: '/api/v1/bots/' + botId + '/mcp',
+        expectedTools: [], expectedMemoryTools: [], isolated: true, strictMcp: true,
+      },
+    })
+    const { agent } = await hub.call('node.bot.create', { name: 'Keeper' })
+    await hub.call('node.session.open', {
+      sessionId, agentId: agent.id, mode: 'resume', engineRef: agent.id, writes: false,
+    })
+    const opened = created[0]!.fake.opens[0]!
+    assert.equal(opened.sessionId, sessionId)
+    assert.equal(opened.engineRef, agent.id)
+    assert.equal(opened.botRuntime, undefined)
+    assert.equal(opened.model, undefined)
+    assert.equal(opened.effort, undefined)
+    assert.equal(opened.cwd, workspace)
+  } finally {
+    await node.stop()
+    await hub.close()
+    rmSync(root, { recursive: true, force: true })
   }
 })

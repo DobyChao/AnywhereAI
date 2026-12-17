@@ -4679,6 +4679,14 @@ export class DeviceNode {
         let cfgRes: ConfigureSessionResult | undefined
         try {
           cfgRes = (await r.agent.adapter.configure!(cfgOpts)) as ConfigureSessionResult | undefined
+        } catch (err) {
+          // Preserve adapter rejections across RPC without adding new protocol error codes.
+          const reason = err instanceof Error && 'code' in err ? err.code : undefined
+          if (reason === 'E_MODEL_UNSUPPORTED' || reason === 'E_EFFORT_UNSUPPORTED') {
+            throw new ProtocolError('E_VALIDATION', reason === 'E_MODEL_UNSUPPORTED'
+              ? 'The agent rejected the requested model' : 'The agent rejected the requested effort', { reason })
+          }
+          throw err
         } finally {
           this.activeModeWatchers.delete(r.meta.id)
         }
@@ -4713,7 +4721,7 @@ export class DeviceNode {
             if (modes !== undefined) nextMeta.availableModes = modes
           }
           r.meta = nextMeta
-          this.recordApplied(r.meta.agentId, { ...(p.model !== undefined ? { model: p.model } : {}), ...(p.effort !== undefined ? { effort: p.effort } : {}) })
+          if (!r.botRuntime) this.recordApplied(r.meta.agentId, { ...(p.model !== undefined ? { model: p.model } : {}), ...(p.effort !== undefined ? { effort: p.effort } : {}) })
           this.persist()
           if (!watcher.sawModeChanged && (resolvedPlanMode !== prevPlanMode || resolvedModeId !== prevModeId || permChanged)) {
             this.nodeEvent(r, {
@@ -4759,7 +4767,7 @@ export class DeviceNode {
         this.activeModeWatchers.delete(r.meta.id)
       }
       if (!writes) this.leases.releaseBySession(r.meta.id)
-      this.recordApplied(r.meta.agentId, { ...(p.model !== undefined ? { model: p.model } : {}), ...(p.effort !== undefined ? { effort: p.effort } : {}) })
+      if (!r.botRuntime) this.recordApplied(r.meta.agentId, { ...(p.model !== undefined ? { model: p.model } : {}), ...(p.effort !== undefined ? { effort: p.effort } : {}) })
       if (p.permissionMode !== undefined || nextCwd !== oldCwd) this.rememberWorkspace(nextCwd, reopenPermission)
       this.persist()
       if (!watcher.sawModeChanged && (r.meta.planMode !== prevPlanMode || r.meta.modeId !== prevModeId || reopenPermission !== oldPermission)) {
@@ -4997,9 +5005,12 @@ export class DeviceNode {
               : (this.o.homeDir ? { ...process.env, HOME: this.o.homeDir } : process.env),
           })
         : (agentChanged ? undefined : existing?.botRuntime)
+      // An isolated executor's workspace and provider settings belong to that executor only.
+      const returningToDsh = agentChanged && existing?.botIsolationRequired && !nextBotRuntime
+        && (agent.kind === 'server-bot' || agent.kind === 'super')
       const candidateCwd = nextBotRuntime
         ? resolveBotWorkingDir(nextBotRuntime, p.cwd ?? existing?.meta.cwd)
-        : (p.cwd ?? existing?.meta.cwd ?? this.o.locations.workspace.path)
+        : (p.cwd ?? (returningToDsh ? undefined : existing?.meta.cwd) ?? this.o.locations.workspace.path)
       let cwd: string
       if (nextBotRuntime) {
         if (candidateCwd !== nextBotRuntime.workspaceDir) {
@@ -5054,6 +5065,12 @@ export class DeviceNode {
         createdAt: Date.now(), lastAt: Date.now(),
       }
       if (p.title !== undefined) { meta.title = p.title; meta.titleSource = p.title === '' ? 'default' : (isExternalAttach ? 'engine' : 'user') }
+      if (returningToDsh) {
+        delete meta.model
+        delete meta.effort
+        delete meta.modeId
+        delete meta.planMode
+      }
       if (p.model !== undefined) meta.model = p.model
       if (p.effort !== undefined) meta.effort = p.effort
       const reqModeId = cleanModeId(p.modeId)
