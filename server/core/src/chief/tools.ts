@@ -51,6 +51,7 @@ import {
   SUPER_AGENT_BRIEF_MAX_CHARS,
 } from './board.ts'
 import { toToolError, fail } from './errors.ts'
+import { effectiveSessionBotId, sessionIsChiefSql, sessionMatchesBotSql, sessionNotChiefSql } from '../bots/session-identity.ts'
 import {
   isPlatformToolOmittedByNativeCapabilities,
   resolveBotEffectiveTools,
@@ -74,7 +75,7 @@ import {
   markCardReworkingForDispatch,
 } from '../proposals/service.ts'
 import { isCollabFlagEnabled, recordCollabMetric } from './collab-flags.ts'
-import { routeExecutionSession, type SessionRouteDecision } from '../projects/session-router.ts'
+import { isPermissionCompatible, routeExecutionSession, type SessionRouteDecision } from '../projects/session-router.ts'
 import { buildContextTransferPacket } from '../projects/context-handoff.ts'
 import { catalogOptions, resolveModelEffort } from '../proposals/model-select.ts'
 import {
@@ -625,7 +626,7 @@ export class ToolRouter {
       t('sources_list', 'Read source health and counts only. No message bodies, credentials, or authority to act on incoming content.', 'read', z.object({}).strict(), async () => ({ sources: (await new SourcesService(d.hub.db).list()).map(s => ({ id:s.id, kind:s.kind, state:s.state, events_24h:s.events24h, event_count:s.eventCount, last_received_at:s.lastReceivedAt, last_heartbeat_at:s.lastHeartbeatAt })) })),
       t('agent_list', 'List agents on paired devices (or project device for Project Bots) with state, device receipt, fork/ask modes, and `models` (real models/efforts offered by each online device).', 'read',
         z.object({ kind: z.string().max(40).optional(), ...Opt, project: Id.optional(), state: z.string().max(40).optional(), include_offline: z.boolean().default(true), include_models: z.boolean().default(true).describe('false skips reading the per-agent model catalogue (faster)') }), (c, a) => this.agentList(c, a)),
-      t('session_list', `L1/L2 session index, digest & reuse (Hub DB, offline): default lists non-archived L1 summaries (max ${String(SUPER_AGENT_MAX_SESSION_DIGESTS)}, <=${String(SUPER_AGENT_BRIEF_MAX_CHARS)}c; project children folded unless \`project\`/\`include_project_children=true\`). Pass \`query\`/\`keywords\` before \`session="new"\` to reuse prior exploration (\`files_touched\`, \`key_conclusions\`). Pass \`topic\` for FTS/hybrid search, or \`session\` for L2 summary + recent turns.`, 'read',
+      t('session_list', `L1/L2 session index, digest & reuse (Hub DB, offline): default lists non-archived L1 summaries (max ${String(SUPER_AGENT_MAX_SESSION_DIGESTS)}, <=${String(SUPER_AGENT_BRIEF_MAX_CHARS)}c; project children folded unless \`project\`/\`include_project_children=true\`). ALWAYS pass \`query\`/\`keywords\` (with \`include_archived=true\` when checking past exploration) BEFORE \`session="new"\` — works both inside a project and cross-project for Chief, returning \`recommended_action\`, \`files_touched\`, \`key_conclusions\`, and \`reusable_context\`. Pass \`topic\` for FTS/hybrid search, or \`session\` for L2 summary + recent turns.`, 'read',
         z.object({
           session: Id.optional().describe('Open L2 single-session summary + recent turns'),
           ...Opt,
@@ -635,12 +636,12 @@ export class ToolRouter {
           cwd: z.string().max(4096).optional(),
           task: Id.optional(),
           topic: z.string().max(200).optional().describe('Cross-session FTS/hybrid search query'),
-          query: z.string().max(400).optional().describe('Project history reuse search keywords (module, file, symbol, pipeline)'),
-          keywords: z.array(z.string().trim().min(1).max(80)).max(12).optional().describe('Explicit search keywords for project exploration reuse'),
+          query: z.string().max(400).optional().describe('History reuse search keywords (module, file, symbol, Chinese/English topic); returns recommended_action + files_touched + key_conclusions + reusable_context'),
+          keywords: z.array(z.string().trim().min(1).max(80)).max(12).optional().describe('Explicit search keywords for exploration reuse'),
           since: z.number().int().min(0).optional(),
           detail: z.enum(['head', 'entries', 'full']).optional(),
           include_project_children: z.boolean().default(false),
-          include_archived: z.boolean().default(false),
+          include_archived: z.boolean().default(false).describe('Include archived sessions (recommended when searching prior exploration with query/keywords)'),
           limit: z.number().int().min(1).max(100).default(SUPER_AGENT_MAX_SESSION_DIGESTS),
         }), (c, a) => this.sessionListCall(c, a), DRILLDOWN_CAP),
       t('session_outline', 'Step 2 (turn TOC): inspect turn-by-turn outline (outcomes, previews, tools, files touched, errors, subagents) without raw payloads.', 'read',
@@ -682,11 +683,12 @@ export class ToolRouter {
           limit: z.number().int().min(1).max(100).default(15),
           cursor: z.number().int().min(0).optional(),
         }), (c, a) => this.sessionGrepCall(c, a), DRILLDOWN_CAP),
-      t('agent_send', 'Dispatch to existing/new session (QUEUE-ONLY; agent_stop to interrupt; use agent_ask for read-only questions). Call todo_add first + pass todo_id for deliverable tasks (no_todo_reason for read-only/rework). Check session_list(query=...) before session="new". Never post a progress reply on a pending card right after dispatch—wait for receipt. Give goal/context/constraints/criteria only (never prescribe implementation steps). Managed Projects need project_dispatch.', 'act',
+      t('agent_send', 'Dispatch to existing/new session (QUEUE-ONLY; agent_stop to interrupt; use agent_ask for read-only questions). Prefer omitting `session` (Smart Router auto-reuses warm sessions) or passing an existing `session` id from `session_list(query=..., include_archived=true)`. Only pass `session="new"` after checking `session_list(query=...)`; overriding a same-task/high-overlap idle session requires `new_session_reason` (otherwise E_WARM_SESSION_EXISTS). Call todo_add first + pass todo_id for deliverable tasks (no_todo_reason for read-only/rework). Never post a progress reply on a pending card right after dispatch—wait for receipt. Give goal/context/constraints/criteria only (never prescribe implementation steps). Managed Projects need project_dispatch.', 'act',
         z.object({
           ...Opt,
           ...ModelPick,
-          session: z.string().min(1).max(200).optional().describe("Existing session id, or 'new'"),
+          session: z.string().min(1).max(200).optional().describe("Existing session id to continue, omit to let Smart Router auto-reuse warm sessions, or 'new' only after checking session_list(query=...)"),
+          new_session_reason: z.string().trim().min(1).max(400).optional().describe('Required when session="new" intentionally overrides a same-task or high-overlap idle warm session'),
           message: z.string().min(1).max(20_000).optional().describe('Task prompt (required unless open_only=true or todo_id auto-prompt)'),
           open_only: z.boolean().default(false).describe('Only open/resume/attach without sending prompt'),
           open_mode: z.enum(['new', 'resume', 'attach']).optional().describe('With open_only=true or todo_id'),
@@ -699,8 +701,8 @@ export class ToolRouter {
           no_todo_reason: z.string().trim().min(1).max(300).optional().describe('Reason when omitting todo_id (read-only/rework)'),
           doc_path: z.string().max(400).optional().describe('Optional Vault doc path hint'),
           when: z.enum(['after_turn', 'when_idle']).default('after_turn'),
-          reuse_sessions: z.array(Id).max(5).optional().describe('Historical session IDs to attach'),
-          auto_reuse_context: z.boolean().optional(),
+          reuse_sessions: z.array(Id).max(5).optional().describe('Historical session IDs whose files_touched + findings are injected into a newly opened session'),
+          auto_reuse_context: z.boolean().optional().describe('Default true: automatically merge relevant prior exploration summaries into newly opened sessions'),
           reply_to: z.enum(['chief', 'bot', 'user']).optional(),
           from_session: Id.optional(),
           ...OutboundAttachmentsPick,
@@ -2818,7 +2820,7 @@ export class ToolRouter {
     }
   }
 
-  private async agentDigest(c: Ctx, a: { session?: string; agent?: string; device?: string; project?: string; include_project_children: boolean; cwd?: string; task?: string; topic?: string; state?: 'running' | 'waiting_user' | 'idle' | 'queued' | 'archived'; since?: number; limit: number; detail?: 'head' | 'entries' | 'full' }): Promise<Record<string, unknown>> {
+  private async agentDigest(c: Ctx, a: { session?: string; agent?: string; device?: string; project?: string; include_project_children: boolean; include_archived?: boolean; cwd?: string; task?: string; topic?: string; state?: 'running' | 'waiting_user' | 'idle' | 'queued' | 'archived'; since?: number; limit: number; detail?: 'head' | 'entries' | 'full' }): Promise<Record<string, unknown>> {
     const scope = await this.requireProjectScope(c.principal)
     const hasSession = Boolean(a.session)
     const hasTopic = Boolean(a.topic?.trim())
@@ -2896,6 +2898,7 @@ export class ToolRouter {
       task: a.task,
       q: a.topic,
       state: a.state,
+      ...(a.include_archived === true ? { includeArchived: true } : {}),
       since: a.since,
       limit: effectiveLimit,
       detail,
@@ -3171,6 +3174,232 @@ export class ToolRouter {
     return { board: b.text, hash: b.hash, chars: b.chars, truncated_board: b.truncated, counts: b.counts, presence: b.presence as unknown as JsonValue, vault_overview: v.text, vault_hash: v.hash }
   }
 
+  private async resolveProjectIdByCwd(deviceId: string | null | undefined, cwd: string | null | undefined): Promise<string | undefined> {
+    if (!deviceId || !cwd || cwd.trim() === '') return undefined
+    let normCwd: string
+    try { normCwd = normalizeProjectPath(cwd) } catch { return undefined }
+    const rows = (await this.hub.db.query<{ id: string; root_path: string; legacy_root_paths: unknown }>(
+      `SELECT id, root_path, legacy_root_paths FROM projects WHERE device_id = $1 AND status <> 'archived'`,
+      [deviceId],
+    )).rows
+    let bestId: string | undefined
+    let bestLen = -1
+    for (const r of rows) {
+      const roots: string[] = [r.root_path]
+      if (Array.isArray(r.legacy_root_paths)) {
+        for (const p of r.legacy_root_paths) {
+          if (typeof p === 'string' && p.trim() !== '') roots.push(p)
+        }
+      }
+      for (const root of roots) {
+        try {
+          if (isPathWithinRoot(normCwd, root)) {
+            const normRoot = normalizeProjectPath(root)
+            if (normRoot.length > bestLen) {
+              bestLen = normRoot.length
+              bestId = r.id
+            }
+          }
+        } catch { /* skip malformed path */ }
+      }
+    }
+    return bestId
+  }
+
+  private async checkNewSessionReuseGuard(opts: {
+    scope: Awaited<ReturnType<ToolRouter['requireProjectScope']>>
+    projectId?: string | null
+    deviceId: string
+    agentId: string
+    cwd?: string | null
+    taskId?: string | null
+    todoId?: string | null
+    todoActiveSessionId?: string | null
+    taskSessionIds?: readonly string[]
+    query: string
+    newSessionReason?: string | null
+    callerIsUserInitiated: boolean
+    excludeSessionIds?: readonly string[]
+  }): Promise<{
+    warning?: string
+    candidates: RelatedProjectSession[]
+    forceHandoffIds: string[]
+  }> {
+    const protectUser = isCollabFlagEnabled('protectUserSessions')
+    const reason = opts.newSessionReason?.trim() ?? ''
+    const excludeSet = new Set(opts.excludeSessionIds ?? [])
+    const now = this.now()
+
+    const isEligibleIdleWarm = async (sid: string): Promise<{ ok: boolean; row?: SessionRow }> => {
+      if (excludeSet.has(sid)) return { ok: false }
+      const row = (await this.hub.db.query<SessionRow>(
+        `SELECT * FROM sessions
+          WHERE id = $1
+            AND device_id = $2
+            AND agent_id = $3
+            AND state = 'idle'
+            AND kind = 'normal'
+            AND worker = false
+            AND privacy = 'normal'
+            AND bot_id IS NULL
+            AND ${sessionNotChiefSql('')}`,
+        [sid, opts.deviceId, opts.agentId],
+      )).rows[0]
+      if (!row) return { ok: false }
+      if (protectUser && row.started_by === 'you') return { ok: false }
+      if (!opts.callerIsUserInitiated && this.hub.isHumanLeaseActive(row, now)) return { ok: false }
+      const inFlight = (await this.hub.db.query<{ id: number }>(
+        `SELECT 1 AS id FROM agent_dispatch_receipts
+          WHERE session_id = $1 AND completed_at IS NULL AND suppressed_at IS NULL
+          LIMIT 1`,
+        [sid],
+      )).rows[0]
+      if (inFlight) return { ok: false }
+      return { ok: true, row }
+    }
+
+    // 1) Same-task / same-todo eligible idle warm session check
+    const sameTaskWarmIds: string[] = []
+    if (opts.todoActiveSessionId) {
+      const check = await isEligibleIdleWarm(opts.todoActiveSessionId)
+      if (check.ok) sameTaskWarmIds.push(opts.todoActiveSessionId)
+    }
+    if (opts.taskId || (opts.taskSessionIds && opts.taskSessionIds.length > 0)) {
+      const rows = (await this.hub.db.query<{ id: string }>(
+        `SELECT id FROM sessions
+          WHERE (task_id = $1 OR ($2::text[] IS NOT NULL AND id = ANY($2::text[])))
+            AND device_id = $3
+            AND agent_id = $4
+            AND state = 'idle'
+            AND kind = 'normal'
+            AND worker = false
+            AND privacy = 'normal'
+            AND bot_id IS NULL
+            AND ${sessionNotChiefSql('')}
+          ORDER BY last_at DESC
+          LIMIT 5`,
+        [opts.taskId ?? null, opts.taskSessionIds && opts.taskSessionIds.length > 0 ? [...opts.taskSessionIds] : null, opts.deviceId, opts.agentId],
+      )).rows
+      for (const r of rows) {
+        if (sameTaskWarmIds.includes(r.id)) continue
+        const check = await isEligibleIdleWarm(r.id)
+        if (check.ok) sameTaskWarmIds.push(r.id)
+      }
+    }
+
+    // 2) Related exploration overlap search (project or cwd)
+    let visibleSearchMatches: RelatedProjectSession[] = []
+    if (opts.projectId || opts.cwd) {
+      try {
+        const searched = await searchProjectRelatedSessions(this.hub.db, {
+          ...(opts.projectId ? { projectId: opts.projectId } : { deviceId: opts.deviceId, cwd: opts.cwd ?? undefined }),
+          query: opts.query,
+          preferredAgent: opts.agentId,
+          includeArchived: true,
+          excludeSessionIds: [...excludeSet],
+          limit: 5,
+          minScore: 4,
+        })
+        for (const m of searched.sessions) {
+          const eff = opts.scope
+            ? await this.effectiveTier(opts.scope.deviceId, m.agentId, opts.scope.autonomyMode)
+            : (m.deviceId ? await this.tierOf(m.deviceId, m.agentId) : 'act')
+          if (tierAtLeast(eff, 'read')) visibleSearchMatches.push(m)
+        }
+      } catch {
+        // Fail-open
+      }
+    }
+
+    // 3) Taskless same-project/cwd unbound high-overlap idle warm session check
+    const tasklessHardCandidates: RelatedProjectSession[] = []
+    if (!opts.taskId && !opts.todoId) {
+      for (const m of visibleSearchMatches) {
+        if (m.state !== 'idle' || m.agentId !== opts.agentId || m.deviceId !== opts.deviceId) continue
+        if (m.taskId !== null) continue // belongs to another task -> cross-task warning, not hard-block
+        const highOverlap = m.recommendedAction === 'continue_session'
+          && ((m.relevanceScore >= 8 && m.matchedKeywords.length >= 2)
+            || (m.matchedIn.includes('files_touched') && m.relevanceScore >= 6))
+        if (!highOverlap) continue
+        const check = await isEligibleIdleWarm(m.id)
+        if (check.ok) tasklessHardCandidates.push(m)
+      }
+    }
+
+    // 4) Hard-block same-task OR taskless high-overlap idle warm session unless explicit new_session_reason is given
+    if (!reason && (sameTaskWarmIds.length > 0 || tasklessHardCandidates.length > 0)) {
+      const primaryId = sameTaskWarmIds[0] ?? tasklessHardCandidates[0]!.id
+      const candidateSummaries: Array<Record<string, unknown>> = []
+      const seenCand = new Set<string>()
+      for (const sid of sameTaskWarmIds) {
+        seenCand.add(sid)
+        const match = visibleSearchMatches.find((m) => m.id === sid)
+        const row = (await this.hub.db.query<{ title: string; state: string; task_id: string | null; cwd: string | null }>(
+          `SELECT title, state, task_id, cwd FROM sessions WHERE id = $1`,
+          [sid],
+        )).rows[0]
+        candidateSummaries.push({
+          id: sid,
+          title: match?.title ?? row?.title ?? '',
+          agent_id: opts.agentId,
+          state: row?.state ?? 'idle',
+          task_id: row?.task_id ?? opts.taskId ?? null,
+          cwd: row?.cwd ?? null,
+          reason: 'same_task_idle_warm',
+          ...(match ? { relevance_score: match.relevanceScore, files_touched: match.filesTouched.slice(0, 6) } : {}),
+        })
+      }
+      for (const m of tasklessHardCandidates) {
+        if (seenCand.has(m.id)) continue
+        seenCand.add(m.id)
+        candidateSummaries.push({
+          id: m.id,
+          title: m.title,
+          agent_id: m.agentId,
+          state: m.state,
+          task_id: m.taskId,
+          cwd: m.cwd,
+          reason: 'high_overlap_idle_warm',
+          relevance_score: m.relevanceScore,
+          matched_keywords: m.matchedKeywords.slice(0, 6),
+          files_touched: m.filesTouched.slice(0, 6),
+        })
+      }
+      throw new ProtocolError(
+        'E_WARM_SESSION_EXISTS',
+        `发现可直接续话的同任务/高重合空闲会话 "${primaryId}"（agent=${opts.agentId}），已拦截重复新开 session="new"。请优先传 session="${primaryId}" 续话复用已有上下文；若确需隔离新开会话，请传 new_session_reason 说明原因后重试。`,
+        {
+          recommended_session_id: primaryId,
+          candidate_sessions: candidateSummaries as unknown as JsonValue,
+          hint: `优先直接传 session="${primaryId}"（或省略 session 让路由自动复用）；如确需全新隔离会话（如更换方案、独立验证或原上下文已污染），请附带 new_session_reason 后重试。`,
+        },
+      )
+    }
+
+    // 5) Allowed to open new session (cross-task overlap, cross-agent overlap, busy/archived overlap, or explicit new_session_reason override):
+    //    Emit a warning + force-merge overlapping sessions into the handoff context packet!
+    const forceHandoffIds: string[] = []
+    for (const sid of sameTaskWarmIds) {
+      if (!forceHandoffIds.includes(sid)) forceHandoffIds.push(sid)
+    }
+    const crossOverlap = visibleSearchMatches.filter((m) => m.relevanceScore >= 4)
+    for (const m of crossOverlap.slice(0, 3)) {
+      if (!forceHandoffIds.includes(m.id)) forceHandoffIds.push(m.id)
+    }
+    const overriddenHardBlock = reason !== '' && (sameTaskWarmIds.length > 0 || tasklessHardCandidates.length > 0)
+    const hasHighOverlapWarning = crossOverlap.length > 0 || overriddenHardBlock
+    const warning = hasHighOverlapWarning
+      ? (overriddenHardBlock
+          ? `已按 new_session_reason（${reason}）放行新开会话，并已自动合并同任务/相关会话（${forceHandoffIds.slice(0, 3).join(', ')}）的历史探索与代码锚点到上下文交接包中。`
+          : `检测到高重合的历史/跨任务会话（${crossOverlap.slice(0, 3).map((m) => `${m.id}[${m.agentId}/${m.state}]`).join(', ')}）；已允许新开会话并强制合并相关探索上下文到交接包中。如后续需在同一上下文继续推进，请优先续话复用。`)
+      : undefined
+    return {
+      ...(warning ? { warning } : {}),
+      candidates: crossOverlap.slice(0, 3),
+      forceHandoffIds: forceHandoffIds.slice(0, 3),
+    }
+  }
+
   private async sessionListCall(c: Ctx, a: {
     session?: string; agent?: string; device?: string; project?: string; active?: boolean
     state?: 'running' | 'waiting_user' | 'idle' | 'queued' | 'archived'; cwd?: string; task?: string
@@ -3183,7 +3412,12 @@ export class ToolRouter {
       if (scope || a.project) {
         return this.projectSessionsCall(c, {
           ...(a.project !== undefined ? { project: a.project } : {}),
+          ...(a.device !== undefined ? { device: a.device } : {}),
           ...(a.active !== undefined ? { active: a.active } : {}),
+          ...(a.state !== undefined ? { state: a.state } : {}),
+          ...(a.cwd !== undefined ? { cwd: a.cwd } : {}),
+          ...(a.task !== undefined ? { task: a.task } : {}),
+          ...(a.since !== undefined ? { since: a.since } : {}),
           ...(a.agent !== undefined ? { agent: a.agent } : {}),
           ...(a.query !== undefined ? { query: a.query } : {}),
           ...(a.keywords !== undefined ? { keywords: a.keywords } : {}),
@@ -3191,25 +3425,102 @@ export class ToolRouter {
           limit: a.limit,
         })
       }
-      const fallbackTopic = a.topic ?? a.query ?? a.keywords?.join(' ')
-      return this.agentDigest(c, {
-        ...(a.session !== undefined ? { session: a.session } : {}),
-        ...(a.agent !== undefined ? { agent: a.agent } : {}),
-        ...(a.device !== undefined ? { device: a.device } : {}),
-        ...(a.project !== undefined ? { project: a.project } : {}),
-        include_project_children: a.include_project_children,
+      // Chief cross-project / cross-device reuse search via searchProjectRelatedSessions
+      const monitorExcludes = this.isMonitorCaller(c.principal) ? await this.monitorExcludedAgents(c.principal) : undefined
+      const effectiveLimit = Math.min(Math.max(1, a.limit), 20)
+      const searched = await searchProjectRelatedSessions(this.hub.db, {
+        ...(a.device !== undefined ? { deviceId: a.device } : {}),
         ...(a.cwd !== undefined ? { cwd: a.cwd } : {}),
-        ...(a.task !== undefined ? { task: a.task } : {}),
-        ...(fallbackTopic !== undefined ? { topic: fallbackTopic } : {}),
         ...(a.state !== undefined ? { state: a.state } : {}),
+        ...(a.task !== undefined ? { taskId: a.task } : {}),
         ...(a.since !== undefined ? { since: a.since } : {}),
-        limit: Math.min(a.limit, 50),
-        ...(a.detail !== undefined ? { detail: a.detail } : {}),
+        ...(a.agent !== undefined ? { agent: a.agent, preferredAgent: a.agent } : {}),
+        ...(a.active !== undefined ? { active: a.active } : {}),
+        query: a.query,
+        keywords: a.keywords,
+        includeArchived: a.include_archived === true,
+        excludeAgents: monitorExcludes,
+        limit: effectiveLimit,
       })
+      const devs = new Map((await this.devices()).map((d) => [d.id, d]))
+      const projNames = new Map(
+        (await this.hub.db.query<{ id: string; name: string }>(`SELECT id, name FROM projects WHERE status <> 'archived'`)).rows.map((r) => [r.id, r.name]),
+      )
+      const visibleMatches: RelatedProjectSession[] = []
+      const tierCache = new Map<string, boolean>()
+      for (const r of searched.sessions) {
+        const key = `${r.deviceId ?? ''}\0${r.agentId}`
+        let ok = tierCache.get(key)
+        if (ok === undefined) {
+          ok = r.deviceId ? tierAtLeast(await this.tierOf(r.deviceId, r.agentId), 'read') : true
+          tierCache.set(key, ok)
+        }
+        if (ok) visibleMatches.push(r)
+      }
+      if (visibleMatches.length === 0 && a.topic && a.topic.trim() !== '') {
+        return this.agentDigest(c, {
+          ...(a.session !== undefined ? { session: a.session } : {}),
+          ...(a.agent !== undefined ? { agent: a.agent } : {}),
+          ...(a.device !== undefined ? { device: a.device } : {}),
+          include_project_children: a.include_project_children,
+          include_archived: a.include_archived,
+          ...(a.cwd !== undefined ? { cwd: a.cwd } : {}),
+          ...(a.task !== undefined ? { task: a.task } : {}),
+          topic: a.topic,
+          ...(a.state !== undefined ? { state: a.state } : {}),
+          ...(a.since !== undefined ? { since: a.since } : {}),
+          limit: Math.min(a.limit, 50),
+          ...(a.detail !== undefined ? { detail: a.detail } : {}),
+        })
+      }
+      const reusableContext = formatRelatedExplorationContext(visibleMatches, { includeContinueHint: true })
+      return {
+        search_keywords: searched.keywords,
+        total: searched.totalMatched,
+        has_more: searched.totalMatched > visibleMatches.length,
+        ...(reusableContext ? { reusable_context: reusableContext } : {}),
+        sessions: visibleMatches.map((r) => {
+          const dev = r.deviceId ? devs.get(r.deviceId) : undefined
+          const agDecl = dev?.node_hello?.agents?.find((ag) => ag.id === r.agentId)
+          const delivery = deliveryCapabilitiesOf(agDecl?.capabilities)
+          return {
+            id: r.id,
+            agent_id: r.agentId,
+            device_id: r.deviceId,
+            ...(r.projectId ? { project_id: r.projectId } : {}),
+            ...(r.projectId && projNames.has(r.projectId) ? { project_name: projNames.get(r.projectId) } : {}),
+            title: r.title,
+            cwd: r.cwd,
+            state: r.state,
+            writes: r.writes,
+            queued: r.queuedCount,
+            can_interrupt: delivery.interrupt,
+            delivery_modes: delivery.modes,
+            ask_modes: delivery.askModes,
+            task_id: r.taskId,
+            privacy: r.privacy,
+            started_by: r.startedBy,
+            turn_count: r.turnCount,
+            last_at: r.lastAt,
+            digest_state: r.digestState,
+            last_turn_at: r.lastTurnAt,
+            brief_summary: r.briefSummary,
+            rolling_summary: r.rollingSummary,
+            relevance_score: r.relevanceScore,
+            matched_keywords: r.matchedKeywords,
+            matched_in: r.matchedIn,
+            files_touched: r.filesTouched,
+            key_conclusions: r.keyConclusions,
+            exploration_summary: r.explorationSummary,
+            recommended_action: r.recommendedAction,
+          }
+        }),
+      }
     }
     if (!a.session && !a.topic && !a.detail && a.since === undefined && !a.task && !a.cwd && a.state === undefined && (scope || (a.project && !a.include_project_children))) {
       return this.projectSessionsCall(c, {
         ...(a.project !== undefined ? { project: a.project } : {}),
+        ...(a.device !== undefined ? { device: a.device } : {}),
         ...(a.active !== undefined ? { active: a.active } : {}),
         ...(a.agent !== undefined ? { agent: a.agent } : {}),
         include_archived: a.include_archived,
@@ -3235,6 +3546,7 @@ export class ToolRouter {
       ...(a.device !== undefined ? { device: a.device } : {}),
       ...(a.project !== undefined ? { project: a.project } : {}),
       include_project_children: a.include_project_children,
+      include_archived: a.include_archived,
       ...(a.cwd !== undefined ? { cwd: a.cwd } : {}),
       ...(a.task !== undefined ? { task: a.task } : {}),
       ...(a.topic !== undefined ? { topic: a.topic } : {}),
@@ -3262,7 +3574,7 @@ export class ToolRouter {
   }
 
   private async agentSendEntry(c: Ctx, a: {
-    agent?: string; device?: string; model?: string; effort?: string; session?: string; message?: string
+    agent?: string; device?: string; model?: string; effort?: string; session?: string; new_session_reason?: string; message?: string
     open_only?: boolean; open_mode?: 'new' | 'resume' | 'attach'; engine_ref?: string
     cwd?: string; title?: string; permission?: 'read' | 'write' | 'full'; mode_id?: string
     task?: string; todo_id?: string; no_todo_reason?: string; doc_path?: string; when?: 'after_turn' | 'when_idle'
@@ -3282,6 +3594,7 @@ export class ToolRouter {
         ...(a.mode_id !== undefined ? { mode_id: a.mode_id } : {}),
         ...(inferredMode !== undefined ? { mode: inferredMode } : {}),
         ...(a.session !== undefined && a.session !== 'new' ? { session: a.session } : {}),
+        ...(a.new_session_reason !== undefined ? { new_session_reason: a.new_session_reason } : {}),
         ...(a.task !== undefined ? { task: a.task } : {}),
         ...(a.message !== undefined ? { message: a.message } : {}),
         ...(a.when !== undefined ? { when: a.when } : {}),
@@ -3323,6 +3636,7 @@ export class ToolRouter {
       ...(a.model !== undefined ? { model: a.model } : {}),
       ...(a.effort !== undefined ? { effort: a.effort } : {}),
       ...(a.session !== undefined ? { session: a.session } : {}),
+      ...(a.new_session_reason !== undefined ? { new_session_reason: a.new_session_reason } : {}),
       message: a.message,
       ...(a.cwd !== undefined ? { cwd: a.cwd } : {}),
       ...(a.title !== undefined ? { title: a.title } : {}),
@@ -3522,11 +3836,12 @@ export class ToolRouter {
     id?: string; status?: 'pending' | 'fired' | 'cancelled'; limit: number
   }): Promise<Record<string, unknown>> {
     const scope = await this.requireProjectScope(c.principal)
+    const customBotId = !scope ? this.customSubordinateBotIdOf(c.principal) : undefined
     if (a.action === 'list') {
       if (!this.hub.reminders) return { reminders: [] }
       const rs = await this.hub.reminders.list({
         ...(a.status ? { status: a.status } : {}),
-        ...(scope ? { agentId: scope.botAgentId } : {}),
+        ...(scope ? { agentId: scope.botAgentId } : customBotId ? { agentId: customBotId } : {}),
         limit: a.limit,
       })
       return {
@@ -3550,6 +3865,19 @@ export class ToolRouter {
       const dueAt = a.at && a.at.trim() !== '' ? Date.parse(a.at) : now + Number(a.in_minutes ?? 0) * 60_000
       if (!Number.isFinite(dueAt)) throw new ProtocolError('E_VALIDATION', 'at must be an ISO 8601 date-time')
       if (dueAt < now - 60_000) throw new ProtocolError('E_VALIDATION', 'the reminder time is in the past')
+      let customBotSessionId: string | undefined
+      let customBotDeviceId: string | undefined
+      if (customBotId) {
+        const regBot = this.hub.botRegistry ? await this.hub.botRegistry.getBot(customBotId).catch(() => undefined) : undefined
+        customBotDeviceId = regBot?.hostDeviceId ?? undefined
+        customBotSessionId = regBot?.primarySessionId ?? undefined
+        if (!customBotSessionId) {
+          customBotSessionId = (await this.hub.db.query<{ id: string }>(
+            `SELECT id FROM sessions WHERE ${sessionMatchesBotSql('$1', '')} AND kind='normal' AND worker=false AND state<>'archived' ORDER BY last_at DESC LIMIT 1`,
+            [customBotId],
+          )).rows[0]?.id
+        }
+      }
       const r = await this.hub.reminders.create({
         title: a.title,
         body: a.body ?? '',
@@ -3560,9 +3888,15 @@ export class ToolRouter {
               ...(scope.botSessionId ? { sessionId: scope.botSessionId } : {}),
               deviceId: scope.deviceId,
             }
-          : {
-              sessionId: typeof c.principal === 'object' && 'sessionId' in c.principal ? String((c.principal as { sessionId?: unknown }).sessionId ?? '') : undefined,
-            }),
+          : customBotId
+            ? {
+                agentId: customBotId,
+                ...(customBotSessionId ? { sessionId: customBotSessionId } : {}),
+                ...(customBotDeviceId ? { deviceId: customBotDeviceId } : {}),
+              }
+            : {
+                sessionId: typeof c.principal === 'object' && 'sessionId' in c.principal ? String((c.principal as { sessionId?: unknown }).sessionId ?? '') : undefined,
+              }),
       })
       return {
         ok: true,
@@ -3576,12 +3910,13 @@ export class ToolRouter {
       }
     }
     if (!a.id) throw new ProtocolError('E_VALIDATION', 'id is required for reminder action="cancel"')
-    if (scope) {
+    if (scope || customBotId) {
       const existing = await this.hub.reminders.get(a.id)
       if (!existing) throw new ProtocolError('E_NOT_FOUND', 'reminder not found')
-      if (existing.agentId !== scope.botAgentId) {
-        throw new ProtocolError('E_FORBIDDEN', 'project bot may only cancel its own reminders', {
-          projectId: scope.projectId,
+      const expectedOwner = scope ? scope.botAgentId : customBotId
+      if (existing.agentId !== expectedOwner) {
+        throw new ProtocolError('E_FORBIDDEN', scope ? 'project bot may only cancel its own reminders' : 'subordinate bot may only cancel its own reminders', {
+          ...(scope ? { projectId: scope.projectId } : customBotId ? { callerBotId: customBotId } : {}),
           reminderId: a.id,
         })
       }
@@ -4437,7 +4772,7 @@ export class ToolRouter {
     })
   }
 
-  private async agentSend(c: Ctx, a: { agent?: string; device?: string; model?: string; effort?: string; session?: string; message: string; cwd?: string; title?: string; writes?: boolean; permission?: 'read' | 'write' | 'full'; mode_id?: string; task?: string; no_todo_reason?: string; when?: 'after_turn' | 'when_idle'; reuse_sessions?: string[]; auto_reuse_context?: boolean; reply_to?: 'chief' | 'bot' | 'user'; from_session?: string; attachments?: OutboundAttachmentInput[]; bypass_project_bot_reason?: string; request_id: string }): Promise<Record<string, unknown>> {
+  private async agentSend(c: Ctx, a: { agent?: string; device?: string; model?: string; effort?: string; session?: string; new_session_reason?: string; message: string; cwd?: string; title?: string; writes?: boolean; permission?: 'read' | 'write' | 'full'; mode_id?: string; task?: string; no_todo_reason?: string; when?: 'after_turn' | 'when_idle'; reuse_sessions?: string[]; auto_reuse_context?: boolean; reply_to?: 'chief' | 'bot' | 'user'; from_session?: string; attachments?: OutboundAttachmentInput[]; bypass_project_bot_reason?: string; request_id: string }): Promise<Record<string, unknown>> {
     // `permission` is the explicit tier; when neither `permission` nor `writes` is passed, new sessions inherit project / global ('full') defaults.
     // `agent_send` is strictly queue-only (after_turn | when_idle) and NEVER interrupts an active turn.
     const effectiveWhen: 'after_turn' | 'when_idle' = a.when === 'when_idle' ? 'when_idle' : 'after_turn'
@@ -4465,13 +4800,13 @@ export class ToolRouter {
       let fromSession = a.from_session ?? (scope ? (scope.botSessionId ?? undefined) : undefined)
       if (!fromSession && customBotId && replyTo === 'bot') {
         const own = (await this.hub.db.query<{ id: string }>(
-          `SELECT id FROM sessions WHERE agent_id=$1 AND state<>'archived' AND privacy='normal' AND worker=false ORDER BY last_at DESC LIMIT 1`,
+          `SELECT id FROM sessions WHERE ${sessionMatchesBotSql('$1', '')} AND state<>'archived' AND privacy='normal' AND worker=false ORDER BY last_at DESC LIMIT 1`,
           [customBotId],
         )).rows[0]
         if (own) fromSession = own.id
       }
       if (!fromSession && !scope && replyTo === 'chief') {
-        const chiefs = (await this.hub.db.query<{id:string}>(`SELECT s.id FROM sessions s JOIN devices d ON d.id=s.device_id WHERE s.state<>'archived' AND s.privacy='normal' AND EXISTS (SELECT 1 FROM jsonb_array_elements(d.node_hello->'agents') ag WHERE ag->>'id'=s.agent_id AND ag->>'kind'='super') ORDER BY s.last_at DESC LIMIT 2`)).rows
+        const chiefs = (await this.hub.db.query<{id:string}>(`SELECT s.id FROM sessions s LEFT JOIN devices d ON d.id=s.device_id WHERE s.state<>'archived' AND s.privacy='normal' AND s.kind='normal' AND s.worker=false AND ${sessionIsChiefSql('s', 'd')} ORDER BY s.last_at DESC LIMIT 2`)).rows
         if (chiefs.length === 1) fromSession = chiefs[0]!.id
       }
       if (fromSession) {
@@ -4486,7 +4821,7 @@ export class ToolRouter {
             projectId: scope.projectId,
           })
         }
-        if (customBotId && origin.agent_id !== customBotId) {
+        if (customBotId && effectiveSessionBotId(origin) !== customBotId) {
           throw new ProtocolError('E_FORBIDDEN', 'from_session must belong to the calling bot', {
             fromSession,
             callerBotId: customBotId,
@@ -4575,15 +4910,16 @@ export class ToolRouter {
         allowInherit: true,
       })
       let savedRouteDecision: SessionRouteDecision | undefined
+      const resolvedProjectId = scope?.projectId ?? (targetCwd && dev ? await this.resolveProjectIdByCwd(dev.id, targetCwd) : undefined)
       if (!sess && a.session !== 'new' && dev) {
         const protectUser = isCollabFlagEnabled('protectUserSessions')
         const userGuard = protectUser ? ` AND started_by <> 'you'` : ''
-        const projClause = scope ? ' AND project_id=$4' : ''
+        const projClause = resolvedProjectId ? ' AND project_id=$4' : ''
         const useSmartRouter = isCollabFlagEnabled('smartSessionRouter')
         let routeDecision: SessionRouteDecision | undefined
         if (useSmartRouter) {
           routeDecision = await routeExecutionSession(this.hub.db, {
-            ...(scope ? { projectId: scope.projectId } : {}),
+            ...(resolvedProjectId ? { projectId: resolvedProjectId } : {}),
             ...(a.task ? { taskId: a.task } : {}),
             userInitiated: callerIsUserInitiated,
             agentId,
@@ -4600,7 +4936,7 @@ export class ToolRouter {
           ? (routeDecision.action === 'attach_warm' && routeDecision.rule === 'same_ticket_warm' && routeDecision.sessionId
               ? { id: routeDecision.sessionId }
               : undefined)
-          : (a.task ? (await this.hub.db.query<{ id: string }>(`SELECT id FROM sessions WHERE task_id=$1 AND device_id=$2 AND agent_id=$3${projClause}${userGuard} AND state <> 'archived' AND kind='normal' AND privacy='normal' AND worker=false ORDER BY last_at DESC LIMIT 1`, scope ? [a.task, dev.id, agentId, scope.projectId] : [a.task, dev.id, agentId])).rows[0] : undefined)
+          : (a.task ? (await this.hub.db.query<{ id: string }>(`SELECT id FROM sessions WHERE task_id=$1 AND device_id=$2 AND agent_id=$3${projClause}${userGuard} AND state <> 'archived' AND kind='normal' AND privacy='normal' AND worker=false AND bot_id IS NULL AND ${sessionNotChiefSql('')} ORDER BY last_at DESC LIMIT 1`, resolvedProjectId ? [a.task, dev.id, agentId, resolvedProjectId] : [a.task, dev.id, agentId])).rows[0] : undefined)
         const byRouterWarmCandidate = routeDecision !== undefined && !byTask && routeDecision.action === 'attach_warm' && routeDecision.sessionId
           ? { id: routeDecision.sessionId }
           : undefined
@@ -4614,7 +4950,7 @@ export class ToolRouter {
           ? byRouterWarmCandidate
           : undefined
         const byCwd = routeDecision === undefined && !byTask && !byRouterWarm && targetCwd && a.writes !== true
-          ? (await this.hub.db.query<{ id: string }>(`SELECT id FROM sessions WHERE cwd=$1 AND device_id=$2 AND agent_id=$3${projClause}${userGuard} AND state='idle' AND kind='normal' AND privacy='normal' AND worker=false ORDER BY last_at DESC LIMIT 1`, scope ? [targetCwd, dev.id, agentId, scope.projectId] : [targetCwd, dev.id, agentId])).rows[0]
+          ? (await this.hub.db.query<{ id: string }>(`SELECT id FROM sessions WHERE cwd=$1 AND device_id=$2 AND agent_id=$3${projClause}${userGuard} AND state='idle' AND kind='normal' AND privacy='normal' AND worker=false AND bot_id IS NULL AND ${sessionNotChiefSql('')} ORDER BY last_at DESC LIMIT 1`, resolvedProjectId ? [targetCwd, dev.id, agentId, resolvedProjectId] : [targetCwd, dev.id, agentId])).rows[0]
           : undefined
         const hit = byTask ?? byRouterWarm ?? byCwd
         let leaseBlockedSession: SessionRow | undefined
@@ -4634,18 +4970,18 @@ export class ToolRouter {
           } else if (leaseBlocked) {
             leaseBlockedSession = reused
           } else {
-            // An explicit tier/mode (or project default tier when reusing by cwd) must not silently downgrade a session.
-            const reusedTier = reused.permission_mode ?? (reused.writes ? 'write' : 'read')
-            const tierMatches =
-              a.permission !== undefined
-                ? reusedTier === a.permission
-                : rawWrites === false
-                  ? reusedTier === 'read'
-                  : rawWrites === true
-                    ? reusedTier !== 'read' && (byTask !== undefined || scope?.defaultPermission === undefined || reusedTier === scope.defaultPermission)
-                    : byTask !== undefined || scope?.defaultPermission === undefined || reusedTier === scope.defaultPermission
-            const modeFilter = a.mode_id ?? (byTask ? undefined : desiredModeIdForNew)
-            if (tierMatches && (modeFilter === undefined || reused.mode_id === modeFilter)) {
+            // Compatible permission tier (e.g. write/full can satisfy read, legacy permission_mode=NULL + writes=true => full)
+            // and default mode_id=null stays reusable unless caller explicitly requested a specific mode_id.
+            const reusedTier = reused.permission_mode ?? (reused.writes ? 'full' : 'read')
+            const desiredTierForReuse = a.permission ?? (rawWrites === false ? 'read' : (byTask ? undefined : scope?.defaultPermission))
+            const tierMatches = desiredTierForReuse === undefined
+              ? true
+              : isPermissionCompatible(reusedTier, desiredTierForReuse)
+            const explicitModeFilter = a.mode_id
+            const modeMatches = explicitModeFilter !== undefined
+              ? reused.mode_id === explicitModeFilter
+              : (byTask !== undefined || desiredModeIdForNew === undefined || reused.mode_id === null || reused.mode_id === desiredModeIdForNew)
+            if (tierMatches && modeMatches) {
               sess = reused
             }
           }
@@ -4782,6 +5118,24 @@ export class ToolRouter {
           )
         }
       }
+      // 4c) Explicit session="new" soft guardrail (after human-stop & managed-project checks):
+      //     - Hard-block same-task / unbound high-overlap idle warm session unless `new_session_reason` is given.
+      //     - Warn + force-merge overlapping historical sessions into the handoff context packet for cross-task / override opens.
+      let newSessionGuard: Awaited<ReturnType<ToolRouter['checkNewSessionReuseGuard']>> | undefined
+      if (!sess && a.session === 'new' && dev) {
+        newSessionGuard = await this.checkNewSessionReuseGuard({
+          scope,
+          projectId: resolvedProjectId ?? managedProj?.id ?? null,
+          deviceId: dev.id,
+          agentId,
+          cwd: targetCwd ?? null,
+          taskId: a.task ?? null,
+          query: [a.title, a.message].filter(Boolean).join(' '),
+          newSessionReason: a.new_session_reason ?? null,
+          callerIsUserInitiated,
+          excludeSessionIds: scope?.botSessionId ? [scope.botSessionId] : [],
+        })
+      }
       // 5) loop & circuit-breaker protection
       if (sess && fromSession) await this.loopCheck(sess.id, fromSession)
       const dispatchDepth = await this.computeNextDispatchDepth(fromSession, scope)
@@ -4904,60 +5258,91 @@ export class ToolRouter {
         let outboundText = a.message
         let reusedContextSessions: RelatedProjectSession[] = []
         let handoffPacketAttached = false
-        if (created && isCollabFlagEnabled('smartSessionRouter') && (savedRouteDecision?.handoffSourceSessionIds?.length || finalTaskId || (a.reuse_sessions && a.reuse_sessions.length > 0))) {
-          try {
-            const handoffSources = a.reuse_sessions && a.reuse_sessions.length > 0
-              ? a.reuse_sessions
-              : (savedRouteDecision?.handoffSourceSessionIds ?? [])
-            const packet = await buildContextTransferPacket(this.hub.db, {
-              ...(finalTaskId ? { taskId: finalTaskId } : {}),
-              ...(finalProjectId ? { projectId: finalProjectId } : {}),
-              ...(fromSession ? { originSessionId: fromSession } : {}),
-              ...(handoffSources.length > 0 ? { sourceSessionIds: handoffSources } : {}),
-              ...(targetCwd ? { cwd: targetCwd } : {}),
-              ...(a.title ? { title: a.title } : {}),
-              goal: a.message.slice(0, 600),
-            })
-            if (packet.rendered.trim() !== '' && (packet.humanQuotes.length > 0 || packet.verifiedFindings.length > 0 || packet.codeAnchors.filesEdited.length > 0 || packet.codeAnchors.filesReadHot.length > 0 || packet.artifactPaths.length > 0)) {
-              outboundText = `${a.message}\n\n${packet.rendered}`
-              handoffPacketAttached = true
-            }
-          } catch {
-            // Fail-open: context handoff enrichment never blocks execution dispatch.
-          }
-        }
-        if (created && outboundText === a.message && scope && ((a.reuse_sessions && a.reuse_sessions.length > 0) || a.auto_reuse_context !== false)) {
-          try {
-            const explicitReuse = a.reuse_sessions && a.reuse_sessions.length > 0
-            const found = await searchProjectRelatedSessions(this.hub.db, {
-              projectId: scope.projectId,
-              ...(explicitReuse
-                ? { sessionIds: a.reuse_sessions }
-                : { query: [a.title, a.message].filter(Boolean).join(' ') }),
-              preferredAgent: agentId,
-              includeArchived: true,
-              excludeSessionIds: [sess.id, ...(scope.botSessionId ? [scope.botSessionId] : [])],
-              limit: 3,
-              minScore: explicitReuse ? 0 : 4,
-            })
-            const visibleMatches: RelatedProjectSession[] = []
-            for (const m of found.sessions) {
-              const effTier = await this.effectiveTier(scope.deviceId, m.agentId, scope.autonomyMode)
-              if (tierAtLeast(effTier, 'read')) visibleMatches.push(m)
-            }
-            if (visibleMatches.length > 0) {
-              reusedContextSessions = visibleMatches
-              const shouldAttach = explicitReuse || !messageAlreadyHasExplorationContext(a.message, visibleMatches.map((m) => m.id))
-              if (shouldAttach) {
-                const block = formatRelatedExplorationContext(visibleMatches, {
-                  heading: '【项目历史相关探索摘要（复用已有摸排，请直接在此基础上推进，避免从头探索）】',
-                  maxChars: 1_500,
-                })
-                if (block) outboundText = `${a.message}\n\n${block}`
+        if (created) {
+          const explicitReuse = Boolean(a.reuse_sessions && a.reuse_sessions.length > 0)
+          const searchProjectId = finalProjectId ?? resolvedProjectId ?? undefined
+          const forceGuardIds = newSessionGuard?.forceHandoffIds ?? []
+          const shouldSearchRelated = explicitReuse || forceGuardIds.length > 0 || a.auto_reuse_context !== false
+          if (shouldSearchRelated && (explicitReuse || searchProjectId || targetCwd || forceGuardIds.length > 0)) {
+            try {
+              const found = await searchProjectRelatedSessions(this.hub.db, {
+                ...(searchProjectId ? { projectId: searchProjectId } : (targetCwd ? { deviceId: deviceId ?? undefined, cwd: targetCwd } : {})),
+                ...(explicitReuse
+                  ? { sessionIds: a.reuse_sessions }
+                  : { query: [a.title, a.message].filter(Boolean).join(' ') }),
+                preferredAgent: agentId,
+                includeArchived: true,
+                excludeSessionIds: [sess.id, ...(scope?.botSessionId ? [scope.botSessionId] : [])],
+                limit: 3,
+                minScore: explicitReuse ? 0 : 4,
+              })
+              const visibleMatches: RelatedProjectSession[] = []
+              for (const m of found.sessions) {
+                const effTier = scope
+                  ? await this.effectiveTier(scope.deviceId, m.agentId, scope.autonomyMode)
+                  : (m.deviceId ? await this.tierOf(m.deviceId, m.agentId) : 'act')
+                if (tierAtLeast(effTier, 'read')) visibleMatches.push(m)
               }
+              if (newSessionGuard?.candidates.length) {
+                const seenIds = new Set(visibleMatches.map((m) => m.id))
+                for (const cMatch of newSessionGuard.candidates) {
+                  if (cMatch.id !== sess.id && !seenIds.has(cMatch.id)) {
+                    visibleMatches.push(cMatch)
+                    seenIds.add(cMatch.id)
+                  }
+                }
+              }
+              reusedContextSessions = visibleMatches.slice(0, 3)
+            } catch {
+              // Fail-open: historical exploration enrichment must never block execution dispatch.
             }
-          } catch {
-            // Fail-open: historical exploration enrichment must never block execution dispatch.
+          }
+          const alreadyCurated = !explicitReuse
+            && reusedContextSessions.length > 0
+            && messageAlreadyHasExplorationContext(a.message, reusedContextSessions.map((m) => m.id))
+          const mergedHandoffSources: string[] = []
+          const addSource = (id: string): void => {
+            if (id && id !== sess!.id && !mergedHandoffSources.includes(id)) mergedHandoffSources.push(id)
+          }
+          for (const id of a.reuse_sessions ?? []) addSource(id)
+          for (const id of savedRouteDecision?.handoffSourceSessionIds ?? []) addSource(id)
+          if (!alreadyCurated) {
+            for (const id of forceGuardIds) addSource(id)
+            for (const m of reusedContextSessions) addSource(m.id)
+          }
+
+          let packetHasExploration = false
+          const shouldBuildPacket = isCollabFlagEnabled('smartSessionRouter') && (
+            Boolean(finalTaskId)
+            || Boolean(savedRouteDecision?.handoffSourceSessionIds?.length)
+            || explicitReuse
+          )
+          if (shouldBuildPacket) {
+            try {
+              const packet = await buildContextTransferPacket(this.hub.db, {
+                ...(finalTaskId ? { taskId: finalTaskId } : {}),
+                ...(finalProjectId ? { projectId: finalProjectId } : {}),
+                ...(fromSession ? { originSessionId: fromSession } : {}),
+                ...(mergedHandoffSources.length > 0 ? { sourceSessionIds: mergedHandoffSources } : {}),
+                ...(targetCwd ? { cwd: targetCwd } : {}),
+                ...(a.title ? { title: a.title } : {}),
+                goal: a.message.slice(0, 600),
+              })
+              if (packet.rendered.trim() !== '' && (packet.humanQuotes.length > 0 || packet.verifiedFindings.length > 0 || packet.codeAnchors.filesEdited.length > 0 || packet.codeAnchors.filesReadHot.length > 0 || packet.artifactPaths.length > 0)) {
+                outboundText = `${a.message}\n\n${packet.rendered}`
+                handoffPacketAttached = true
+                packetHasExploration = packet.verifiedFindings.length > 0 || packet.codeAnchors.filesEdited.length > 0 || packet.codeAnchors.filesReadHot.length > 0
+              }
+            } catch {
+              // Fail-open: context handoff enrichment never blocks execution dispatch.
+            }
+          }
+          if (reusedContextSessions.length > 0 && !alreadyCurated && (!handoffPacketAttached || !packetHasExploration)) {
+            const block = formatRelatedExplorationContext(reusedContextSessions, {
+              heading: '【项目历史相关探索摘要（复用已有摸排，请直接在此基础上推进，避免从头探索）】',
+              maxChars: handoffPacketAttached ? 1_000 : 1_500,
+            })
+            if (block) outboundText = `${outboundText}\n\n${block}`
           }
         }
         const res = await this.hub.deliver(sess.id, {
@@ -5039,6 +5424,21 @@ export class ToolRouter {
             } : {}),
           } : {}),
           ...(suggestedContinue.length > 0 ? { suggested_continue_sessions: suggestedContinue } : {}),
+          ...(newSessionGuard?.warning ? {
+            reuse_warning: newSessionGuard.warning,
+            ...(newSessionGuard.candidates.length > 0 ? {
+              reusable_candidates: newSessionGuard.candidates.map((m) => ({
+                id: m.id,
+                title: m.title,
+                agent_id: m.agentId,
+                state: m.state,
+                task_id: m.taskId,
+                recommended_action: m.recommendedAction,
+                relevance_score: m.relevanceScore,
+                files_touched: m.filesTouched.slice(0, 6),
+              })),
+            } : {}),
+          } : {}),
           ...(resolvedAttachments.length > 0 ? {
             attachments: resolvedAttachments.map((x) => ({
               id: x.id,
@@ -5760,6 +6160,26 @@ export class ToolRouter {
     }
     const candidateBotId = this.customSubordinateBotIdOf(c.principal)
     if (candidateBotId && candidateBotId !== 'chief' && candidateBotId !== this.d.cfg.AA_MONITOR_AGENT_ID && candidateBotId !== this.d.cfg.AA_REPORTER_AGENT_ID) {
+      const regBot = this.hub.botRegistry
+        ? await this.hub.botRegistry.getBot(candidateBotId).catch(() => undefined)
+        : undefined
+      if (regBot && regBot.status !== 'deleted') {
+        let sRow: { id: string; title: string | null } | undefined
+        if (regBot.primarySessionId) {
+          sRow = (await this.hub.db.query<{ id: string; title: string | null }>(
+            `SELECT id, title FROM sessions WHERE id=$1 AND state<>'archived' LIMIT 1`,
+            [regBot.primarySessionId],
+          )).rows[0]
+        }
+        if (!sRow) {
+          sRow = (await this.hub.db.query<{ id: string; title: string | null }>(
+            `SELECT id, title FROM sessions WHERE ${sessionMatchesBotSql('$1', '')} AND kind='normal' AND worker=false AND state<>'archived' ORDER BY last_at DESC LIMIT 1`,
+            [candidateBotId],
+          )).rows[0]
+        }
+        const name = (sRow?.title?.trim() || regBot.name?.trim() || candidateBotId).slice(0, 200)
+        return { ownerAgentId: candidateBotId, ownerSessionId: sRow?.id ?? null, ownerName: name }
+      }
       const devRows = (await this.hub.db.query<{ node_hello: { agents?: Array<{ id: string; name?: string; kind?: string }> } | null }>(
         `SELECT node_hello FROM devices WHERE revoked_at IS NULL`,
       )).rows
@@ -5770,17 +6190,31 @@ export class ToolRouter {
       }
       if (matchedDecl) {
         const sRow = (await this.hub.db.query<{ id: string; title: string | null }>(
-          `SELECT id, title FROM sessions WHERE agent_id=$1 AND kind='normal' AND worker=false AND state<>'archived' ORDER BY last_at DESC LIMIT 1`,
+          `SELECT id, title FROM sessions WHERE ${sessionMatchesBotSql('$1', '')} AND kind='normal' AND worker=false AND state<>'archived' ORDER BY last_at DESC LIMIT 1`,
           [candidateBotId],
         )).rows[0]
         const name = (sRow?.title?.trim() || matchedDecl.name?.trim() || candidateBotId).slice(0, 200)
         return { ownerAgentId: candidateBotId, ownerSessionId: sRow?.id ?? null, ownerName: name }
       }
     }
-    const chiefSess = (await this.hub.db.query<{ id: string }>(
-      `SELECT id FROM sessions WHERE agent_id='chief' AND kind='normal' AND worker=false AND state<>'archived' ORDER BY last_at DESC LIMIT 1`,
-    )).rows[0]
-    return { ownerAgentId: null, ownerSessionId: chiefSess?.id ?? null, ownerName: 'Anywhere' }
+    const chiefBot = this.hub.botRegistry
+      ? await this.hub.botRegistry.getBot('chief').catch(() => undefined)
+      : undefined
+    let chiefSessId: string | null = null
+    if (chiefBot?.primarySessionId) {
+      const sRow = (await this.hub.db.query<{ id: string }>(
+        `SELECT id FROM sessions WHERE id=$1 AND state<>'archived' LIMIT 1`,
+        [chiefBot.primarySessionId],
+      )).rows[0]
+      if (sRow) chiefSessId = sRow.id
+    }
+    if (!chiefSessId) {
+      const chiefSess = (await this.hub.db.query<{ id: string }>(
+        `SELECT s.id FROM sessions s LEFT JOIN devices d ON d.id=s.device_id WHERE ${sessionIsChiefSql('s', 'd')} AND s.kind='normal' AND s.worker=false AND s.state<>'archived' ORDER BY s.last_at DESC LIMIT 1`,
+      )).rows[0]
+      chiefSessId = chiefSess?.id ?? null
+    }
+    return { ownerAgentId: null, ownerSessionId: chiefSessId, ownerName: 'Anywhere' }
   }
 
   private async resolveReviewTodos(
@@ -7856,6 +8290,7 @@ export class ToolRouter {
     mode_id?: string
     mode?: 'new' | 'resume' | 'attach'
     session?: string
+    new_session_reason?: string
     task?: string
     message?: string
     when?: 'after_turn' | 'when_idle'
@@ -7883,14 +8318,14 @@ export class ToolRouter {
       let earlyFromSession: string | undefined = a.from_session ?? (scope?.botSessionId ?? undefined)
       if (!earlyFromSession && earlyCustomBotId && (a.reply_to ?? 'bot') === 'bot') {
         earlyFromSession = (await this.hub.db.query<{ id: string }>(
-          `SELECT id FROM sessions WHERE agent_id=$1 AND state<>'archived' AND privacy='normal' AND worker=false ORDER BY last_at DESC LIMIT 1`,
+          `SELECT id FROM sessions WHERE ${sessionMatchesBotSql('$1', '')} AND state<>'archived' AND privacy='normal' AND worker=false ORDER BY last_at DESC LIMIT 1`,
           [earlyCustomBotId],
         )).rows[0]?.id
       } else if (!earlyFromSession && !scope && !earlyCustomBotId && (a.reply_to ?? 'chief') === 'chief') {
         const chiefs = (await this.hub.db.query<{ id: string }>(
-          `SELECT s.id FROM sessions s JOIN devices d ON d.id=s.device_id
-            WHERE s.state<>'archived' AND s.privacy='normal'
-              AND EXISTS (SELECT 1 FROM jsonb_array_elements(d.node_hello->'agents') ag WHERE ag->>'id'=s.agent_id AND ag->>'kind'='super')
+          `SELECT s.id FROM sessions s LEFT JOIN devices d ON d.id=s.device_id
+            WHERE s.state<>'archived' AND s.privacy='normal' AND s.kind='normal' AND s.worker=false
+              AND ${sessionIsChiefSql('s', 'd')}
             ORDER BY s.last_at DESC LIMIT 2`,
         )).rows
         if (chiefs.length === 1) earlyFromSession = chiefs[0]!.id
@@ -7951,8 +8386,10 @@ export class ToolRouter {
             `SELECT id, state, started_by, writes, human_lease_until FROM sessions
               WHERE (id = ANY($1::text[]) OR task_id = $2)
                 AND kind = 'normal' AND worker = false AND state <> 'archived'
+                AND bot_id IS NULL AND ${sessionNotChiefSql('')}
+                AND ($3::text IS NULL OR id <> $3)
               ORDER BY last_at DESC LIMIT 1`,
-            [existingTask.sessionIds, existingTask.id],
+            [existingTask.sessionIds, existingTask.id, scope?.botSessionId ?? null],
           )).rows[0]
           if (liveTaskSess && mode !== 'attach') {
             const inFlight = await hasInFlightDispatchFor(liveTaskSess.id, existingTask.id)
@@ -8288,16 +8725,16 @@ export class ToolRouter {
       let fromSession: string | undefined = a.from_session ?? (scope?.botSessionId ?? undefined)
       if (!fromSession && customBotId && replyTo === 'bot') {
         const own = (await this.hub.db.query<{ id: string }>(
-          `SELECT id FROM sessions WHERE agent_id=$1 AND state<>'archived' AND privacy='normal' AND worker=false ORDER BY last_at DESC LIMIT 1`,
+          `SELECT id FROM sessions WHERE ${sessionMatchesBotSql('$1', '')} AND state<>'archived' AND privacy='normal' AND worker=false ORDER BY last_at DESC LIMIT 1`,
           [customBotId],
         )).rows[0]
         if (own) fromSession = own.id
       }
       if (!fromSession && !scope && replyTo === 'chief') {
         const chiefs = (await this.hub.db.query<{ id: string }>(
-          `SELECT s.id FROM sessions s JOIN devices d ON d.id=s.device_id
-            WHERE s.state<>'archived' AND s.privacy='normal'
-              AND EXISTS (SELECT 1 FROM jsonb_array_elements(d.node_hello->'agents') ag WHERE ag->>'id'=s.agent_id AND ag->>'kind'='super')
+          `SELECT s.id FROM sessions s LEFT JOIN devices d ON d.id=s.device_id
+            WHERE s.state<>'archived' AND s.privacy='normal' AND s.kind='normal' AND s.worker=false
+              AND ${sessionIsChiefSql('s', 'd')}
             ORDER BY s.last_at DESC LIMIT 2`,
         )).rows
         if (chiefs.length === 1) fromSession = chiefs[0]!.id
@@ -8314,7 +8751,7 @@ export class ToolRouter {
             projectId: scope.projectId,
           })
         }
-        if (customBotId && origin.agent_id !== customBotId) {
+        if (customBotId && effectiveSessionBotId(origin) !== customBotId) {
           throw new ProtocolError('E_FORBIDDEN', 'from_session must belong to the calling bot', {
             fromSession,
             callerBotId: customBotId,
@@ -8397,6 +8834,24 @@ export class ToolRouter {
         ...(todo.links?.length ? [`- 关联文档：${todo.links.map((l) => `[[${l}]]`).join(' ')}`] : []),
       ]
       const promptText = a.message?.trim() ? a.message : defaultPromptParts.join('\n')
+      let newSessionGuard: Awaited<ReturnType<ToolRouter['checkNewSessionReuseGuard']>> | undefined
+      if (mode === 'new' && a.mode === 'new') {
+        newSessionGuard = await this.checkNewSessionReuseGuard({
+          scope,
+          projectId: proj?.id ?? scope?.projectId ?? (lockedCwd ? await this.resolveProjectIdByCwd(dev.id, lockedCwd) : null) ?? null,
+          deviceId: dev.id,
+          agentId,
+          cwd: lockedCwd ?? null,
+          taskId: reusableTask?.id ?? null,
+          todoId: todo.id,
+          todoActiveSessionId: todo.activeSessionId ?? null,
+          taskSessionIds: reusableTask?.sessionIds,
+          query: [a.title ?? todo.text, promptText].filter(Boolean).join(' '),
+          newSessionReason: a.new_session_reason ?? null,
+          callerIsUserInitiated,
+          excludeSessionIds: scope?.botSessionId ? [scope.botSessionId] : [],
+        })
+      }
       const resolvedAttachments = await this.resolveOutboundAttachments(a.attachments, {
         actor: c.actor,
         callerHostDeviceId: await this.resolveCallerHostDeviceId(c, scope, fromSession),
@@ -8499,66 +8954,88 @@ export class ToolRouter {
           [c.actor, receiptRequestId, sessionId, inputId, fromSession ?? null, replyTo, proj?.id ?? scope?.projectId ?? null, dispatchDepth, agentId, dev.id, task.id, intent, this.now()],
         )
 
-        const ctxProjectId = scope?.projectId ?? proj?.id
-        const ctxDeviceId = scope?.deviceId ?? proj?.device_id
+        const ctxProjectId = scope?.projectId ?? proj?.id ?? (lockedCwd ? await this.resolveProjectIdByCwd(dev.id, lockedCwd) : undefined)
+        const ctxDeviceId = scope?.deviceId ?? proj?.device_id ?? dev.id
         const explicitReuse = Boolean(a.reuse_sessions && a.reuse_sessions.length > 0)
+        const forceGuardIds = newSessionGuard?.forceHandoffIds ?? []
         let handoffPacketAttached = false
-        if (mode === 'new' && openedFreshSessionId && isCollabFlagEnabled('smartSessionRouter')) {
-          try {
-            const handoffSources = explicitReuse
-              ? a.reuse_sessions
-              : (todoRouteDecision?.handoffSourceSessionIds ?? [])
-            const packet = await buildContextTransferPacket(this.hub.db, {
-              taskId: task.id,
-              ...(ctxProjectId ? { projectId: ctxProjectId } : {}),
-              ...(fromSession ? { originSessionId: fromSession } : {}),
-              ...(handoffSources && handoffSources.length > 0 ? { sourceSessionIds: handoffSources } : {}),
-              ...(lockedCwd ? { cwd: lockedCwd } : {}),
-              title: todo.text,
-              goal: todo.notes ?? todo.text,
-              doneWhen: todo.acceptance ?? [],
-            })
-            if (packet.rendered.trim() !== '' && (packet.humanQuotes.length > 0 || packet.verifiedFindings.length > 0 || packet.codeAnchors.filesEdited.length > 0 || packet.codeAnchors.filesReadHot.length > 0 || packet.artifactPaths.length > 0)) {
-              outboundText = `${promptText}\n\n${packet.rendered}`
-              handoffPacketAttached = true
-            }
-          } catch {
-            // Fail-open
-          }
-        }
-        if (mode === 'new' && openedFreshSessionId && outboundText === promptText && ctxProjectId && (explicitReuse || (scope && a.auto_reuse_context !== false))) {
-          try {
-            const found = await searchProjectRelatedSessions(this.hub.db, {
-              projectId: ctxProjectId,
-              ...(explicitReuse
-                ? { sessionIds: a.reuse_sessions }
-                : { query: [a.title ?? todo.text, promptText].filter(Boolean).join(' ') }),
-              preferredAgent: agentId,
-              includeArchived: true,
-              excludeSessionIds: [sessionId, ...(scope?.botSessionId ? [scope.botSessionId] : [])],
-              limit: 3,
-              minScore: explicitReuse ? 0 : 4,
-            })
-            const visibleMatches: RelatedProjectSession[] = []
-            for (const m of found.sessions) {
-              const effTier = scope
-                ? await this.effectiveTier(scope.deviceId, m.agentId, scope.autonomyMode)
-                : (ctxDeviceId ? await this.tierOf(ctxDeviceId, m.agentId) : 'act')
-              if (tierAtLeast(effTier, 'read')) visibleMatches.push(m)
-            }
-            if (visibleMatches.length > 0) {
-              reusedContextSessions = visibleMatches
-              const shouldAttach = explicitReuse || !messageAlreadyHasExplorationContext(promptText, visibleMatches.map((m) => m.id))
-              if (shouldAttach) {
-                const block = formatRelatedExplorationContext(visibleMatches, {
-                  heading: '【项目历史相关探索摘要（复用已有摸排，请直接在此基础上推进，避免从头探索）】',
-                  maxChars: 1_500,
-                })
-                if (block) outboundText = `${promptText}\n\n${block}`
+        if (mode === 'new' && openedFreshSessionId) {
+          const shouldSearchRelated = explicitReuse || forceGuardIds.length > 0 || a.auto_reuse_context !== false
+          if (shouldSearchRelated && (explicitReuse || ctxProjectId || lockedCwd || forceGuardIds.length > 0)) {
+            try {
+              const found = await searchProjectRelatedSessions(this.hub.db, {
+                ...(ctxProjectId ? { projectId: ctxProjectId } : (lockedCwd ? { deviceId: ctxDeviceId, cwd: lockedCwd } : {})),
+                ...(explicitReuse
+                  ? { sessionIds: a.reuse_sessions }
+                  : { query: [a.title ?? todo.text, promptText].filter(Boolean).join(' ') }),
+                preferredAgent: agentId,
+                includeArchived: true,
+                excludeSessionIds: [sessionId, ...(scope?.botSessionId ? [scope.botSessionId] : [])],
+                limit: 3,
+                minScore: explicitReuse ? 0 : 4,
+              })
+              const visibleMatches: RelatedProjectSession[] = []
+              for (const m of found.sessions) {
+                const effTier = scope
+                  ? await this.effectiveTier(scope.deviceId, m.agentId, scope.autonomyMode)
+                  : (ctxDeviceId ? await this.tierOf(ctxDeviceId, m.agentId) : 'act')
+                if (tierAtLeast(effTier, 'read')) visibleMatches.push(m)
               }
+              if (newSessionGuard?.candidates.length) {
+                const seenIds = new Set(visibleMatches.map((m) => m.id))
+                for (const cMatch of newSessionGuard.candidates) {
+                  if (cMatch.id !== sessionId && !seenIds.has(cMatch.id)) {
+                    visibleMatches.push(cMatch)
+                    seenIds.add(cMatch.id)
+                  }
+                }
+              }
+              reusedContextSessions = visibleMatches.slice(0, 3)
+            } catch {
+              // Fail-open: historical exploration enrichment must never block execution dispatch.
             }
-          } catch {
-            // Fail-open: historical exploration enrichment must never block execution dispatch.
+          }
+          const alreadyCurated = !explicitReuse
+            && reusedContextSessions.length > 0
+            && messageAlreadyHasExplorationContext(promptText, reusedContextSessions.map((m) => m.id))
+          const mergedHandoffSources: string[] = []
+          const addSource = (id: string): void => {
+            if (id && id !== sessionId && !mergedHandoffSources.includes(id)) mergedHandoffSources.push(id)
+          }
+          for (const id of a.reuse_sessions ?? []) addSource(id)
+          for (const id of todoRouteDecision?.handoffSourceSessionIds ?? []) addSource(id)
+          if (!alreadyCurated) {
+            for (const id of forceGuardIds) addSource(id)
+            for (const m of reusedContextSessions) addSource(m.id)
+          }
+          let packetHasExploration = false
+          if (isCollabFlagEnabled('smartSessionRouter')) {
+            try {
+              const packet = await buildContextTransferPacket(this.hub.db, {
+                taskId: task.id,
+                ...(ctxProjectId ? { projectId: ctxProjectId } : {}),
+                ...(fromSession ? { originSessionId: fromSession } : {}),
+                ...(mergedHandoffSources.length > 0 ? { sourceSessionIds: mergedHandoffSources } : {}),
+                ...(lockedCwd ? { cwd: lockedCwd } : {}),
+                title: todo.text,
+                goal: todo.notes ?? todo.text,
+                doneWhen: todo.acceptance ?? [],
+              })
+              if (packet.rendered.trim() !== '' && (packet.humanQuotes.length > 0 || packet.verifiedFindings.length > 0 || packet.codeAnchors.filesEdited.length > 0 || packet.codeAnchors.filesReadHot.length > 0 || packet.artifactPaths.length > 0)) {
+                outboundText = `${promptText}\n\n${packet.rendered}`
+                handoffPacketAttached = true
+                packetHasExploration = packet.verifiedFindings.length > 0 || packet.codeAnchors.filesEdited.length > 0 || packet.codeAnchors.filesReadHot.length > 0
+              }
+            } catch {
+              // Fail-open
+            }
+          }
+          if (reusedContextSessions.length > 0 && !alreadyCurated && (!handoffPacketAttached || !packetHasExploration)) {
+            const block = formatRelatedExplorationContext(reusedContextSessions, {
+              heading: '【项目历史相关探索摘要（复用已有摸排，请直接在此基础上推进，避免从头探索）】',
+              maxChars: handoffPacketAttached ? 1_000 : 1_500,
+            })
+            if (block) outboundText = `${outboundText}\n\n${block}`
           }
         }
 
@@ -8703,6 +9180,21 @@ export class ToolRouter {
             } : {}),
           } : {}),
           ...(suggestedContinue.length > 0 ? { suggested_continue_sessions: suggestedContinue } : {}),
+          ...(newSessionGuard?.warning ? {
+            reuse_warning: newSessionGuard.warning,
+            ...(newSessionGuard.candidates.length > 0 ? {
+              reusable_candidates: newSessionGuard.candidates.map((m) => ({
+                id: m.id,
+                title: m.title,
+                agent_id: m.agentId,
+                state: m.state,
+                task_id: m.taskId,
+                recommended_action: m.recommendedAction,
+                relevance_score: m.relevanceScore,
+                files_touched: m.filesTouched.slice(0, 6),
+              })),
+            } : {}),
+          } : {}),
           ...(resolvedAttachments.length > 0 ? {
             attachments: resolvedAttachments.map((x) => ({
               id: x.id,
@@ -9067,8 +9559,16 @@ export class ToolRouter {
     return { board: snake(cappedBoard) as JsonValue }
   }
 
-  private async projectSessionsCall(c: Ctx, a: { project?: string; project_id?: string; active?: boolean; agent?: string; query?: string; keywords?: string[]; include_archived?: boolean; limit: number }): Promise<Record<string, unknown>> {
+  private async projectSessionsCall(c: Ctx, a: { project?: string; project_id?: string; device?: string; active?: boolean; state?: 'running' | 'waiting_user' | 'idle' | 'queued' | 'archived'; cwd?: string; task?: string; since?: number; agent?: string; query?: string; keywords?: string[]; include_archived?: boolean; limit: number }): Promise<Record<string, unknown>> {
     const scope = await this.requireProjectScope(c.principal)
+    if (scope) {
+      if (a.device && a.device !== scope.deviceId) {
+        throw new ProtocolError('E_FORBIDDEN', 'project bot cannot read sessions on another device', { projectId: scope.projectId, deviceId: a.device })
+      }
+      if (a.cwd && !isPathWithinRoot(normalizeProjectPath(a.cwd), scope.rootPath)) {
+        throw new ProtocolError('E_FORBIDDEN', 'cwd must be within project root_path', { projectId: scope.projectId, cwd: a.cwd })
+      }
+    }
     const projectId = await this.resolveTargetProjectId(scope, a)
     const proj = (await this.hub.db.query<{ id: string; name: string; device_id: string; status: string; bot_session_id: string | null; default_agent_id: string | null }>(
       `SELECT id, name, device_id, status, bot_session_id, default_agent_id FROM projects WHERE id = $1`,
@@ -9076,25 +9576,33 @@ export class ToolRouter {
     )).rows[0]
     if (!proj) throw new ProtocolError('E_NOT_FOUND', 'project not found', { projectId })
     if (proj.status === 'archived') throw new ProtocolError('E_CONFLICT', 'project is archived', { projectId })
-    await this.needEffectiveTier(scope, proj.device_id, 'read', 'listing project sessions', a.agent)
+    const cleanAgentFilter = stripDeviceAgentPrefix(a.agent, proj.device_id)
+    await this.needEffectiveTier(scope, proj.device_id, 'read', 'listing project sessions', cleanAgentFilter)
 
-    const effectiveLimit = Math.min(a.limit, SUPER_AGENT_MAX_SESSION_DIGESTS)
+    const hasSearch = Boolean((a.query && a.query.trim() !== '') || (a.keywords && a.keywords.length > 0))
+    const effectiveLimit = hasSearch
+      ? Math.min(Math.max(1, a.limit), 20)
+      : Math.min(Math.max(1, a.limit), SUPER_AGENT_MAX_SESSION_DIGESTS)
     const projDev = await this.deviceOf(proj.device_id)
     const deliveryByAgent = new Map<string, ReturnType<typeof deliveryCapabilitiesOf>>()
     for (const ag of projDev?.node_hello?.agents ?? []) {
       deliveryByAgent.set(ag.id, deliveryCapabilitiesOf(ag.capabilities))
     }
 
-    const hasSearch = Boolean((a.query && a.query.trim() !== '') || (a.keywords && a.keywords.length > 0))
     const monitorExcludes = this.isMonitorCaller(c.principal) ? await this.monitorExcludedAgents(c.principal) : undefined
     if (hasSearch) {
+      const preferredAgent = cleanAgentFilter ?? stripDeviceAgentPrefix(proj.default_agent_id, proj.device_id)
       const searched = await searchProjectRelatedSessions(this.hub.db, {
         projectId,
         query: a.query,
         keywords: a.keywords,
-        agent: a.agent,
-        preferredAgent: a.agent ?? proj.default_agent_id ?? undefined,
+        agent: cleanAgentFilter,
+        preferredAgent,
         active: a.active,
+        ...(a.state !== undefined ? { state: a.state } : {}),
+        ...(a.cwd !== undefined ? { cwd: a.cwd } : {}),
+        ...(a.task !== undefined ? { taskId: a.task } : {}),
+        ...(a.since !== undefined ? { since: a.since } : {}),
         includeArchived: a.include_archived === true,
         excludeSessionIds: proj.bot_session_id ? [proj.bot_session_id] : undefined,
         excludeAgents: monitorExcludes,
@@ -9119,6 +9627,8 @@ export class ToolRouter {
         project_name: proj.name,
         device_id: proj.device_id,
         search_keywords: searched.keywords,
+        total: searched.totalMatched,
+        has_more: searched.totalMatched > visibleMatches.length,
         ...(reusableContext ? { reusable_context: reusableContext } : {}),
         sessions: visibleMatches.map((r) => {
           const delivery = deliveryByAgent.get(r.agentId) ?? deliveryCapabilitiesOf(undefined)
@@ -9156,14 +9666,31 @@ export class ToolRouter {
 
     const w = [`s.project_id = $1`, `s.kind = 'normal'`, `s.worker = false`]
     const args: unknown[] = [projectId]
-    if (a.active === true) w.push(`s.state IN ('running','waiting_user','queued')`)
+    if (a.state) {
+      args.push(a.state)
+      w.push(`s.state = $${String(args.length)}`)
+    } else if (a.active === true) w.push(`s.state IN ('running','waiting_user','queued')`)
     else if (a.active === false) w.push(`s.state = 'idle'`)
     else if (a.include_archived !== true) w.push(`s.state <> 'archived'`)
-    if (a.agent) { args.push(a.agent); w.push(`s.agent_id = $${String(args.length)}`) }
+    if (cleanAgentFilter) { args.push(cleanAgentFilter); w.push(`s.agent_id = $${String(args.length)}`) }
+    if (a.task) { args.push(a.task); w.push(`s.task_id = $${String(args.length)}`) }
+    if (a.cwd) {
+      args.push(a.cwd.replace(/[\\%_]/g, (m) => `\\${m}`) + '%')
+      w.push(`s.cwd LIKE $${String(args.length)} ESCAPE '\\'`)
+    }
+    if (a.since !== undefined) { args.push(a.since); w.push(`COALESCE(h.last_turn_at, s.last_at) >= $${String(args.length)}`) }
     if (monitorExcludes) {
       args.push(monitorExcludes)
       w.push(`NOT (s.agent_id = ANY($${String(args.length)}::text[]))`)
     }
+    const countArgs = [...args]
+    const totalRow = (await this.hub.db.query<{ cnt: string }>(
+      `SELECT COUNT(*)::text AS cnt
+         FROM sessions s LEFT JOIN session_digest_head h ON h.session_id = s.id
+        WHERE ${w.join(' AND ')}`,
+      countArgs,
+    )).rows[0]
+    const totalCount = Number(totalRow?.cnt ?? 0)
     args.push(effectiveLimit)
     const rows = (await this.hub.db.query<{
       id: string; agent_id: string; device_id: string | null; title: string; cwd: string | null; state: string; writes: boolean
@@ -9195,6 +9722,8 @@ export class ToolRouter {
       project_id: proj.id,
       project_name: proj.name,
       device_id: proj.device_id,
+      total: totalCount,
+      has_more: totalCount > rows.length,
       sessions: visibleRows.map((r) => {
         const brief = r.privacy === 'normal'
           ? (r.brief_summary ? truncateText(r.brief_summary, SUPER_AGENT_BRIEF_MAX_CHARS) : (r.rolling_summary ? truncateText(r.rolling_summary, SUPER_AGENT_BRIEF_MAX_CHARS) : null))
@@ -10006,15 +10535,15 @@ export class ToolRouter {
       let fromSession: string | undefined
       if (customBotId !== undefined && effectiveReplyTo === 'bot') {
         const own = (await this.hub.db.query<{ id: string }>(
-          `SELECT id FROM sessions WHERE agent_id=$1 AND state<>'archived' AND privacy='normal' AND worker=false ORDER BY last_at DESC LIMIT 1`,
+          `SELECT id FROM sessions WHERE ${sessionMatchesBotSql('$1', '')} AND state<>'archived' AND privacy='normal' AND worker=false ORDER BY last_at DESC LIMIT 1`,
           [customBotId],
         )).rows[0]
         if (own) fromSession = own.id
       } else if (effectiveReplyTo === 'chief') {
         const chiefs = (await this.hub.db.query<{ id: string }>(
-          `SELECT s.id FROM sessions s JOIN devices d ON d.id=s.device_id
-            WHERE s.state<>'archived' AND s.privacy='normal'
-              AND EXISTS (SELECT 1 FROM jsonb_array_elements(d.node_hello->'agents') ag WHERE ag->>'id'=s.agent_id AND ag->>'kind'='super')
+          `SELECT s.id FROM sessions s LEFT JOIN devices d ON d.id=s.device_id
+            WHERE s.state<>'archived' AND s.privacy='normal' AND s.kind='normal' AND s.worker=false
+              AND ${sessionIsChiefSql('s', 'd')}
             ORDER BY s.last_at DESC LIMIT 2`,
         )).rows
         if (chiefs.length === 1) fromSession = chiefs[0]!.id
@@ -10091,7 +10620,7 @@ export class ToolRouter {
         const rel = await searchProjectRelatedSessions(this.hub.db, {
           projectId: proj.id,
           query: `${a.goal} ${contextText}`,
-          preferredAgent: proj.default_agent_id ?? undefined,
+          preferredAgent: stripDeviceAgentPrefix(proj.default_agent_id, proj.device_id),
           includeArchived: true,
           excludeSessionIds: [botSessionId],
           limit: 3,

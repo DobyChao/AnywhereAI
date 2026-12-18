@@ -462,23 +462,27 @@ if (role === 'agent') {
       // can never race ahead of `anywhere-platform-contract` and `bot-identity` stripping.
       if(hintMeta&&typeof hintMeta==='object'&&typeof hintMeta.projectId==='string'&&hintMeta.projectId!==''&&typeof sid==='string'&&sid!==''){
         const preOrgMeta=buildBotOrgPromptMeta(bot,'project-bot')
-        const preMeta={...preOrgMeta,...hintMeta,botAgentId:bot?.id,botId:bot?.id??hintMeta.botAgentId,botName:bot?.name??hintMeta.botName}
-        const preAdaptive=resolveAdaptiveToolOpts(`pbot:${sid}`,preMeta,findRegistryBot(bot))
+        const preReg=findRegistryBot(bot)
+        const preStance=preReg?.executionStance??'delegate_only'
+        const preMeta={...preOrgMeta,...hintMeta,botAgentId:bot?.id,botId:bot?.id??hintMeta.botAgentId,botName:bot?.name??hintMeta.botName,executionStance:preStance}
+        const preAdaptive=resolveAdaptiveToolOpts(`pbot:${sid}`,preMeta,preReg)
         const preResolved=await ctx.get('sessionController').resolveAgent(sid).catch(()=>undefined)
         resolvedAgent=preResolved?.agent
-        if(resolvedAgent)enforceProjectBotPolicy({agent:resolvedAgent,rootTools:ctx.get('tools'),setSandboxMode,setApprovalPolicy:setBotApprovalPolicy,vault,docPath:preMeta.docPath??null,configDocPath:preMeta.configDocPath??null,rootPath:preMeta.rootPath??null,botId:preMeta.botId??null,codeWritePolicy:preMeta.codeWritePolicy??preMeta.code_write_policy,browserPlugin:browserCfg.plugin,nativeCapabilities:preAdaptive.nativeCapabilities,omittedAdaptiveTools:preAdaptive.omittedAdaptiveTools,excludedMcpTools:preAdaptive.excludedMcpTools,contractText:projectBotContract(vault,preMeta),isUserMcpTool})
+        if(resolvedAgent)enforceProjectBotPolicy({agent:resolvedAgent,rootTools:ctx.get('tools'),setSandboxMode,setApprovalPolicy:setBotApprovalPolicy,vault,docPath:preMeta.docPath??null,configDocPath:preMeta.configDocPath??null,rootPath:preMeta.rootPath??null,botId:preMeta.botId??null,codeWritePolicy:preMeta.codeWritePolicy??preMeta.code_write_policy,browserPlugin:browserCfg.plugin,executionStance:preStance,nativeCapabilities:preAdaptive.nativeCapabilities,omittedAdaptiveTools:preAdaptive.omittedAdaptiveTools,excludedMcpTools:preAdaptive.excludedMcpTools,contractText:projectBotContract(vault,preMeta),isUserMcpTool})
       }
       if(typeof bot?.id==='string'&&bot.id!=='')await syncProjectBotsRegistry(!projectBotsByAgentId.has(bot.id))
       const registryMeta=typeof bot?.id==='string'?projectBotsByAgentId.get(bot.id):undefined
       const baseMeta=registryMeta??(hintMeta&&typeof hintMeta==='object'&&typeof hintMeta.projectId==='string'&&hintMeta.projectId!==''?{...hintMeta,botAgentId:bot?.id,botName:bot?.name}:undefined)
       const orgMeta=buildBotOrgPromptMeta(bot,'project-bot')
-      const meta=baseMeta?{...orgMeta,...baseMeta,botId:bot?.id??baseMeta.botAgentId}:{...orgMeta,name:bot?.name,docPath:null}
-      const pbotAdaptive=resolveAdaptiveToolOpts(`pbot:${bot?.id??sid??'anon'}`,registryMeta,meta,findRegistryBot(bot))
+      const pbotReg=findRegistryBot(bot)
+      const pbotStance=pbotReg?.executionStance??'delegate_only'
+      const meta=baseMeta?{...orgMeta,...baseMeta,botId:bot?.id??baseMeta.botAgentId,executionStance:pbotStance}:{...orgMeta,name:bot?.name,docPath:null,executionStance:pbotStance}
+      const pbotAdaptive=resolveAdaptiveToolOpts(`pbot:${bot?.id??sid??'anon'}`,registryMeta,meta,pbotReg)
       const contractText=projectBotContract(vault,meta)
       if(typeof sid==='string'&&sid!==''){
         const resolved=resolvedAgent?{agent:resolvedAgent}:await ctx.get('sessionController').resolveAgent(sid).catch(()=>undefined)
         resolvedAgent=resolved?.agent
-        if(resolvedAgent)enforceProjectBotPolicy({agent:resolvedAgent,rootTools:ctx.get('tools'),setSandboxMode,setApprovalPolicy:setBotApprovalPolicy,vault,docPath:meta?.docPath??null,configDocPath:meta?.configDocPath??null,rootPath:meta?.rootPath??null,botId:meta?.botId??bot?.id??null,codeWritePolicy:meta?.codeWritePolicy??meta?.code_write_policy,browserPlugin:browserCfg.plugin,nativeCapabilities:pbotAdaptive.nativeCapabilities,omittedAdaptiveTools:pbotAdaptive.omittedAdaptiveTools,excludedMcpTools:pbotAdaptive.excludedMcpTools,contractText,isUserMcpTool})
+        if(resolvedAgent)enforceProjectBotPolicy({agent:resolvedAgent,rootTools:ctx.get('tools'),setSandboxMode,setApprovalPolicy:setBotApprovalPolicy,vault,docPath:meta?.docPath??null,configDocPath:meta?.configDocPath??null,rootPath:meta?.rootPath??null,botId:meta?.botId??bot?.id??null,codeWritePolicy:meta?.codeWritePolicy??meta?.code_write_policy,browserPlugin:browserCfg.plugin,executionStance:pbotStance,nativeCapabilities:pbotAdaptive.nativeCapabilities,omittedAdaptiveTools:pbotAdaptive.omittedAdaptiveTools,excludedMcpTools:pbotAdaptive.excludedMcpTools,contractText,isUserMcpTool})
       }
       if(!registryMeta?.projectId||typeof bot?.id!=='string'||bot.id==='')return {agent:resolvedAgent,toolNames:[]}
       let projectCfg=projectMcpConfigs.get(bot.id)
@@ -498,7 +502,7 @@ if (role === 'agent') {
       }
       if(!projectCfg)return {agent:resolvedAgent,toolNames:[]}
       const mounted=await mountBotTools({sessionController:ctx.get('sessionController'),mcpClient,bot,config:projectCfg.mcpConfig,requiredTool:ANYWHERE_MCP_TOOL,fingerprint:projectConfigFingerprint(registryMeta)})
-      enforceProjectBotPolicy({agent:mounted.agent,rootTools:ctx.get('tools'),setSandboxMode,setApprovalPolicy:setBotApprovalPolicy,vault,docPath:registryMeta.docPath??null,configDocPath:registryMeta.configDocPath??null,rootPath:registryMeta.rootPath??null,botId:bot?.id??null,codeWritePolicy:registryMeta.codeWritePolicy??registryMeta.code_write_policy,browserPlugin:browserCfg.plugin,nativeCapabilities:pbotAdaptive.nativeCapabilities,omittedAdaptiveTools:pbotAdaptive.omittedAdaptiveTools,excludedMcpTools:pbotAdaptive.excludedMcpTools,contractText,isUserMcpTool})
+      enforceProjectBotPolicy({agent:mounted.agent,rootTools:ctx.get('tools'),setSandboxMode,setApprovalPolicy:setBotApprovalPolicy,vault,docPath:registryMeta.docPath??null,configDocPath:registryMeta.configDocPath??null,rootPath:registryMeta.rootPath??null,botId:bot?.id??null,codeWritePolicy:registryMeta.codeWritePolicy??registryMeta.code_write_policy,browserPlugin:browserCfg.plugin,executionStance:pbotStance,nativeCapabilities:pbotAdaptive.nativeCapabilities,omittedAdaptiveTools:pbotAdaptive.omittedAdaptiveTools,excludedMcpTools:pbotAdaptive.excludedMcpTools,contractText,isUserMcpTool})
       void mcpSync.syncBot(bot,mounted.agent).catch(()=>emit({type:'status',code:'E_DSH_MCP_SYNC'}))
       return mounted
     }
@@ -510,11 +514,13 @@ if (role === 'agent') {
     const allowProjectDispatch=!isChiefBot&&Array.isArray(subMeta?.subordinates)&&subMeta.subordinates.some(s=>s?.kind==='project-bot')
     const mcpAgentKey=isChiefBot?'chief':(typeof bot?.id==='string'&&bot.id!==''?bot.id:undefined)
     const isUserMcpTool=mcpAgentKey?(name=>mcpSync.hasMountedTool(mcpAgentKey,name)):undefined
-    const scopedAdaptive=resolveAdaptiveToolOpts(isChiefBot?'chief':`sub:${bot?.id??bot?.sessionId??'anon'}`,subMeta,findRegistryBot(bot,isChiefBot))
+    const scopedRegBot=findRegistryBot(bot,isChiefBot)
+    const chiefStance=isChiefBot?(scopedRegBot?.executionStance??'delegate_only'):undefined
+    const scopedAdaptive=resolveAdaptiveToolOpts(isChiefBot?'chief':`sub:${bot?.id??bot?.sessionId??'anon'}`,subMeta,scopedRegBot)
     const applyScopedPolicy=(targetAgent)=>{
       if(!targetAgent)return
       if(isChiefBot){
-        enforceChiefPolicy({agent:targetAgent,rootTools:ctx.get('tools'),vault,contractText:scopedContractText,isUserMcpTool,browserPlugin:browserCfg.plugin,nativeCapabilities:scopedAdaptive.nativeCapabilities,omittedAdaptiveTools:scopedAdaptive.omittedAdaptiveTools,excludedMcpTools:scopedAdaptive.excludedMcpTools,isBuiltinWorkerTarget,isManagedProjectBotTarget})
+        enforceChiefPolicy({agent:targetAgent,rootTools:ctx.get('tools'),vault,contractText:scopedContractText,isUserMcpTool,browserPlugin:browserCfg.plugin,executionStance:chiefStance,nativeCapabilities:scopedAdaptive.nativeCapabilities,omittedAdaptiveTools:scopedAdaptive.omittedAdaptiveTools,excludedMcpTools:scopedAdaptive.excludedMcpTools,isBuiltinWorkerTarget,isManagedProjectBotTarget})
       }else{
         enforceSubordinateBotPolicy({agent:targetAgent,rootTools:ctx.get('tools'),vault,botId:bot?.id??null,contractText:scopedContractText,isUserMcpTool,allowProjectDispatch,allowBrowser:false,browserPlugin:browserCfg.plugin,nativeCapabilities:scopedAdaptive.nativeCapabilities,omittedAdaptiveTools:scopedAdaptive.omittedAdaptiveTools,excludedMcpTools:scopedAdaptive.excludedMcpTools,isBuiltinWorkerTarget,isManagedProjectBotTarget})
       }
@@ -619,7 +625,9 @@ if (role === 'agent') {
       const preOrgMeta=buildBotOrgPromptMeta({id:sid,name:intent.name,brief:intent.role},'project-bot')
       const preMeta={...preOrgMeta,...(intent.projectMeta??{}),botAgentId:sid,botId:sid,botName:intent.name}
       const preAdaptive=resolveAdaptiveToolOpts(`pbot:${sid}`,preMeta,findRegistryBot({id:sid,sessionId:sid}))
-      enforceProjectBotPolicy({agent:liveAgent,rootTools:ctx.get('tools'),setSandboxMode,setApprovalPolicy:setBotApprovalPolicy,vault,docPath:preMeta.docPath??null,configDocPath:preMeta.configDocPath??null,rootPath:preMeta.rootPath??null,botId:sid,codeWritePolicy:preMeta.codeWritePolicy??preMeta.code_write_policy,browserPlugin:browserCfg.plugin,nativeCapabilities:preAdaptive.nativeCapabilities,omittedAdaptiveTools:preAdaptive.omittedAdaptiveTools,excludedMcpTools:preAdaptive.excludedMcpTools,contractText:projectBotContract(vault,preMeta)})
+      const liveReg=findRegistryBot({id:sid})
+      const liveStance=liveReg?.executionStance??'delegate_only'
+      enforceProjectBotPolicy({agent:liveAgent,rootTools:ctx.get('tools'),setSandboxMode,setApprovalPolicy:setBotApprovalPolicy,vault,docPath:preMeta.docPath??null,configDocPath:preMeta.configDocPath??null,rootPath:preMeta.rootPath??null,botId:sid,codeWritePolicy:preMeta.codeWritePolicy??preMeta.code_write_policy,browserPlugin:browserCfg.plugin,executionStance:liveStance,nativeCapabilities:preAdaptive.nativeCapabilities,omittedAdaptiveTools:preAdaptive.omittedAdaptiveTools,excludedMcpTools:preAdaptive.excludedMcpTools,contractText:projectBotContract(vault,{...preMeta,executionStance:liveStance})})
     }else{
       const subMeta={...buildBotOrgPromptMeta({id:sid,name:intent.name,brief:intent.role},'custom'),botId:sid,botName:intent.name,...(intent.role?{role:intent.role}:{})}
       const subAdaptive=resolveAdaptiveToolOpts(`sub:${sid}`,subMeta,findRegistryBot({id:sid,sessionId:sid}))

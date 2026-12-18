@@ -365,8 +365,8 @@ export class WakeDispatcher {
     const onlineDevs = devs.filter((d) => this.hub.isOnline(d.id))
     if (onlineDevs.length === 0) return { botTargets: [] }
 
-    const superCandidates: Array<{ deviceId: string; agentId: string }> = []
-    const botCandidates: Array<{ deviceId: string; agentId: string; sessionId?: string }> = []
+    const superCandidates: Array<{ deviceId: string; agentId: string; requireBotId?: boolean }> = []
+    const botCandidates: Array<{ deviceId: string; agentId: string; sessionId?: string; requireBotId?: boolean }> = []
     let registrySuperTarget: { deviceId: string; agentId: string; sessionId: string } | undefined
 
     // Server-side Bot Registry is the authoritative routing table when populated:
@@ -406,13 +406,14 @@ export class WakeDispatcher {
           if (b.primarySessionId) {
             registrySuperTarget = { deviceId: b.hostDeviceId, agentId: targetAgent, sessionId: b.primarySessionId }
           } else {
-            superCandidates.push({ deviceId: b.hostDeviceId, agentId: targetAgent })
+            superCandidates.push({ deviceId: b.hostDeviceId, agentId: targetAgent, requireBotId: b.executorKind !== 'dsh-builtin' })
           }
         } else {
           botCandidates.push({
             deviceId: b.hostDeviceId,
             agentId: b.id,
             ...(b.primarySessionId ? { sessionId: b.primarySessionId } : {}),
+            requireBotId: b.executorKind !== 'dsh-builtin',
           })
         }
       }
@@ -430,15 +431,27 @@ export class WakeDispatcher {
     if (!registrySuperTarget && superCandidates.length === 0 && botCandidates.length === 0) return { botTargets: [] }
 
     const onlineDeviceIds = [...new Set(onlineDevs.map((d) => d.id))]
-    const [sessionsRes, projectBotsRes] = await Promise.all([
+    const [sessionsRes, botSessionsRes, projectBotsRes] = await Promise.all([
       this.hub.db.query<{ id: string; device_id: string; agent_id: string }>(
         `SELECT DISTINCT ON (device_id, agent_id) id, device_id, agent_id
            FROM sessions
           WHERE device_id = ANY($1::text[])
+            AND bot_id IS NULL
             AND kind = 'normal'
             AND worker = false
             AND state <> 'archived'
           ORDER BY device_id, agent_id, created_at ASC, id ASC`,
+        [onlineDeviceIds],
+      ),
+      this.hub.db.query<{ id: string; device_id: string; bot_id: string }>(
+        `SELECT DISTINCT ON (device_id, bot_id) id, device_id, bot_id
+           FROM sessions
+          WHERE device_id = ANY($1::text[])
+            AND bot_id IS NOT NULL
+            AND kind = 'normal'
+            AND worker = false
+            AND state <> 'archived'
+          ORDER BY device_id, bot_id, created_at ASC, id ASC`,
         [onlineDeviceIds],
       ),
       this.hub.db.query<{ id: string; device_id: string; agent_id: string }>(
@@ -458,6 +471,8 @@ export class WakeDispatcher {
     ])
     const byKey = new Map<string, string>()
     for (const s of sessionsRes.rows) byKey.set(`${s.device_id}\u0000${s.agent_id}`, s.id)
+    const byBotKey = new Map<string, string>()
+    for (const s of botSessionsRes.rows) byBotKey.set(`${s.device_id}\u0000${s.bot_id}`, s.id)
     // Authoritative `projects.bot_session_id` takes precedence for every active Managed Project Bot so
     // automatic wakes always land on the exact session opened by Desktop/Mobile & `project_dispatch`.
     const projectBotByKey = new Map<string, string>()
@@ -469,9 +484,10 @@ export class WakeDispatcher {
     let superTarget: { deviceId: string; agentId: string; sessionId: string } | undefined = registrySuperTarget
     if (!superTarget) {
       for (const cand of superCandidates) {
-        const sid = byKey.get(`${cand.deviceId}\u0000${cand.agentId}`)
+        const sid = byBotKey.get(`${cand.deviceId}\u0000chief`)
+          ?? (cand.requireBotId ? undefined : byKey.get(`${cand.deviceId}\u0000${cand.agentId}`))
         if (sid !== undefined) {
-          superTarget = { ...cand, sessionId: sid }
+          superTarget = { deviceId: cand.deviceId, agentId: cand.agentId, sessionId: sid }
           break
         }
       }
@@ -482,7 +498,10 @@ export class WakeDispatcher {
     for (const cand of botCandidates) {
       if (seenBotAgents.has(cand.agentId)) continue
       const k = `${cand.deviceId}\u0000${cand.agentId}`
-      const sid = cand.sessionId ?? projectBotByKey.get(k) ?? byKey.get(k)
+      const sid = cand.sessionId
+        ?? projectBotByKey.get(k)
+        ?? byBotKey.get(k)
+        ?? (cand.requireBotId ? undefined : byKey.get(k))
       if (sid !== undefined) {
         seenBotAgents.add(cand.agentId)
         botTargets.push({ deviceId: cand.deviceId, agentId: cand.agentId, sessionId: sid })
@@ -614,6 +633,12 @@ export class WakeDispatcher {
         return
       }
       const reason = err instanceof Error ? err.message : String(err)
+      if (code === 'E_AGENT_UNAVAILABLE' && wake.attempts <= 2) {
+        const delayMs = wake.attempts <= 1 ? 5_000 : 15_000
+        this.log.warn({ wakeId: wake.id, kind: wake.kind, sessionId, code, attempts: wake.attempts, delayMs, err: reason }, 'transient executor unavailable; deferring wake retry')
+        await this.wakes.deferRetry(wake.id, delayMs, reason)
+        return
+      }
       this.log.warn({ wakeId: wake.id, kind: wake.kind, sessionId, code, err: reason }, 'wake delivery to session queue failed')
       await this.wakes.ack(wake.id, false, reason)
     }
@@ -695,6 +720,12 @@ export class WakeDispatcher {
         return
       }
       const reason = err instanceof Error ? err.message : String(err)
+      if (code === 'E_AGENT_UNAVAILABLE' && batch.every((w) => w.attempts <= 2)) {
+        for (const w of batch) {
+          await this.wakes.deferRetry(w.id, w.attempts <= 1 ? 5_000 : 15_000, reason)
+        }
+        return
+      }
       this.log.warn({ wakeIds: ids, sessionId, code, err: reason }, 'coalesced wake delivery to session queue failed')
       for (const w of batch) await this.wakes.ack(w.id, false, reason)
     }

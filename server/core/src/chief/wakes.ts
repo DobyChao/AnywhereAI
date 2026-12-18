@@ -4,6 +4,7 @@ import type { Log } from '../util/logger.ts'
 import { QUEUE_LIMIT, type ChiefEvent } from '@anywhereai/protocol'
 import type { ProactivityData, ProactivitySettings, QuietCategory } from './proactivity.ts'
 import { localParts } from '../digest/daily.ts'
+import { isRawExecutorAgentId, RAW_EXECUTOR_AGENT_IDS, sessionIsChiefSql, sessionMatchesBotSql } from '../bots/session-identity.ts'
 
 export interface WakeRow {
   id: number
@@ -211,7 +212,7 @@ export function wakeForEvent(ev: ChiefEvent): EnqueueInput | undefined {
   }
 }
 
-export type WakeSkipReason = 'proactivity_disabled' | 'kind_disabled' | 'daily_cap' | 'cooldown' | 'duplicate'
+export type WakeSkipReason = 'proactivity_disabled' | 'kind_disabled' | 'daily_cap' | 'cooldown' | 'duplicate' | 'invalid_executor_target'
 export interface EnqueueResult {
   id?: number | undefined
   skippedReason?: WakeSkipReason | undefined
@@ -496,19 +497,165 @@ export class ChiefWakes {
     return (await this.enqueueWithResult(input)).id
   }
 
+  private async checkRawExecutorTarget(
+    rawTarget: string,
+    payload: Record<string, unknown>,
+  ): Promise<{ kind: 'valid' } | { kind: 'repaired'; target: string | null } | { kind: 'invalid' }> {
+    const existingBot = (await this.db.query<{ id: string }>(
+      `SELECT id FROM bots WHERE id = $1 AND status <> 'deleted' LIMIT 1`,
+      [rawTarget],
+    ).catch(() => ({ rows: [] as Array<{ id: string }> }))).rows[0]
+    if (existingBot) return { kind: 'valid' }
+
+    const sessionHint = (typeof payload['recipientSessionId'] === 'string' && payload['recipientSessionId'].trim() !== '')
+      ? payload['recipientSessionId'].trim()
+      : (typeof payload['ownerSessionId'] === 'string' && payload['ownerSessionId'].trim() !== '')
+        ? payload['ownerSessionId'].trim()
+        : undefined
+    if (sessionHint) {
+      const sRow = (await this.db.query<{ bot_id: string | null; state: string }>(
+        `SELECT bot_id, state FROM sessions WHERE id = $1 LIMIT 1`,
+        [sessionHint],
+      ).catch(() => ({ rows: [] as Array<{ bot_id: string | null; state: string }> }))).rows[0]
+      if (sRow && sRow.state !== 'archived' && sRow.bot_id && sRow.bot_id.trim() !== '') {
+        const resolved = sRow.bot_id.trim()
+        return { kind: 'repaired', target: resolved === 'chief' ? null : resolved }
+      }
+    }
+
+    const projectHint = typeof payload['projectId'] === 'string' && payload['projectId'].trim() !== ''
+      ? payload['projectId'].trim()
+      : undefined
+    if (projectHint) {
+      const pRow = (await this.db.query<{ bot_agent_id: string | null; status: string }>(
+        `SELECT bot_agent_id, status FROM projects WHERE id = $1 LIMIT 1`,
+        [projectHint],
+      ).catch(() => ({ rows: [] as Array<{ bot_agent_id: string | null; status: string }> }))).rows[0]
+      if (pRow && pRow.status !== 'archived' && pRow.bot_agent_id && pRow.bot_agent_id.trim() !== '') {
+        return { kind: 'repaired', target: pRow.bot_agent_id.trim() }
+      }
+    }
+
+    return { kind: 'invalid' }
+  }
+
+  /**
+   * Startup self-healing for legacy/misrouted pending wakes whose `target_agent_id` was recorded as a bare
+   * runtime executor ID (`antigravity` / `claude` / `codex` / `codex-acp`) instead of the logical Bot ID.
+   *
+   * - Wakes created within `maxAgeMs` (default 2 h) are repaired to their authoritative logical Bot ID and kicked.
+   * - Older stranded wakes (or wakes whose target Bot cannot be uniquely resolved) are marked `dropped` so they
+   *   do not replay stale receipts that the user has already handled manually.
+   */
+  async repairMisroutedExecutorWakes(opts: { maxAgeMs?: number } = {}): Promise<{ repaired: number; dropped: number }> {
+    const now = this.now()
+    const maxAgeMs = Math.max(0, opts.maxAgeMs ?? 2 * 3_600_000)
+    const rows = (await this.db.query<{
+      id: number
+      kind: string
+      target_agent_id: string
+      payload: Record<string, unknown> | null
+      created_at: number | string
+    }>(
+      `SELECT id, kind, target_agent_id, payload, created_at
+         FROM chief_wakes
+        WHERE status = 'pending'
+          AND target_agent_id = ANY($1::text[])
+          AND (expires_at IS NULL OR expires_at > $2::bigint)
+        ORDER BY id ASC
+        LIMIT 200`,
+      [[...RAW_EXECUTOR_AGENT_IDS], now],
+    )).rows
+    if (rows.length === 0) return { repaired: 0, dropped: 0 }
+
+    let repaired = 0
+    let dropped = 0
+    for (const row of rows) {
+      const id = Number(row.id)
+      const createdAt = Number(row.created_at)
+      const payload = (row.payload ?? {}) as Record<string, unknown>
+      const existingBot = (await this.db.query<{ id: string }>(
+        `SELECT id FROM bots WHERE id = $1 AND status <> 'deleted' LIMIT 1`,
+        [row.target_agent_id],
+      ).catch(() => ({ rows: [] as Array<{ id: string }> }))).rows[0]
+      if (existingBot) continue
+
+      if (now - createdAt > maxAgeMs) {
+        const res = await this.db.query(
+          `UPDATE chief_wakes
+              SET status = 'dropped',
+                  last_error = 'expired_misrouted_executor_target',
+                  lease_until = NULL
+            WHERE id = $1::bigint AND status = 'pending'`,
+          [id],
+        )
+        if ((res.rowCount ?? 0) > 0) dropped++
+        continue
+      }
+
+      const checked = await this.checkRawExecutorTarget(row.target_agent_id, payload)
+      if (checked.kind === 'repaired') {
+        const res = await this.db.query(
+          `UPDATE chief_wakes
+              SET target_agent_id = $2,
+                  available_at = LEAST(available_at, $3::bigint),
+                  payload = COALESCE(payload, '{}'::jsonb) || jsonb_build_object('repairedFromExecutorTarget', $4::text)
+            WHERE id = $1::bigint AND status = 'pending'`,
+          [id, checked.target, now, row.target_agent_id],
+        )
+        if ((res.rowCount ?? 0) > 0) repaired++
+      } else if (checked.kind === 'invalid') {
+        const res = await this.db.query(
+          `UPDATE chief_wakes
+              SET status = 'dropped',
+                  last_error = 'unresolvable_misrouted_executor_target',
+                  lease_until = NULL
+            WHERE id = $1::bigint AND status = 'pending'`,
+          [id],
+        )
+        if ((res.rowCount ?? 0) > 0) dropped++
+      }
+    }
+
+    if (repaired > 0 || dropped > 0) {
+      this.log.warn({ repaired, dropped, maxAgeMs }, 'repaired/cleaned misrouted executor-target wakes on startup')
+    }
+    if (repaired > 0) this.notifyEnqueued()
+    return { repaired, dropped }
+  }
+
   async enqueueWithResult(input: EnqueueInput): Promise<EnqueueResult> {
     const now = this.now()
     let availableAt = input.availableAt ?? now
     let expiresAt = input.expiresAt ?? now + 86_400_000
     const priority = input.priority ?? 50
-    const isTargeted = typeof input.targetAgentId === 'string' && input.targetAgentId.length > 0
+    let payload: Record<string, unknown> = { ...(input.payload ?? {}) }
+    let effectiveTargetAgentId: string | null = input.targetAgentId ?? null
+    if (typeof effectiveTargetAgentId === 'string' && isRawExecutorAgentId(effectiveTargetAgentId)) {
+      const checked = await this.checkRawExecutorTarget(effectiveTargetAgentId, payload)
+      if (checked.kind === 'invalid') {
+        this.log.warn(
+          { kind: input.kind, rawTarget: effectiveTargetAgentId },
+          'wake rejected: targetAgentId is a bare executor ID with no resolvable logical bot',
+        )
+        return { skippedReason: 'invalid_executor_target' }
+      }
+      if (checked.kind === 'repaired') {
+        this.log.warn(
+          { kind: input.kind, rawTarget: effectiveTargetAgentId, repairedTarget: checked.target },
+          'wake targetAgentId repaired from bare executor ID to logical bot ID',
+        )
+        payload = { ...payload, repairedFromExecutorTarget: effectiveTargetAgentId }
+        effectiveTargetAgentId = checked.target
+      }
+    }
+    const isTargeted = typeof effectiveTargetAgentId === 'string' && effectiveTargetAgentId.length > 0
     const isReportHandoff = input.kind === 'report_handoff'
     const isQuietDigest = input.kind === 'quiet_digest'
     const forceRetry = input.payload?.['forceRetry'] === true
     const isUserInboxAction = input.kind === 'acceptance_decided'
     const isExecutorHandoff = input.kind === 'executor_handoff'
     const isCoordination = isTargeted || input.kind === 'project_escalation' || input.kind === 'turn_done' || input.kind === 'user_turn_report' || isUserInboxAction || isExecutorHandoff
-    let payload: Record<string, unknown> = { ...(input.payload ?? {}) }
     let quietDeferred = false
     let quietReleaseAt: number | undefined
     let quietCategory: QuietCategory | undefined
@@ -533,7 +680,7 @@ export class ChiefWakes {
         const entity = (['projectId', 'sessionId', 'taskId', 'reminderId', 'ruleId'] as const)
           .map((k) => (typeof payload[k] === 'string' ? [k, payload[k] as string] as const : undefined))
           .find((pair) => pair !== undefined)
-        const targetVal = input.targetAgentId ?? null
+        const targetVal = effectiveTargetAgentId
         const r = await this.db.query<{ n: string }>(
           entity
             ? `SELECT count(*)::text AS n FROM chief_wakes WHERE kind=$1 AND status <> 'dropped' AND created_at >= $2 AND payload->>'${entity[0]}'=$3 AND target_agent_id IS NOT DISTINCT FROM $4`
@@ -572,7 +719,7 @@ export class ChiefWakes {
       `INSERT INTO chief_wakes(kind,dedupe_key,text,priority,available_at,hidden,payload,target_agent_id,created_at,expires_at)
        VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$10)
        ON CONFLICT (dedupe_key) DO NOTHING RETURNING id`,
-      [input.kind, input.dedupeKey ?? null, input.text.slice(0, 24_000), priority, availableAt, input.hidden === true, JSON.stringify(payload), input.targetAgentId ?? null, now, expiresAt])
+      [input.kind, input.dedupeKey ?? null, input.text.slice(0, 24_000), priority, availableAt, input.hidden === true, JSON.stringify(payload), effectiveTargetAgentId, now, expiresAt])
     const id = r.rows[0]?.id
     if (id === undefined) return { skippedReason: 'duplicate' }
     if (!quietDeferred && availableAt <= now) this.notifyEnqueued()
@@ -821,14 +968,7 @@ export class ChiefWakes {
         `SELECT s.id, s.state, COALESCE(s.queued_count, 0) AS queued_count, s.last_at
            FROM sessions s
            LEFT JOIN devices d ON d.id = s.device_id
-          WHERE (
-              s.agent_id = 'chief'
-              OR EXISTS (
-                SELECT 1
-                  FROM jsonb_array_elements(COALESCE(d.node_hello->'agents', '[]'::jsonb)) ag
-                 WHERE ag->>'id' = s.agent_id AND ag->>'kind' = 'super'
-              )
-            )
+          WHERE ${sessionIsChiefSql('s', 'd')}
             AND s.kind = 'normal' AND s.worker = false
             AND s.state IN ('running', 'idle', 'waiting_user')
           ORDER BY CASE WHEN s.state IN ('running', 'waiting_user') OR COALESCE(s.queued_count, 0) > 0 THEN 0 ELSE 1 END, s.last_at DESC
@@ -1015,7 +1155,7 @@ export class ChiefWakes {
           const botRow = (await c.query<{ id: string; state: string; queued_count: number }>(
             `SELECT s.id, s.state, COALESCE(s.queued_count, 0) AS queued_count
                FROM sessions s
-              WHERE s.agent_id=$1 AND s.kind='normal' AND s.worker=false AND s.state<>'archived'
+              WHERE ${sessionMatchesBotSql('$1', 's')} AND s.kind='normal' AND s.worker=false AND s.state<>'archived'
               ORDER BY
                 CASE WHEN EXISTS (SELECT 1 FROM projects p WHERE p.bot_session_id = s.id AND p.status <> 'archived') THEN 0 ELSE 1 END,
                 CASE WHEN s.state IN ('running', 'waiting_user') OR COALESCE(s.queued_count, 0) > 0 THEN 0 ELSE 1 END,
@@ -1091,6 +1231,23 @@ export class ChiefWakes {
               payload = COALESCE(payload, '{}'::jsonb) || jsonb_build_object('sessionBusyDeferred', true)
         WHERE id=$2 AND status='delivered'`,
       [now + Math.max(500, deferMs), id],
+    )
+  }
+
+  /**
+   * Re-queue a delivered wake with a short bounded backoff while PRESERVING `attempts` count
+   * (used for transient cold-start `E_AGENT_UNAVAILABLE` retries before circuit breaker trips).
+   */
+  async deferRetry(id: number, deferMs = 5_000, error?: string): Promise<void> {
+    const now = this.now()
+    await this.db.query(
+      `UPDATE chief_wakes
+          SET status='pending',
+              available_at=$1,
+              last_error=$2,
+              lease_until=NULL
+        WHERE id=$3 AND status='delivered'`,
+      [now + Math.max(500, deferMs), (error ?? '').slice(0, 1_000), id],
     )
   }
 

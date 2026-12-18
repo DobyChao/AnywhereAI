@@ -30,6 +30,7 @@ import {
   WeeklyDigestQuery,
 } from '../digest/weekly.ts'
 import { notifyForAckedWake } from './wake-dispatcher.ts'
+import { sessionIsChiefSql } from '../bots/session-identity.ts'
 import {
   finalizeSuppressedDispatchesAfterStop,
   resolveSuppressOwnerForActor,
@@ -450,14 +451,7 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
       `SELECT s.id
          FROM sessions s
          LEFT JOIN devices d ON d.id = s.device_id
-        WHERE (
-            s.agent_id = 'chief'
-            OR EXISTS (
-              SELECT 1
-                FROM jsonb_array_elements(COALESCE(d.node_hello->'agents', '[]'::jsonb)) ag
-               WHERE ag->>'id' = s.agent_id AND ag->>'kind' = 'super'
-            )
-          )
+        WHERE ${sessionIsChiefSql('s', 'd')}
           AND s.kind = 'normal' AND s.worker = false
           AND (s.state IN ('running', 'waiting_user') OR COALESCE(s.queued_count, 0) > 0)
         LIMIT 1`,

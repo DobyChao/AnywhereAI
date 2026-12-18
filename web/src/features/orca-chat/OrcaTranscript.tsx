@@ -58,16 +58,34 @@ import { openDocQuickPreview } from '../docs/docQuickPreview'
 import { createChatFileMentions, resolveChatFilePath } from '../chat/fileLinks'
 import { OptimisticBubble, PendingWorkHeader, type PendingSend } from '../chat/OptimisticSend'
 import {
+  CHAT_FOLLOW_REARM_PX,
   createProgrammaticScrollMarks,
   distanceFromBottom,
   geometryOf,
+  hasMeasurableViewport,
   nextFollowingEnd,
   readerGestureLeavesEnd,
   shouldShowJumpToLatest,
 } from '../chat/engine/autoscroll'
+import {
+  chatScrollKeyMatchesDeletion,
+  clampRestoredAnchorOffsetY,
+  computeFallbackScrollTop,
+  extractSeqFromKey,
+  loadChatScrollPosition,
+  MAX_SCROLL_ANCHORS,
+  resolveExplicitScrollTarget,
+  resolveSavedScrollTarget,
+  saveChatScrollPosition,
+  subscribeChatScrollDeletion,
+  type ChatScrollTarget,
+  type SavedScrollAnchor,
+  type SavedScrollPosition,
+  type ScrollGroupDescriptor,
+} from './chatScrollMemory'
 import '../chat/chat-ext.css'
 import './orca-chat.css'
-import { ProcessGroup, SubagentNames, UnknownRow, botStepHeadline, type ProcNode } from './OrcaToolRun'
+import { ProcessGroup, SubagentNames, SubagentToolLinks, UnknownRow, botStepHeadline, type ProcNode } from './OrcaToolRun'
 import { AssistantMsg, ChatTimeDivider, HubRow, TurnHeader, UserMsg, goalText } from './OrcaMessageRow'
 import { OrcaSilentDivider } from './OrcaSilentDivider'
 import { collectSilentTurnItems, type SilentRunBlock, type SilentTurnItem } from './silentTurns'
@@ -382,6 +400,92 @@ function findVisibleAnchors(sc: HTMLDivElement, inner: HTMLDivElement): ScrollAn
     scrollTop: sc.scrollTop,
     scrollHeight: sc.scrollHeight,
   }
+}
+
+/** Max older-history chunks fetched automatically when restoring a saved anchor / explicit target older than the initial window. */
+const MAX_AUTO_RESTORE_OLDER_LOADS = 4
+
+function extractGroupPrimarySeq(group: readonly RenderBlockEntry[] | undefined, turns: FoldedTranscript['turns']): number | undefined {
+  if (!group || group.length === 0) return undefined
+  for (let i = 0; i < group.length; i++) {
+    const entry = group[i]!
+    const fromKey = extractSeqFromKey(entry.key)
+    if (fromKey !== undefined) return fromKey
+    if (entry.k === 'node') {
+      const fromId = extractSeqFromKey(entry.n.id)
+      if (fromId !== undefined) return fromId
+      if (entry.n.k === 'assistant') {
+        if (entry.n.seq !== undefined && Number.isSafeInteger(entry.n.seq) && entry.n.seq > 0) return entry.n.seq
+        const endSeq = turns[entry.n.turn]?.endedSeq
+        if (endSeq !== undefined && Number.isSafeInteger(endSeq) && endSeq > 0) return endSeq
+      }
+    } else if (entry.k === 'proc') {
+      for (const pn of entry.nodes) {
+        const s = extractSeqFromKey(pn.id)
+        if (s !== undefined) return s
+      }
+      const pTurn = turnOfBlock(entry)
+      const endSeq = pTurn !== undefined ? turns[pTurn]?.endedSeq : undefined
+      if (endSeq !== undefined && Number.isSafeInteger(endSeq) && endSeq > 0) return endSeq
+    } else if (entry.k === 'silent_run') {
+      for (const item of entry.items) {
+        const endSeq = turns[item.turn]?.endedSeq
+        if (endSeq !== undefined && Number.isSafeInteger(endSeq) && endSeq > 0) return endSeq
+      }
+    }
+  }
+  return undefined
+}
+
+function buildScrollGroupDescriptors(
+  groups: readonly (readonly RenderBlockEntry[])[],
+  turns: FoldedTranscript['turns'],
+): ScrollGroupDescriptor[] {
+  return groups.map((group) => {
+    const keys: string[] = []
+    const seqs: number[] = []
+    const pushKey = (k: string) => { if (k && !keys.includes(k)) keys.push(k) }
+    const pushSeq = (s: number | undefined) => {
+      if (s !== undefined && Number.isSafeInteger(s) && s > 0 && !seqs.includes(s)) seqs.push(s)
+    }
+    for (let i = 0; i < group.length; i++) {
+      const entry = group[i]!
+      pushKey(entry.key)
+      pushSeq(extractSeqFromKey(entry.key))
+      if (entry.k === 'silent_run') {
+        for (const item of entry.items) {
+          pushKey(item.key)
+          if (item.hub) {
+            pushKey(item.hub.id)
+            pushSeq(extractSeqFromKey(item.hub.id))
+          }
+          for (const pn of item.procNodes) {
+            pushKey(pn.id)
+            pushSeq(extractSeqFromKey(pn.id))
+          }
+          pushSeq(item.meta?.endedSeq ?? turns[item.turn]?.endedSeq)
+        }
+        continue
+      }
+      if (entry.k === 'proc') {
+        for (const pn of entry.nodes) {
+          pushKey(pn.id)
+          pushSeq(extractSeqFromKey(pn.id))
+        }
+        const pTurn = turnOfBlock(entry)
+        if (pTurn !== undefined) pushSeq(turns[pTurn]?.endedSeq)
+        continue
+      }
+      const n = entry.n
+      pushKey(n.id)
+      pushSeq(extractSeqFromKey(n.id))
+      if (n.k === 'assistant') {
+        pushSeq(n.seq)
+        pushSeq(turns[n.turn]?.endedSeq)
+      }
+    }
+    return { keys, seqs }
+  })
 }
 
 interface TurnClosureInfo {
@@ -839,6 +943,12 @@ export interface OrcaTranscriptProps {
   onLoadOlder?: () => void
   /** Project awareness for rendering 2-hop Anywhere receipts, Bot routing receipts, and kickoff labels. */
   projectEnv?: ProjectTranscriptEnv
+  /** Stable per-session scope+id key used to remember and restore this conversation's reading position. */
+  scrollMemoryKey?: string
+  /** Optional explicit navigation target (e.g. `?msg=`, `?seq=`, `?find=`) that takes precedence over saved scroll memory. */
+  scrollTarget?: ChatScrollTarget | null
+  /** Called once an explicit one-shot `scrollTarget` has been applied/dismissed so the caller can strip stale query params. */
+  onConsumeScrollTarget?: (token: string) => void
 }
 
 export const OrcaTranscript = memo(function OrcaTranscript({
@@ -868,17 +978,28 @@ export const OrcaTranscript = memo(function OrcaTranscript({
   onOpenWorkSession,
   onOpenAcceptance,
   projectEnv,
+  scrollMemoryKey,
+  scrollTarget = null,
+  onConsumeScrollTarget,
 }: OrcaTranscriptProps) {
   const t = useT()
   const { lang } = useStore()
+  const activePage = useActivePage()
+  const activePageRef = useRef(activePage); activePageRef.current = activePage
   const scroller = useRef<HTMLDivElement>(null)
   const inner = useRef<HTMLDivElement>(null)
   const stick = useRef(true)
+  const landed = useRef(false)
   const [away, setAway] = useState(false)
   const [fresh, setFresh] = useState(0)
   const [railAwake, setRailAwake] = useState(false)
   const [activeRailId, setActiveRailId] = useState<string | null>(null)
   const railTimer = useRef<number | null>(null)
+  const [findOpen, setFindOpen] = useState(false)
+  const [findQuery, setFindQuery] = useState('')
+  const [findIdx, setFindIdx] = useState(0)
+  const findInputRef = useRef<HTMLInputElement | null>(null)
+  const findImeRef = useRef(createImeGuard())
 
   const [collapsedTurns, setCollapsedTurns] = useState<Set<string>>(() => new Set())
   const [expandedTurns, setExpandedTurns] = useState<Set<string>>(() => new Set())
@@ -1289,9 +1410,9 @@ export const OrcaTranscript = memo(function OrcaTranscript({
   const prevDistRef = useRef(0)
 
   // Engage Flow-Spacer virtualization only for genuinely long transcripts (160+ groups) and never toggle modes
-  // mid-prepend while detached.
+  // mid-prepend while detached (still allow initial hydration before `landed` engages virtualization).
   const virtualModeRef = useRef(renderGroups.length > 160)
-  if (!virtualModeRef.current && renderGroups.length > 160 && stick.current) {
+  if (!virtualModeRef.current && renderGroups.length > 160 && (stick.current || !landed.current)) {
     virtualModeRef.current = true
   }
   const useVirtual = virtualModeRef.current && blocks.length > 80
@@ -1315,7 +1436,7 @@ export const OrcaTranscript = memo(function OrcaTranscript({
   const remember = useCallback(() => {
     const sc = scroller.current
     const inn = inner.current
-    if (!sc || !inn || stick.current) { view.current = null; return }
+    if (!sc || !inn || stick.current || !activePageRef.current || !hasMeasurableViewport(sc)) { view.current = null; return }
     view.current = findVisibleAnchors(sc, inn)
   }, [])
 
@@ -1330,9 +1451,112 @@ export const OrcaTranscript = memo(function OrcaTranscript({
   const jumpLastScrollTop = useRef(0)
   const jumpDeadline = useRef(0)
   const jumpSettleFrame = useRef(0)
+  const restoringRef = useRef(false)
+  const restoringOlderRef = useRef(false)
+  const olderProgressRef = useRef<{ groupCount: number; minSeq: number } | null>(null)
+  const restoreFrameRef = useRef(0)
+  const olderAutoLoadsRef = useRef(0)
+  const appliedTargetTokenRef = useRef<string | null>(null)
+  const justHandledTargetRef = useRef(false)
+  const needsVisibilityRepairRef = useRef(false)
+  const hasAuthoritativePositionRef = useRef(false)
+  const deletedKeyRef = useRef<string | null>(null)
+  const lastGoodSnapshotRef = useRef<{ key: string; snap: SavedScrollPosition } | null>(null)
+  const [viewportReadyTick, setViewportReadyTick] = useState(0)
+  const lastScrollerHeightRef = useRef(0)
+  const wasHiddenForResizeRef = useRef(!activePage)
+  const scrollMemoryKeyRef = useRef(scrollMemoryKey); scrollMemoryKeyRef.current = scrollMemoryKey
+  const scrollTargetRef = useRef(scrollTarget); scrollTargetRef.current = scrollTarget
+  const consumeScrollTargetRef = useRef(onConsumeScrollTarget); consumeScrollTargetRef.current = onConsumeScrollTarget
+  const loadingRef = useRef(Boolean(loading)); loadingRef.current = Boolean(loading)
+  const showMessagesRef = useRef(showMessages); showMessagesRef.current = showMessages
+  const renderGroupsRef = useRef(renderGroups); renderGroupsRef.current = renderGroups
   const useVirtualRef = useRef(useVirtual); useVirtualRef.current = useVirtual
   const renderGroupCountRef = useRef(renderGroups.length); renderGroupCountRef.current = renderGroups.length
   const virtualizerRef = useRef(virtualizer); virtualizerRef.current = virtualizer
+
+  const cancelRestoreFrames = useCallback(() => {
+    restoringRef.current = false
+    if (restoreFrameRef.current) {
+      cancelAnimationFrame(restoreFrameRef.current)
+      restoreFrameRef.current = 0
+    }
+  }, [])
+
+  const cancelRestore = useCallback(() => {
+    cancelRestoreFrames()
+    if (restoringOlderRef.current) {
+      restoringOlderRef.current = false
+      olderProgressRef.current = null
+      landed.current = true
+      const pendingTarget = scrollTargetRef.current
+      if (pendingTarget && appliedTargetTokenRef.current !== pendingTarget.token) {
+        appliedTargetTokenRef.current = pendingTarget.token
+        consumeScrollTargetRef.current?.(pendingTarget.token)
+      }
+    }
+  }, [cancelRestoreFrames])
+
+  // Subscribe to scroll-memory deletions so deleting the currently-viewed session/project/bot NEVER
+  // resurrects its scroll position during subsequent scroll events or unmount cleanup.
+  useEffect(() => subscribeChatScrollDeletion((ev) => {
+    const curKey = scrollMemoryKeyRef.current
+    if (!curKey || !chatScrollKeyMatchesDeletion(curKey, ev)) return
+    deletedKeyRef.current = curKey
+    hasAuthoritativePositionRef.current = false
+    if (lastGoodSnapshotRef.current?.key === curKey) lastGoodSnapshotRef.current = null
+  }), [])
+
+  const captureVisibleSnapshot = useCallback((): SavedScrollPosition | null => {
+    const sc = scroller.current
+    const inn = inner.current
+    if (!sc || !inn || !activePageRef.current || !hasMeasurableViewport(sc) || loadingRef.current || !showMessagesRef.current) {
+      return null
+    }
+    const geo = geometryOf(sc)
+    const dist = distanceFromBottom(geo)
+    const atBottom = stick.current || dist <= CHAT_FOLLOW_REARM_PX
+    const maxScroll = Math.max(0, geo.scrollHeight - geo.clientHeight)
+    const scrollRatio = maxScroll > 0 ? Math.min(1, Math.max(0, geo.scrollTop / maxScroll)) : 1
+    let anchors: SavedScrollAnchor[] = []
+    if (!atBottom) {
+      const visible = findVisibleAnchors(sc, inn)
+      if (visible) {
+        const groups = renderGroupsRef.current
+        const curTurns = turnsRef.current
+        anchors = visible.items
+          .filter((it): it is AnchorItem & { key: string } => Boolean(it.key))
+          .slice(0, MAX_SCROLL_ANCHORS)
+          .map((it) => {
+            const seq = it.groupIndex !== null ? extractGroupPrimarySeq(groups[it.groupIndex], curTurns) : undefined
+            return {
+              key: it.key,
+              offsetY: Math.round(it.y * 10) / 10,
+              ...(seq !== undefined ? { seq } : {}),
+              ...(it.groupIndex !== null ? { groupIndex: it.groupIndex } : {}),
+            }
+          })
+      }
+    }
+    return {
+      v: 1,
+      atBottom,
+      scrollTop: Math.round(geo.scrollTop * 10) / 10,
+      scrollRatio: Math.round(scrollRatio * 10_000) / 10_000,
+      anchors,
+      updatedAt: Date.now(),
+    }
+  }, [])
+
+  const persistCurrentPosition = useCallback((flush = false): void => {
+    const key = scrollMemoryKeyRef.current
+    if (!key || key === deletedKeyRef.current || !landed.current || restoringRef.current || restoringOlderRef.current) return
+    const snap = captureVisibleSnapshot()
+    if (!snap) return
+    hasAuthoritativePositionRef.current = true
+    lastGoodSnapshotRef.current = { key, snap }
+    saveChatScrollPosition(key, snap, flush ? { flush: true } : undefined)
+  }, [captureVisibleSnapshot])
 
   const cancelJumpToBottom = useCallback(() => {
     jumpingToBottom.current = false
@@ -1345,9 +1569,11 @@ export const OrcaTranscript = memo(function OrcaTranscript({
   const prepareSilentExpand = useCallback(() => {
     cancelSnapBack()
     cancelJumpToBottom()
+    cancelRestore()
     stick.current = false
+    hasAuthoritativePositionRef.current = true
     remember()
-  }, [cancelJumpToBottom, cancelSnapBack, remember])
+  }, [cancelJumpToBottom, cancelRestore, cancelSnapBack, remember])
 
   const toggleTurn = useCallback((turn: number): void => {
     const curTurns = turnsRef.current
@@ -1357,6 +1583,7 @@ export const OrcaTranscript = memo(function OrcaTranscript({
       : collapsedTurnsRef.current.has(k)
     cancelSnapBack()
     cancelJumpToBottom()
+    cancelRestore()
     // Expanding a collapsed turn inserts process rows below the clicked TurnHeader; detach auto-stick
     // first so ResizeObserver does not immediately yank the viewport back to scrollHeight past them.
     if (willExpand) stick.current = false
@@ -1366,11 +1593,12 @@ export const OrcaTranscript = memo(function OrcaTranscript({
     } else {
       setCollapsedTurns((prev) => { const next = new Set(prev); next.has(k) ? next.delete(k) : next.add(k); return next })
     }
-  }, [cancelJumpToBottom, cancelSnapBack, remember])
+  }, [cancelJumpToBottom, cancelRestore, cancelSnapBack, remember])
 
   const toBottom = useCallback((smooth = false) => {
     cancelSnapBack()
     cancelJumpToBottom()
+    cancelRestore()
     const el = scroller.current
     if (!el) return
     const geo = geometryOf(el)
@@ -1383,12 +1611,33 @@ export const OrcaTranscript = memo(function OrcaTranscript({
     // jump straight to the last index and run a brief rAF settle pass so newly measured tail rows land cleanly at dist=0.
     const wantSmooth = smooth && !reducedMotion && (!isVirtual || dist <= el.clientHeight * 1.5)
 
+    landed.current = true
     stick.current = true
+    hasAuthoritativePositionRef.current = true
     view.current = null
     prevDistRef.current = 0
     topLoadArmed.current = true
     setAway(false)
     setFresh(0)
+
+    const key = scrollMemoryKeyRef.current
+    const canMeasure = activePageRef.current && hasMeasurableViewport(el)
+    if (key && key !== deletedKeyRef.current && canMeasure && !loadingRef.current) {
+      const bottomSnap: SavedScrollPosition = {
+        v: 1,
+        atBottom: true,
+        scrollTop: Math.max(0, el.scrollHeight - el.clientHeight),
+        scrollRatio: 1,
+        anchors: [],
+        updatedAt: Date.now(),
+      }
+      lastGoodSnapshotRef.current = { key, snap: bottomSnap }
+      saveChatScrollPosition(key, bottomSnap, { flush: true })
+    }
+
+    // Never write DOM `scrollTop` or spin a settle rAF loop on a hidden keep-alive / collapsed viewport:
+    // `stick.current = true` ensures the visibility repair effect pins cleanly to the tail upon return.
+    if (!canMeasure) return
 
     if (wantSmooth) {
       const target = Math.max(0, el.scrollHeight - el.clientHeight)
@@ -1464,7 +1713,172 @@ export const OrcaTranscript = memo(function OrcaTranscript({
       }
     }
     jumpSettleFrame.current = requestAnimationFrame(settleInstant)
-  }, [cancelJumpToBottom, cancelSnapBack, progMarks])
+  }, [cancelJumpToBottom, cancelRestore, cancelSnapBack, progMarks])
+
+  const finishRestore = useCallback((persistResult: boolean) => {
+    restoringRef.current = false
+    restoreFrameRef.current = 0
+    const sc = scroller.current
+    if (!sc || !activePageRef.current || !hasMeasurableViewport(sc)) return
+    remember()
+    const geo = geometryOf(sc)
+    prevDistRef.current = distanceFromBottom(geo)
+    setAway(shouldShowJumpToLatest(stick.current, geo))
+    topLoadArmed.current = sc.scrollTop > 48
+    if (persistResult) {
+      hasAuthoritativePositionRef.current = true
+      persistCurrentPosition(false)
+    }
+  }, [persistCurrentPosition, remember])
+
+  /** Restore a saved anchor/offset (or center an explicit jump target) across both non-virtual and virtualized transcripts. */
+  const applyAnchorOrOffsetRestore = useCallback((
+    plan:
+      | { kind: 'anchor'; groupIndex: number; key: string; offsetY: number; center?: boolean }
+      | { kind: 'offset'; scrollTop: number; scrollRatio: number },
+    opts?: { persistOnFinish?: boolean; fallback?: { scrollTop: number; scrollRatio: number } },
+  ) => {
+    const sc = scroller.current
+    const inn = inner.current
+    if (!sc || !inn || !activePageRef.current || !hasMeasurableViewport(sc)) return
+    cancelSnapBack()
+    cancelJumpToBottom()
+    cancelRestoreFrames()
+    restoringOlderRef.current = false
+    olderProgressRef.current = null
+    landed.current = true
+    stick.current = false
+    restoringRef.current = true
+    view.current = null
+    const persistOnFinish = opts?.persistOnFinish ?? false
+    const isVirtual = useVirtualRef.current
+
+    if (plan.kind === 'offset') {
+      const applyOffset = (): boolean => {
+        const s = scroller.current
+        if (!s || !activePageRef.current || !hasMeasurableViewport(s)) return false
+        const maxScroll = Math.max(0, s.scrollHeight - s.clientHeight)
+        const targetTop = computeFallbackScrollTop(plan.scrollTop, plan.scrollRatio, maxScroll)
+        const moved = Math.abs(targetTop - s.scrollTop) > 0.5
+        if (moved) {
+          progMarks.mark(targetTop)
+          s.scrollTop = targetTop
+        }
+        return moved
+      }
+      applyOffset()
+      let framesLeft = isVirtual ? 12 : 4
+      let stableFrames = 0
+      const settleOffset = () => {
+        restoreFrameRef.current = 0
+        if (!restoringRef.current) return
+        const s = scroller.current
+        if (!s || !activePageRef.current || !hasMeasurableViewport(s)) { restoringRef.current = false; return }
+        const moved = applyOffset()
+        if (!moved) {
+          stableFrames++
+          if (stableFrames >= 2) { finishRestore(persistOnFinish); return }
+        } else {
+          stableFrames = 0
+        }
+        framesLeft--
+        if (framesLeft > 0) restoreFrameRef.current = requestAnimationFrame(settleOffset)
+        else finishRestore(persistOnFinish)
+      }
+      restoreFrameRef.current = requestAnimationFrame(settleOffset)
+      return
+    }
+
+    const alignDom = (): { found: boolean; moved: boolean } => {
+      const s = scroller.current
+      const container = inner.current
+      if (!s || !container || !activePageRef.current || !hasMeasurableViewport(s)) return { found: false, moved: false }
+      const el = findDirectAnchorByKey(container, plan.key)
+        ?? container.querySelector(`[data-orca-gidx="${plan.groupIndex}"]`)
+      if (!el) return { found: false, moved: false }
+      const elRect = el.getBoundingClientRect()
+      if (elRect.height <= 0) return { found: false, moved: false }
+      const scRect = s.getBoundingClientRect()
+      const targetOffsetY = plan.center
+        ? Math.max(16, (s.clientHeight - elRect.height) / 2)
+        : clampRestoredAnchorOffsetY(plan.offsetY, elRect.height, s.clientHeight)
+      const delta = (elRect.top - scRect.top) - targetOffsetY
+      if (Math.abs(delta) <= 0.5) return { found: true, moved: false }
+      const maxScroll = Math.max(0, s.scrollHeight - s.clientHeight)
+      const prevTop = s.scrollTop
+      const nextTop = Math.max(0, Math.min(maxScroll, prevTop + delta))
+      progMarks.mark(nextTop)
+      s.scrollTop = nextTop
+      return { found: true, moved: Math.abs(s.scrollTop - prevTop) > 0.5 }
+    }
+
+    let everFound = false
+    if (isVirtual) {
+      const firstHit = alignDom()
+      if (firstHit.found) {
+        everFound = true
+      } else {
+        try {
+          virtualizerRef.current.scrollToIndex(plan.groupIndex, { align: plan.center ? 'center' : 'start', behavior: 'auto' })
+        } catch {
+          // Virtualizer not measured yet; settle loop retries on the next frame
+        }
+        progMarks.mark(sc.scrollTop)
+      }
+    } else {
+      const firstHit = alignDom()
+      if (firstHit.found) everFound = true
+    }
+
+    let framesLeft = isVirtual ? 28 : 12
+    let stableFrames = 0
+    let nudgesLeft = isVirtual ? 3 : 0
+    const deadline = Date.now() + (isVirtual ? 900 : 450)
+    const settleAnchor = () => {
+      restoreFrameRef.current = 0
+      if (!restoringRef.current) return
+      const s = scroller.current
+      if (!s || !activePageRef.current || !hasMeasurableViewport(s)) { restoringRef.current = false; return }
+      const res = alignDom()
+      if (!res.found) {
+        stableFrames = 0
+        if (useVirtualRef.current && nudgesLeft > 0) {
+          nudgesLeft--
+          try {
+            virtualizerRef.current.scrollToIndex(plan.groupIndex, { align: plan.center ? 'center' : 'start', behavior: 'auto' })
+          } catch { /* retry next frame */ }
+          progMarks.mark(s.scrollTop)
+        }
+      } else {
+        everFound = true
+        if (!res.moved) {
+          stableFrames++
+          if (stableFrames >= 3) {
+            finishRestore(persistOnFinish)
+            return
+          }
+        } else {
+          stableFrames = 0
+        }
+      }
+      framesLeft--
+      if (framesLeft > 0 && Date.now() < deadline) {
+        restoreFrameRef.current = requestAnimationFrame(settleAnchor)
+      } else {
+        if (!everFound && opts?.fallback) {
+          const maxScroll = Math.max(0, s.scrollHeight - s.clientHeight)
+          const fbTop = computeFallbackScrollTop(opts.fallback.scrollTop, opts.fallback.scrollRatio, maxScroll)
+          if (Math.abs(fbTop - s.scrollTop) > 0.5) {
+            progMarks.mark(fbTop)
+            s.scrollTop = fbTop
+          }
+        }
+        // Never overwrite a valid saved anchor with an unaligned position if the target never mounted.
+        finishRestore(everFound && persistOnFinish)
+      }
+    }
+    restoreFrameRef.current = requestAnimationFrame(settleAnchor)
+  }, [cancelJumpToBottom, cancelRestoreFrames, cancelSnapBack, finishRestore, progMarks])
 
   const loadOlderNow = useCallback(() => {
     lastOlderLoad.current = Date.now()
@@ -1473,8 +1887,26 @@ export const OrcaTranscript = memo(function OrcaTranscript({
     onLoadOlder?.()
   }, [onLoadOlder, remember])
 
+  const interruptRestoreByUser = useCallback(() => {
+    if (!restoringRef.current && !restoringOlderRef.current) return
+    cancelRestore()
+    hasAuthoritativePositionRef.current = true
+    remember()
+    const el = scroller.current
+    if (el && activePageRef.current && hasMeasurableViewport(el)) {
+      const geo = geometryOf(el)
+      prevDistRef.current = distanceFromBottom(geo)
+      setAway(shouldShowJumpToLatest(stick.current, geo))
+    }
+  }, [cancelRestore, remember])
+
+  const onPointerDown = useCallback(() => {
+    interruptRestoreByUser()
+  }, [interruptRestoreByUser])
+
   const onWheel = useCallback((e: ReactWheelEvent<HTMLDivElement>) => {
     cancelSnapBack()
+    interruptRestoreByUser()
     const el = scroller.current
     if (!el) return
     if (e.deltaY < 0) cancelJumpToBottom()
@@ -1490,13 +1922,14 @@ export const OrcaTranscript = memo(function OrcaTranscript({
         loadOlderNow()
       }
     }
-  }, [cancelJumpToBottom, cancelSnapBack, hasMoreHistory, loadingHistory, loadOlderNow, onLoadOlder])
+  }, [cancelJumpToBottom, cancelSnapBack, hasMoreHistory, interruptRestoreByUser, loadingHistory, loadOlderNow, onLoadOlder])
 
   const touchStartY = useRef<number | null>(null)
   const onTouchStart = useCallback((e: ReactTouchEvent<HTMLDivElement>) => {
     touchActive.current = true
     touchStartY.current = e.touches[0]?.clientY ?? null
     cancelJumpToBottom()
+    interruptRestoreByUser()
     const el = scroller.current
     if (!el) return
     if (stick.current && readerGestureLeavesEnd({ kind: 'touch-drag' }, geometryOf(el))) {
@@ -1506,7 +1939,7 @@ export const OrcaTranscript = memo(function OrcaTranscript({
     if (!loadingHistory && Date.now() - lastOlderLoad.current > 600) {
       topLoadArmed.current = true
     }
-  }, [cancelJumpToBottom, loadingHistory])
+  }, [cancelJumpToBottom, interruptRestoreByUser, loadingHistory])
 
   const onTouchMove = useCallback((e: ReactTouchEvent<HTMLDivElement>) => {
     const startY = touchStartY.current
@@ -1528,7 +1961,14 @@ export const OrcaTranscript = memo(function OrcaTranscript({
   }, [])
 
   const onKeyDown = useCallback((e: ReactKeyboardEvent<HTMLDivElement>) => {
-    cancelSnapBack()
+    const isScrollKey = !e.metaKey && !e.ctrlKey && !e.altKey && (
+      e.key === 'ArrowUp' || e.key === 'ArrowDown' || e.key === 'PageUp' || e.key === 'PageDown'
+      || e.key === 'Home' || e.key === 'End' || e.key === ' '
+    )
+    if (isScrollKey) {
+      cancelSnapBack()
+      interruptRestoreByUser()
+    }
     const el = scroller.current
     if (!el) return
     if (stick.current && readerGestureLeavesEnd({ kind: 'key', key: e.key, shift: e.shiftKey }, geometryOf(el))) {
@@ -1544,13 +1984,14 @@ export const OrcaTranscript = memo(function OrcaTranscript({
         loadOlderNow()
       }
     }
-  }, [cancelJumpToBottom, cancelSnapBack, hasMoreHistory, loadingHistory, loadOlderNow, onLoadOlder])
+  }, [cancelJumpToBottom, cancelSnapBack, hasMoreHistory, interruptRestoreByUser, loadingHistory, loadOlderNow, onLoadOlder])
 
   const railItemsRef = useRef(railItems); railItemsRef.current = railItems
 
   const onScroll = useCallback(() => {
     const el = scroller.current
-    if (!el) return
+    if (!el || !activePageRef.current || !hasMeasurableViewport(el)) return
+    const isRestoring = restoringRef.current || restoringOlderRef.current
     const geo = geometryOf(el)
     const dist = distanceFromBottom(geo)
     const programmatic = progMarks.consume(geo.scrollTop)
@@ -1566,7 +2007,7 @@ export const OrcaTranscript = memo(function OrcaTranscript({
             jumpingToBottom.current = false
           }
         }
-      } else if (!programmatic && (dist > 80 || (geo.scrollTop <= 32 && hasMoreHistory && geo.scrollHeight > geo.clientHeight))) {
+      } else if (!programmatic && (dist > 80 || (geo.scrollTop <= 32 && dist > CHAT_FOLLOW_REARM_PX && geo.scrollHeight > geo.clientHeight))) {
         stick.current = false
       }
     } else {
@@ -1575,7 +2016,7 @@ export const OrcaTranscript = memo(function OrcaTranscript({
         programmatic,
         geometry: geo,
         previousDistanceFromEnd: prevDistRef.current,
-        settling: loadingHistory,
+        settling: loadingHistory || isRestoring,
       })
       if (rearmed) stick.current = true
     }
@@ -1583,8 +2024,11 @@ export const OrcaTranscript = memo(function OrcaTranscript({
     const showJump = shouldShowJumpToLatest(stick.current, geo)
     setAway(showJump)
     if (stick.current || !showJump) setFresh(0)
-    if (!loadingHistory && el.scrollTop > 48) topLoadArmed.current = true
+    if (!loadingHistory && !isRestoring && el.scrollTop > 48) topLoadArmed.current = true
     remember()
+    if (landed.current && !isRestoring) {
+      persistCurrentPosition(false)
+    }
 
     // Wake right-edge rail briefly on reader scroll (desktop >= 2 turns)
     if (railItemsRef.current.length >= 2) {
@@ -1604,24 +2048,91 @@ export const OrcaTranscript = memo(function OrcaTranscript({
       }
     }
 
-    if (!programmatic && topLoadArmed.current && el.scrollTop <= 32 && !stick.current && hasMoreHistory && !loadingHistory && onLoadOlder !== undefined
+    if (!programmatic && !isRestoring && topLoadArmed.current && el.scrollTop <= 32 && !stick.current && hasMoreHistory && !loadingHistory && onLoadOlder !== undefined
       && Date.now() - lastOlderLoad.current > 600) {
       loadOlderNow()
     }
-  }, [cancelJumpToBottom, hasMoreHistory, loadingHistory, loadOlderNow, onLoadOlder, progMarks, remember])
+  }, [cancelJumpToBottom, hasMoreHistory, loadingHistory, loadOlderNow, onLoadOlder, persistCurrentPosition, progMarks, remember])
 
-  useEffect(() => () => {
+  // Flush final reading position when `scrollMemoryKey` changes on the same mounted instance.
+  // CRITICAL: React has ALREADY committed the new session's DOM and updated render refs before this
+  // effect runs, so we MUST ONLY flush `lastGoodSnapshotRef` verified to belong to `prevKey` (NEVER
+  // read the new session's DOM via `captureVisibleSnapshot()`!), and reset ALL per-session state cleanly.
+  const prevScrollMemoryKeyRef = useRef(scrollMemoryKey)
+  useLayoutEffect(() => {
+    const prevKey = prevScrollMemoryKeyRef.current
+    if (prevKey === scrollMemoryKey) return
+    prevScrollMemoryKeyRef.current = scrollMemoryKey
+    if (
+      prevKey
+      && prevKey !== deletedKeyRef.current
+      && landed.current
+      && !restoringRef.current
+      && !restoringOlderRef.current
+      && hasAuthoritativePositionRef.current
+      && lastGoodSnapshotRef.current?.key === prevKey
+    ) {
+      saveChatScrollPosition(prevKey, lastGoodSnapshotRef.current.snap, { flush: true })
+    }
+    cancelSnapBack()
+    cancelJumpToBottom()
+    cancelRestoreFrames()
+    restoringOlderRef.current = false
+    olderProgressRef.current = null
+    landed.current = false
+    hasAuthoritativePositionRef.current = false
+    deletedKeyRef.current = null
+    olderAutoLoadsRef.current = 0
+    appliedTargetTokenRef.current = null
+    justHandledTargetRef.current = false
+    needsVisibilityRepairRef.current = false
+    lastGoodSnapshotRef.current = null
+    stick.current = true
+    view.current = null
+    prevDistRef.current = 0
+    lastOlderLoad.current = 0
+    topLoadArmed.current = true
+    prevHeadKeys.current = []
+    prevGroupCount.current = 0
+    prevLastGroupKey.current = null
+    prevLoadingHistory.current = false
+    virtualModeRef.current = renderGroupsRef.current.length > 160
+    unreadTracker.current = createUnreadReplyTrackerState([], {}, false)
+    progMarks.clear()
+    setAway(false)
+    setFresh(0)
+  }, [scrollMemoryKey, cancelJumpToBottom, cancelRestoreFrames, cancelSnapBack, progMarks])
+
+  // Unmount flush runs in `useLayoutEffect` cleanup (while `scroller.current` is still live & measurable in DOM)
+  // and is guarded by `deletedKeyRef` + `hasAuthoritativePositionRef` + key-tagged `lastGoodSnapshotRef`.
+  useLayoutEffect(() => () => {
+    const key = scrollMemoryKeyRef.current
+    const canFlush = Boolean(key && landed.current && !restoringRef.current)
+      && !restoringOlderRef.current
+      && key !== deletedKeyRef.current
+      && hasAuthoritativePositionRef.current
+    const lastGood = lastGoodSnapshotRef.current
+    const cachedSnap = canFlush && lastGood !== null && lastGood.key === key ? lastGood.snap : null
+    const finalSnap = canFlush ? (captureVisibleSnapshot() ?? cachedSnap) : null
     if (railTimer.current !== null) window.clearTimeout(railTimer.current)
     cancelSnapBack()
     cancelJumpToBottom()
-  }, [cancelJumpToBottom, cancelSnapBack])
+    cancelRestoreFrames()
+    restoringOlderRef.current = false
+    olderProgressRef.current = null
+    if (key && finalSnap) {
+      saveChatScrollPosition(key, finalSnap, { flush: true })
+    }
+  }, [cancelJumpToBottom, cancelRestoreFrames, cancelSnapBack, captureVisibleSnapshot])
 
   const onSelectRail = useCallback((item: RailTurnItem) => {
     cancelSnapBack()
     cancelJumpToBottom()
+    cancelRestore()
     const sc = scroller.current
     if (!sc) return
     stick.current = false
+    hasAuthoritativePositionRef.current = true
     setActiveRailId(item.id)
     if (useVirtual) {
       virtualizer.scrollToIndex(item.groupIndex, { align: 'start', behavior: 'smooth' })
@@ -1629,13 +2140,262 @@ export const OrcaTranscript = memo(function OrcaTranscript({
     }
     const target = sc.querySelector(`[data-orca-gidx="${item.groupIndex}"]`)
     if (target) target.scrollIntoView({ block: 'start', behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' })
-  }, [cancelJumpToBottom, cancelSnapBack, useVirtual, virtualizer])
+  }, [cancelJumpToBottom, cancelRestore, cancelSnapBack, useVirtual, virtualizer])
 
-  // Land at tail ONCE per mounted conversation
-  const landed = useRef(false)
+  // Initial landing / scroll-memory restoration / explicit external jump target.
+  // Waits until messages are actually rendered into a visible measurable viewport so async cold loads or
+  // hidden keep-alive tabs never falsely land at 0 or overwrite a saved historical position.
   useLayoutEffect(() => {
-    if (!landed.current && !loading && nodes.length > 0) { landed.current = true; toBottom() }
-  }, [loading, nodes.length, toBottom])
+    if (!scrollTarget) appliedTargetTokenRef.current = null
+    const sc = scroller.current
+    if (loading || !showMessages || !activePage || !hasMeasurableViewport(sc)) return
+
+    const minSeqOf = (descs: readonly ScrollGroupDescriptor[]): number => {
+      let min = Number.POSITIVE_INFINITY
+      for (let i = 0; i < descs.length; i++) {
+        for (const s of descs[i]!.seqs) if (s < min) min = s
+      }
+      return min
+    }
+
+    const tryAutoLoadOlder = (descs: readonly ScrollGroupDescriptor[]): boolean => {
+      if (loadingHistory) {
+        restoringOlderRef.current = true
+        stick.current = false
+        return true
+      }
+      const curMinSeq = minSeqOf(descs)
+      const prevProg = olderProgressRef.current
+      // Stop immediately if a previous auto-load completed with zero progress (e.g. network error or empty batch).
+      if (prevProg !== null && renderGroups.length <= prevProg.groupCount && curMinSeq >= prevProg.minSeq) {
+        restoringOlderRef.current = false
+        olderProgressRef.current = null
+        return false
+      }
+      if (hasMoreHistory && onLoadOlder && olderAutoLoadsRef.current < MAX_AUTO_RESTORE_OLDER_LOADS) {
+        restoringOlderRef.current = true
+        stick.current = false
+        olderAutoLoadsRef.current++
+        olderProgressRef.current = { groupCount: renderGroups.length, minSeq: curMinSeq }
+        loadOlderNow()
+        return true
+      }
+      restoringOlderRef.current = false
+      olderProgressRef.current = null
+      return false
+    }
+
+    // 1) Explicit external target (`?msg=`, `?anchor=`, `?seq=`, `?find=`, `?bottom=1`) overrides saved scroll memory.
+    if (scrollTarget && appliedTargetTokenRef.current !== scrollTarget.token) {
+      if (scrollTarget.toBottom) {
+        appliedTargetTokenRef.current = scrollTarget.token
+        justHandledTargetRef.current = true
+        restoringOlderRef.current = false
+        olderProgressRef.current = null
+        landed.current = true
+        toBottom()
+        consumeScrollTargetRef.current?.(scrollTarget.token)
+        return
+      }
+      if (scrollTarget.findQuery) {
+        appliedTargetTokenRef.current = scrollTarget.token
+        justHandledTargetRef.current = true
+        restoringOlderRef.current = false
+        olderProgressRef.current = null
+        landed.current = true
+        stick.current = false
+        hasAuthoritativePositionRef.current = true
+        cancelRestoreFrames()
+        setFindOpen(true)
+        setFindQuery(scrollTarget.findQuery)
+        setFindIdx(0)
+        remember()
+        const geo = geometryOf(sc)
+        prevDistRef.current = distanceFromBottom(geo)
+        setAway(shouldShowJumpToLatest(false, geo))
+        consumeScrollTargetRef.current?.(scrollTarget.token)
+        return
+      }
+      if (scrollTarget.anchorKey || scrollTarget.seq !== undefined) {
+        const descriptors = buildScrollGroupDescriptors(renderGroups, turns)
+        const resolved = resolveExplicitScrollTarget(scrollTarget, descriptors)
+        if (resolved.kind === 'match') {
+          appliedTargetTokenRef.current = scrollTarget.token
+          justHandledTargetRef.current = true
+          applyAnchorOrOffsetRestore(
+            { kind: 'anchor', groupIndex: resolved.groupIndex, key: resolved.key, offsetY: 0, center: true },
+            { persistOnFinish: true },
+          )
+          consumeScrollTargetRef.current?.(scrollTarget.token)
+          return
+        }
+        if (resolved.kind === 'need_older' && tryAutoLoadOlder(descriptors)) {
+          return
+        }
+        appliedTargetTokenRef.current = scrollTarget.token
+        justHandledTargetRef.current = true
+        restoringOlderRef.current = false
+        olderProgressRef.current = null
+        if (!landed.current) {
+          landed.current = true
+          toBottom()
+        }
+        consumeScrollTargetRef.current?.(scrollTarget.token)
+        return
+      }
+    }
+
+    if (landed.current) return
+    if (nodes.length === 0 && !pendingSend) return
+
+    // 2) Explicit optimistic send (draft handover) always starts at the bottom.
+    if (pendingSend) {
+      restoringOlderRef.current = false
+      olderProgressRef.current = null
+      landed.current = true
+      toBottom()
+      return
+    }
+
+    // 3) Per-session scroll memory restoration (distinguishes `atBottom` vs historical reading anchor).
+    const saved = scrollMemoryKey ? loadChatScrollPosition(scrollMemoryKey) : null
+    if (!saved || saved.atBottom) {
+      restoringOlderRef.current = false
+      olderProgressRef.current = null
+      landed.current = true
+      toBottom()
+      return
+    }
+
+    const descriptors = buildScrollGroupDescriptors(renderGroups, turns)
+    const plan = resolveSavedScrollTarget(saved, descriptors)
+    if (plan.kind === 'bottom') {
+      restoringOlderRef.current = false
+      olderProgressRef.current = null
+      landed.current = true
+      toBottom()
+      return
+    }
+    if (plan.kind === 'need_older') {
+      if (tryAutoLoadOlder(descriptors)) return
+      applyAnchorOrOffsetRestore(
+        { kind: 'offset', scrollTop: plan.fallbackScrollTop, scrollRatio: plan.fallbackScrollRatio },
+        { persistOnFinish: false },
+      )
+      return
+    }
+    applyAnchorOrOffsetRestore(plan, {
+      persistOnFinish: true,
+      fallback: { scrollTop: saved.scrollTop, scrollRatio: saved.scrollRatio },
+    })
+  }, [
+    activePage,
+    applyAnchorOrOffsetRestore,
+    cancelRestoreFrames,
+    hasMoreHistory,
+    loading,
+    loadingHistory,
+    loadOlderNow,
+    nodes.length,
+    onLoadOlder,
+    pendingSend,
+    remember,
+    renderGroups,
+    scrollMemoryKey,
+    scrollTarget,
+    showMessages,
+    toBottom,
+    turns,
+    viewportReadyTick,
+  ])
+
+  // Keep-alive tab / fullscreen-inspector visibility switches (Chat → Inbox/Docs/Fullscreen Inspector → Chat):
+  // Flush last valid visible snapshot on hide (never read from `content-visibility: hidden` / `display: none` DOM),
+  // and on return either re-pin to newest bottom (`stick === true`) or repair scroll if the browser reset `scrollTop`.
+  const prevActivePageRef = useRef(activePage)
+  useLayoutEffect(() => {
+    const wasActive = prevActivePageRef.current
+    prevActivePageRef.current = activePage
+    if (!activePage) {
+      justHandledTargetRef.current = false
+      if (wasActive) {
+        wasHiddenForResizeRef.current = true
+        needsVisibilityRepairRef.current = false
+        cancelRestoreFrames()
+        const key = scrollMemoryKeyRef.current
+        if (
+          key
+          && key !== deletedKeyRef.current
+          && landed.current
+          && hasAuthoritativePositionRef.current
+          && lastGoodSnapshotRef.current?.key === key
+        ) {
+          saveChatScrollPosition(key, lastGoodSnapshotRef.current.snap, { flush: true })
+        }
+      }
+      return
+    }
+    const handledTargetThisCommit = justHandledTargetRef.current
+    justHandledTargetRef.current = false
+    if (wasActive && !needsVisibilityRepairRef.current) return
+    if (handledTargetThisCommit) {
+      needsVisibilityRepairRef.current = false
+      return
+    }
+    if (!landed.current || restoringRef.current || restoringOlderRef.current) return
+    const sc = scroller.current
+    const inn = inner.current
+    if (!sc || !inn || !showMessages || !hasMeasurableViewport(sc)) {
+      needsVisibilityRepairRef.current = true
+      return
+    }
+    needsVisibilityRepairRef.current = false
+    wasHiddenForResizeRef.current = false
+    lastScrollerHeightRef.current = sc.clientHeight
+    if (stick.current) {
+      toBottom()
+      return
+    }
+    const cachedForKey = scrollMemoryKey && lastGoodSnapshotRef.current?.key === scrollMemoryKey
+      ? lastGoodSnapshotRef.current.snap
+      : null
+    const saved = cachedForKey ?? (scrollMemoryKey ? loadChatScrollPosition(scrollMemoryKey) : null)
+    if (!saved || saved.atBottom) return
+    const firstAnchor = saved.anchors[0]
+    if (firstAnchor) {
+      const el = findDirectAnchorByKey(inn, firstAnchor.key)
+      if (el && el.getBoundingClientRect().height > 0) {
+        const curY = el.getBoundingClientRect().top - sc.getBoundingClientRect().top
+        const expectedY = clampRestoredAnchorOffsetY(firstAnchor.offsetY, el.getBoundingClientRect().height, sc.clientHeight)
+        if (Math.abs(curY - expectedY) <= 2) {
+          remember()
+          const geo = geometryOf(sc)
+          prevDistRef.current = distanceFromBottom(geo)
+          setAway(shouldShowJumpToLatest(stick.current, geo))
+          return
+        }
+      }
+    } else if (Math.abs(sc.scrollTop - saved.scrollTop) <= 2) {
+      remember()
+      const geo = geometryOf(sc)
+      prevDistRef.current = distanceFromBottom(geo)
+      setAway(shouldShowJumpToLatest(stick.current, geo))
+      return
+    }
+    const descriptors = buildScrollGroupDescriptors(renderGroups, turns)
+    const plan = resolveSavedScrollTarget(saved, descriptors)
+    if (plan.kind === 'anchor' || plan.kind === 'offset') {
+      applyAnchorOrOffsetRestore(plan, {
+        persistOnFinish: false,
+        fallback: { scrollTop: saved.scrollTop, scrollRatio: saved.scrollRatio },
+      })
+    } else if (plan.kind === 'need_older') {
+      applyAnchorOrOffsetRestore(
+        { kind: 'offset', scrollTop: plan.fallbackScrollTop, scrollRatio: plan.fallbackScrollRatio },
+        { persistOnFinish: false },
+      )
+    }
+  }, [activePage, applyAnchorOrOffsetRestore, cancelRestoreFrames, remember, renderGroups, scrollMemoryKey, showMessages, toBottom, turns, viewportReadyTick])
 
   const prevCollapsedTurns = useRef(collapsedTurns)
   const prevExpandedTurns = useRef(expandedTurns)
@@ -1684,7 +2444,7 @@ export const OrcaTranscript = memo(function OrcaTranscript({
     }
 
     const v = view.current
-    if (!sc || !inn || !v || stick.current) return
+    if (!sc || !inn || !v || stick.current || restoringRef.current || restoringOlderRef.current || !activePageRef.current || !hasMeasurableViewport(sc)) return
 
     // Fast path while scrolled up in virtualized mode during pure tail streaming:
     // nothing above the viewport prepended or folded and scrollTop didn't move — avoid forced layout reads every delta.
@@ -1785,9 +2545,12 @@ export const OrcaTranscript = memo(function OrcaTranscript({
     }
 
     if (!loadingHistory && sc.scrollTop > 48) topLoadArmed.current = true
-    if (foldChanged) setAway(shouldShowJumpToLatest(stick.current, geometryOf(sc)))
+    if (foldChanged) {
+      setAway(shouldShowJumpToLatest(stick.current, geometryOf(sc)))
+      persistCurrentPosition(false)
+    }
     remember()
-  }, [renderGroups, loadingHistory, collapsedTurns, expandedTurns, cancelSnapBack, progMarks, remember, useVirtual, virtualizer])
+  }, [renderGroups, loadingHistory, collapsedTurns, expandedTurns, cancelSnapBack, persistCurrentPosition, progMarks, remember, useVirtual, virtualizer])
 
   // Content height growth (streaming tokens, image load, above-viewport child disclosure toggle)
   useEffect(() => {
@@ -1795,13 +2558,16 @@ export const OrcaTranscript = memo(function OrcaTranscript({
     if (!el || typeof ResizeObserver === 'undefined') return
     let frame = 0
     const ro = new ResizeObserver(() => {
+      const scCur = scroller.current
+      if (!activePageRef.current || !hasMeasurableViewport(scCur) || restoringRef.current || restoringOlderRef.current) return
       if (stick.current && !touchActive.current) {
         if (!frame) {
           frame = requestAnimationFrame(() => {
             frame = 0
-            if (stick.current && !touchActive.current) {
-              const s = scroller.current
-              if (s) { progMarks.mark(Math.max(0, s.scrollHeight - s.clientHeight)); s.scrollTop = s.scrollHeight }
+            const s = scroller.current
+            if (stick.current && !touchActive.current && activePageRef.current && hasMeasurableViewport(s) && !restoringRef.current && !restoringOlderRef.current) {
+              progMarks.mark(Math.max(0, s.scrollHeight - s.clientHeight))
+              s.scrollTop = s.scrollHeight
             }
           })
         }
@@ -1809,7 +2575,7 @@ export const OrcaTranscript = memo(function OrcaTranscript({
         // Detached non-virtual reader: if a child disclosure row / image ABOVE the viewport resized, restore anchor
         // synchronously and refresh `view.current`. (In virtualized mode, `@tanstack/react-virtual`'s per-row
         // ResizeObserver owns above-viewport size adjustments so we must not double-adjust here.)
-        const sc = scroller.current
+        const sc = scCur
         const v = view.current
         if (!sc || !v) return
         const scTop = sc.getBoundingClientRect().top
@@ -1833,14 +2599,31 @@ export const OrcaTranscript = memo(function OrcaTranscript({
 
   // Viewport shrink (phone keyboard opening, the composer growing a line): move the messages up with it, like a
   // messenger — the bottom edge of what you were reading stays just above the composer. At the end: stay at the end.
+  // Also watches 0 -> >0 measurable transitions so transcripts mounted while hidden (e.g. fullscreen Inspector)
+  // land/restore cleanly the instant their viewport becomes visible without mistaking hidden resizes for keyboard shrink.
   useEffect(() => {
     const sc = scroller.current
     if (!sc || typeof ResizeObserver === 'undefined') return
-    let last = sc.clientHeight
+    lastScrollerHeightRef.current = sc.clientHeight
+    wasHiddenForResizeRef.current = !activePageRef.current || sc.clientHeight <= 0
     const ro = new ResizeObserver(() => {
-      const h = sc.clientHeight, shrink = last - h
-      last = h
-      if (shrink <= 0.5) return
+      const h = sc.clientHeight
+      if (!activePageRef.current || h <= 0) {
+        wasHiddenForResizeRef.current = true
+        lastScrollerHeightRef.current = h
+        return
+      }
+      if (wasHiddenForResizeRef.current || lastScrollerHeightRef.current <= 0) {
+        wasHiddenForResizeRef.current = false
+        lastScrollerHeightRef.current = h
+        if (!landed.current || needsVisibilityRepairRef.current) {
+          setViewportReadyTick((n) => n + 1)
+        }
+        return
+      }
+      const shrink = lastScrollerHeightRef.current - h
+      lastScrollerHeightRef.current = h
+      if (shrink <= 0.5 || restoringRef.current || restoringOlderRef.current) return
       const nextTop = stick.current ? Math.max(0, sc.scrollHeight - h) : sc.scrollTop + shrink
       progMarks.mark(nextTop)
       sc.scrollTop = nextTop
@@ -1854,7 +2637,9 @@ export const OrcaTranscript = memo(function OrcaTranscript({
   // silent `[NO_REPLY]` turns, or prepended history; only auto-scroll on a NEW user message from `'you'`).
   useEffect(() => {
     const sc = scroller.current
-    const awayFromBottom = sc ? shouldShowJumpToLatest(stick.current, geometryOf(sc)) : !stick.current
+    const awayFromBottom = (activePageRef.current && hasMeasurableViewport(sc) && !restoringRef.current && !restoringOlderRef.current)
+      ? shouldShowJumpToLatest(stick.current, geometryOf(sc))
+      : !stick.current
     const res = stepUnreadReplies(unreadTracker.current!, {
       nodes,
       turns,
@@ -1872,22 +2657,43 @@ export const OrcaTranscript = memo(function OrcaTranscript({
   useEffect(() => { if (pendingSend) toBottom() }, [pendingSend?.at, toBottom]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const prevSubagentNamesRef = useRef<Map<string, string>>(new Map())
-  const subagentNames = useMemo(() => {
-    const m = new Map<string, string>()
+  const prevSubagentToolLinksRef = useRef<Map<string, string>>(new Map())
+  const { subagentNames, subagentToolLinks } = useMemo(() => {
+    const names = new Map<string, string>()
+    const links = new Map<string, string>()
     const walk = (list: TNode[]): void => {
-      for (const x of list) if (x.k === 'agent') { m.set(x.path[x.path.length - 1] ?? x.id, x.name); walk(x.nodes) }
+      for (const x of list) {
+        if (x.k === 'agent') {
+          const cid = x.path[x.path.length - 1] ?? x.id
+          names.set(cid, x.name)
+          if (x.parentCallId) links.set(x.parentCallId, cid)
+          walk(x.nodes)
+        }
+      }
     }
     walk(nodes)
-    const prev = prevSubagentNamesRef.current
-    if (m.size === prev.size) {
+    let stableNames = names
+    const prevNames = prevSubagentNamesRef.current
+    if (names.size === prevNames.size) {
       let same = true
-      for (const [k, v] of m) {
-        if (prev.get(k) !== v) { same = false; break }
+      for (const [k, v] of names) {
+        if (prevNames.get(k) !== v) { same = false; break }
       }
-      if (same) return prev
+      if (same) stableNames = prevNames
     }
-    prevSubagentNamesRef.current = m
-    return m
+    prevSubagentNamesRef.current = stableNames
+
+    let stableLinks = links
+    const prevLinks = prevSubagentToolLinksRef.current
+    if (links.size === prevLinks.size) {
+      let same = true
+      for (const [k, v] of links) {
+        if (prevLinks.get(k) !== v) { same = false; break }
+      }
+      if (same) stableLinks = prevLinks
+    }
+    prevSubagentToolLinksRef.current = stableLinks
+    return { subagentNames: stableNames, subagentToolLinks: stableLinks }
   }, [nodes])
 
   // Collect every file path touched in tool calls / diffs so relative or bare citations in chat resolve accurately.
@@ -2174,13 +2980,6 @@ export const OrcaTranscript = memo(function OrcaTranscript({
     />
   ) : null
 
-  const activePage = useActivePage()
-  const [findOpen, setFindOpen] = useState(false)
-  const [findQuery, setFindQuery] = useState('')
-  const [findIdx, setFindIdx] = useState(0)
-  const findInputRef = useRef<HTMLInputElement | null>(null)
-  const findImeRef = useRef(createImeGuard())
-
   const findMatches = useMemo(
     () => (findOpen && findQuery.trim() ? findChatMatches(renderGroups as unknown as ReadonlyArray<ReadonlyArray<SearchableBlockLike>>, findQuery) : []),
     [findOpen, findQuery, renderGroups],
@@ -2202,7 +3001,11 @@ export const OrcaTranscript = memo(function OrcaTranscript({
   }, [])
 
   const jumpToFindMatch = useCallback((groupIndex: number) => {
+    cancelSnapBack()
+    cancelJumpToBottom()
+    cancelRestore()
     stick.current = false
+    hasAuthoritativePositionRef.current = true
     if (useVirtual) {
       virtualizer.scrollToIndex(groupIndex, { align: 'center', behavior: 'smooth' })
     } else {
@@ -2210,7 +3013,7 @@ export const OrcaTranscript = memo(function OrcaTranscript({
       const el = sc?.querySelector(`[data-orca-gidx="${groupIndex}"]`) as HTMLElement | null
       el?.scrollIntoView({ block: 'center', behavior: 'smooth' })
     }
-  }, [useVirtual, virtualizer])
+  }, [cancelJumpToBottom, cancelRestore, cancelSnapBack, useVirtual, virtualizer])
 
   const stepFind = useCallback((delta: 1 | -1) => {
     if (findMatches.length === 0) return
@@ -2294,9 +3097,9 @@ export const OrcaTranscript = memo(function OrcaTranscript({
         }
         if (turn !== undefined && chiefSession) {
           const el = renderBotTurnCard(group, gi, turn, { key: `bot:${gKey}`, dataGidx: gi, dataKey: gKey })
-          items.push(isHit ? <div key={`f:${gKey}`} className={cx('orca-find-row', isActiveHit && 'is-active')} data-find-hit="match" data-find-active={isActiveHit ? 'true' : undefined}>{el}</div> : el)
+          items.push(isHit ? <div key={`f:${gKey}`} className={cx('orca-find-row', isActiveHit && 'is-active')} data-orca-gidx={gi} data-orca-key={gKey} data-find-hit="match" data-find-active={isActiveHit ? 'true' : undefined}>{el}</div> : el)
         } else if (isHit) {
-          items.push(<div key={gKey} className={cx('orca-find-row', isActiveHit && 'is-active')} data-orca-gidx={gi} data-find-hit="match" data-find-active={isActiveHit ? 'true' : undefined}>{renderGroupContent(group, gi)}</div>)
+          items.push(<div key={gKey} className={cx('orca-find-row', isActiveHit && 'is-active')} data-orca-gidx={gi} data-orca-key={gKey} data-find-hit="match" data-find-active={isActiveHit ? 'true' : undefined}>{renderGroupContent(group, gi)}</div>)
         } else {
           items.push(<Fragment key={gKey}>{renderGroupContent(group, gi)}</Fragment>)
         }
@@ -2343,7 +3146,8 @@ export const OrcaTranscript = memo(function OrcaTranscript({
     <MarkdownDelegateProvider openFile={handleMarkdownOpenFile} openExternalLink={handleMarkdownExternalLink}>
       <ProjectTranscriptContext.Provider value={projectEnv ?? null}>
         <SubagentNames.Provider value={subagentNames}>
-          <div className={cx('cx-scroll-wrap', railItems.length < 2 && 'no-rail')}>
+          <SubagentToolLinks.Provider value={subagentToolLinks}>
+            <div className={cx('cx-scroll-wrap', railItems.length < 2 && 'no-rail')}>
             {findOpen && (
               <div className="orca-find-bar" role="search" aria-label={t('chat.find.label')} data-testid="chat-find-bar">
                 <Search size={13} className="orca-find-ic" aria-hidden />
@@ -2392,6 +3196,7 @@ export const OrcaTranscript = memo(function OrcaTranscript({
               className="chat-scroll"
               ref={scroller}
               onClick={onTranscriptClick}
+              onPointerDown={onPointerDown}
               onScroll={onScroll}
               onWheel={onWheel}
               onTouchStart={onTouchStart}
@@ -2415,7 +3220,8 @@ export const OrcaTranscript = memo(function OrcaTranscript({
             </div>
             <OrcaMessageRail items={railItems} activeId={activeRailId} awake={railAwake} onSelect={onSelectRail} />
             <OrcaJumpToLatest visible={away} unreadCount={fresh} onJump={() => toBottom(true)} />
-          </div>
+            </div>
+          </SubagentToolLinks.Provider>
         </SubagentNames.Provider>
       </ProjectTranscriptContext.Provider>
     </MarkdownDelegateProvider>

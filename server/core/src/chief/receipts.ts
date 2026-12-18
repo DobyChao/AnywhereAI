@@ -11,6 +11,7 @@ import { KeyedQueue } from '../util/sync.ts'
 import { boundMarkdownText, repairTruncatedMarkdown } from '../digest/markdown-bound.ts'
 import { isCollabFlagEnabled, recordCollabMetric } from './collab-flags.ts'
 import { extractDeclaredDeliverables } from '../projects/context-handoff.ts'
+import { resolveReceiptBotWakeTarget, sessionMatchesBotSql } from '../bots/session-identity.ts'
 const deliveries = new WeakMap<Hub, KeyedQueue>()
 
 interface Dispatch {
@@ -102,7 +103,7 @@ export async function suppressDispatchesForStop(
       ownerParams = [session.id, owner.actor, owner.botAgentId, owner.botSessionId ?? null, owner.projectId]
       break
     case 'custom_bot':
-      ownerSql = `(actor = $2 OR (reply_to = 'bot' AND (actor = $3 OR from_session IN (SELECT id FROM sessions WHERE agent_id = $3))))`
+      ownerSql = `(actor = $2 OR (reply_to = 'bot' AND (actor = $3 OR from_session IN (SELECT id FROM sessions WHERE ${sessionMatchesBotSql('$3', '')}))))`
       ownerParams = [session.id, owner.actor, owner.botAgentId]
       break
     default:
@@ -714,29 +715,23 @@ export async function deliverReceipts(hub: Hub, feed: ChiefEvents): Promise<numb
     if (row.from_session && await hub.store.getRow(row.from_session)) await hub.store.append(null,row.from_session,[{kind:'message',id:'receipt:'+row.request_id,role:'agent',agentId:row.agent_id,text,sessionId:row.from_session,agentPath:[],receivedAt:event.endedAt,source:{streamId:'dispatch-receipts',seq:row.intent_id},...(row.device_id?{executedOn:{deviceId:row.device_id,summary:`${row.agent_id}: ${outcomeLabel}`}}:{})}])
     let targetAgentId: string | undefined
     if (row.reply_to === 'bot') {
-      let originAgentId: string | undefined
-      if (row.from_session) {
-        const originSess = (await hub.db.query<{ agent_id: string; state: string }>(
-          `SELECT agent_id, state FROM sessions WHERE id = $1`,
-          [row.from_session],
-        )).rows[0]
-        if (originSess && originSess.state !== 'archived' && originSess.agent_id && originSess.agent_id !== 'chief') {
-          originAgentId = originSess.agent_id
-        }
-      }
-      if (row.project_id) {
-        const proj = (await hub.db.query<{ bot_agent_id: string | null; status: string }>(
-          `SELECT bot_agent_id, status FROM projects WHERE id = $1`,
-          [row.project_id],
-        )).rows[0]
-        if (proj?.bot_agent_id && (!originAgentId || originAgentId === proj.bot_agent_id)) {
-          if (proj.status !== 'archived') targetAgentId = proj.bot_agent_id
-        } else if (originAgentId) {
-          targetAgentId = originAgentId
-        }
-      } else if (originAgentId) {
-        targetAgentId = originAgentId
-      }
+      const originSess = row.from_session
+        ? (await hub.db.query<{ id: string; agent_id: string; bot_id: string | null; state: string }>(
+            `SELECT id, agent_id, bot_id, state FROM sessions WHERE id = $1`,
+            [row.from_session],
+          )).rows[0]
+        : undefined
+      const proj = row.project_id
+        ? (await hub.db.query<{ bot_agent_id: string | null; bot_session_id: string | null; status: string }>(
+            `SELECT bot_agent_id, bot_session_id, status FROM projects WHERE id = $1`,
+            [row.project_id],
+          )).rows[0]
+        : undefined
+      targetAgentId = resolveReceiptBotWakeTarget({
+        fromSession: row.from_session,
+        originSession: originSess ?? null,
+        project: proj ?? null,
+      })
     }
     let suppressedDuplicateOfEscalation = false
     if (dispatchTool === 'project_dispatch' && row.reply_to === 'chief' && row.project_id !== null && row.dispatch_depth >= 1) {

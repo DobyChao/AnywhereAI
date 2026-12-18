@@ -8,6 +8,7 @@ import { z } from 'zod'
 import { CHIEF_BOT_ID, isGuidePath } from '@anywhereai/docs'
 import {
   BotExecutionModeSchema,
+  BotExecutionStanceSchema,
   BotExecutorKindSchema,
   BotKindSchema,
   BotPermissionModeSchema,
@@ -109,6 +110,7 @@ const BotRegistryCreateBody = z.object({
   effort: z.string().max(100).optional(),
   permissionMode: BotPermissionModeSchema.optional(),
   permissionModeId: z.string().min(1).max(80).nullable().optional(),
+  executionStance: BotExecutionStanceSchema.optional(),
   declaredCapabilities: ExecutorCapabilityDeclarationSchema.partial().optional(),
   /** Issue an independent revocable bot token immediately (e.g. for external executors). */
   issueToken: z.boolean().optional(),
@@ -128,6 +130,7 @@ const BotRegistryPatchBody = z.object({
   followChiefConfig: z.boolean().optional(),
   permissionMode: BotPermissionModeSchema.optional(),
   permissionModeId: z.string().min(1).max(80).nullable().optional(),
+  executionStance: BotExecutionStanceSchema.optional(),
   reportsTo: Id.nullable().optional(),
   status: z.enum(['active', 'disabled']).optional(),
 }).strict()
@@ -394,6 +397,7 @@ export async function registerBotRoutes(app: FastifyInstance, d: BotRoutesDeps):
       effort: b.effort ?? null,
       ...(b.permissionMode ? { permissionMode: b.permissionMode } : {}),
       ...(b.permissionModeId !== undefined ? { permissionModeId: b.permissionModeId } : {}),
+      ...(b.executionStance !== undefined ? { executionStance: b.executionStance } : {}),
       declaredCapabilities: declared,
       legacyMirrorSource: 'server_api',
     })

@@ -38,6 +38,7 @@ import {
   setBotExecutorAuth,
   switchBotExecutor,
   triggerExternalBotWake,
+  type BotExecutionStance,
   type BotExecutorCandidateView,
   type BotExecutorsResponse,
   type BotInjectionReceiptView,
@@ -117,7 +118,7 @@ export function BotExecutorPanel({
   /** Save handler for embedded modelSection when clicking the unified primary button (returns false on error to keep dialog open). */
   onSaveExtra?: (opts?: { silentToast?: boolean; switchedBot?: BotRegistryRecordView }) => Promise<boolean | void> | boolean | void
   /** Optional permission payload forwarded atomically in `switch-mode` when switching executors. */
-  switchExtraParams?: { permissionMode?: BotPermissionMode; permissionModeId?: string | null }
+  switchExtraParams?: { permissionMode?: BotPermissionMode; permissionModeId?: string | null; executionStance?: BotExecutionStance }
 }) {
   const t = useT()
   const { toast } = useStore()
@@ -308,6 +309,7 @@ export function BotExecutorPanel({
           notifyNewExecutor,
           ...(switchExtraParams?.permissionMode ? { permissionMode: switchExtraParams.permissionMode } : {}),
           ...(switchExtraParams?.permissionModeId !== undefined ? { permissionModeId: switchExtraParams.permissionModeId } : {}),
+          ...(switchExtraParams?.executionStance !== undefined ? { executionStance: switchExtraParams.executionStance } : {}),
         })
         setLastHandoff(res.handoff ?? null)
         let savedOk = true

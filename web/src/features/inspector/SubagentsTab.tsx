@@ -21,7 +21,7 @@ import { isApiError } from '../../lib/api/client'
 import { AutoGrowTextarea, cx, Skeleton } from '../../ui'
 import { errText } from '../live/errors'
 import { Transcript } from '../chat/Transcript'
-import { entryStatus, laneTranscript, shortId, type SubagentEntry } from './model'
+import { deriveSubagents, entryStatus, shortId, subagentLaneTranscript, subagentToolFallback, type SubagentEntry } from './model'
 import type { InspectorStore } from './useInspector'
 
 const noop = () => {}
@@ -41,7 +41,7 @@ function laneSummary(events: AgentEvent[], agentId: string): { msgCount: number;
   let preview = ''
   for (const ev of events) {
     const path = ev.agentPath
-    if (!path?.length || (path[path.length - 1] !== agentId && path[0] !== agentId)) continue
+    if (!path?.length || path[path.length - 1] !== agentId) continue
     if (ev.t === 'user' || ev.t === 'tool.start' || ev.t === 'text.end') msgCount++
     if (ev.t === 'text.delta' && ev.text) {
       preview = (preview + ev.text).slice(-140)
@@ -49,24 +49,67 @@ function laneSummary(events: AgentEvent[], agentId: string): { msgCount: number;
       preview = ev.text.slice(0, 140)
     }
   }
+  if (!preview) {
+    const fb = subagentToolFallback(events, agentId)
+    preview = fb.summary ?? fb.prompt ?? fb.output ?? ''
+  }
   const clean = preview.replace(/\s+/g, ' ').trim()
   return { msgCount, preview: clean.length > 88 ? `${clean.slice(0, 88)}…` : clean }
 }
 
-export function SubagentsTab({ store, sessionId, cwd, events, go }: {
+export function SubagentsTab({ store, sessionId, cwd, events, go, onOpenFile, onOpenDiff }: {
   store: InspectorStore
   sessionId: string
   cwd?: string
   events: AgentEvent[]
   go: PageProps['go']
+  onOpenFile?: InspectorStore['openFile']
+  onOpenDiff?: InspectorStore['openDiff']
 }) {
   const t = useT()
-  const selected = store.selectedId ? store.subagents.find((entry) => entry.id === store.selectedId) : undefined
+  const freshDerived = useMemo(() => deriveSubagents(events), [events])
+  const entries = useMemo(() => {
+    if (store.subagents.length === 0) return freshDerived
+    const seen = new Set(store.subagents.map((e) => e.id))
+    const extra = freshDerived.filter((e) => !seen.has(e.id))
+    return extra.length > 0 ? [...store.subagents, ...extra] : store.subagents
+  }, [store.subagents, freshDerived])
+  const selected = useMemo<SubagentEntry | undefined>(() => {
+    if (!store.selectedId) return undefined
+    const existing = entries.find((entry) => entry.id === store.selectedId)
+    if (existing) return existing
+    const fb = subagentToolFallback(events, store.selectedId)
+    if (fb.prompt || fb.output || fb.summary || fb.role || fb.toolName) {
+      const status = fb.status === 'running' ? 'running' : fb.status === 'failed' ? 'failed' : 'inactive'
+      return {
+        id: store.selectedId,
+        ...(fb.role ?? fb.prompt ? { name: fb.role ?? fb.prompt } : {}),
+        mode: 'one-shot',
+        activity: status === 'running' ? 'running' : 'inactive',
+        status,
+        depth: 1,
+      }
+    }
+    return undefined
+  }, [store.selectedId, entries, events])
   if (selected) {
-    return <SubagentDetail key={selected.id} entry={selected} store={store} sessionId={sessionId} cwd={cwd} events={events} go={go} />
+    return (
+      <SubagentDetail
+        key={selected.id}
+        entry={selected}
+        entries={entries}
+        store={store}
+        sessionId={sessionId}
+        cwd={cwd}
+        events={events}
+        go={go}
+        onOpenFile={onOpenFile}
+        onOpenDiff={onOpenDiff}
+      />
+    )
   }
 
-  const runningCount = store.subagents.filter((entry) => entryStatus(entry) === 'running').length
+  const runningCount = entries.filter((entry) => entryStatus(entry) === 'running').length
 
   return (
     <div className="orca-sub-panel" data-testid="inspector-subagents">
@@ -75,7 +118,7 @@ export function SubagentsTab({ store, sessionId, cwd, events, go }: {
         <span className="orca-pane-title">
           <Bot size={13} strokeWidth={1.8} aria-hidden />
           <span>{t('insp.tab.subagents')}</span>
-          {store.subagents.length > 0 && <span className="orca-pane-count">{store.subagents.length}</span>}
+          {entries.length > 0 && <span className="orca-pane-count">{entries.length}</span>}
           {runningCount > 0 && (
             <span className="orca-sub-live-pill">
               <span className="orca-agent-dot is-running" aria-hidden />
@@ -98,7 +141,7 @@ export function SubagentsTab({ store, sessionId, cwd, events, go }: {
 
       {/* Subagent Roster (Orca AiVaultSessionSubagents card rows) */}
       <div className="orca-sub-scroll">
-        {store.subagents.length === 0 ? (
+        {entries.length === 0 ? (
           store.loading ? (
             <div className="orca-sub-skeletons">
               <Skeleton w="100%" h={48} />
@@ -112,7 +155,7 @@ export function SubagentsTab({ store, sessionId, cwd, events, go }: {
           )
         ) : (
           <ul className="cx-sub-rows orca-sub-cards" role="list">
-            {store.subagents.map((entry) => {
+            {entries.map((entry) => {
               const status = entryStatus(entry)
               const name = entry.name || entry.label || t('insp.sub.nameFallback', { id: shortId(entry.id) })
               const depth = Math.max(1, entry.depth ?? 1)
@@ -155,10 +198,10 @@ export function SubagentsTab({ store, sessionId, cwd, events, go }: {
 
         {(store.supported === false || (store.supported === null && store.error !== null)) && (
           <div className="orca-sub-footnotes">
-            {store.supported === false && (
+            {store.supported === false && entries.length === 0 && (
               <p className="orca-sub-note">{t('insp.sub.unsupported')}</p>
             )}
-            {store.supported === false && store.subagents.length > 0 && (
+            {store.supported === false && entries.length > 0 && (
               <p className="orca-sub-note">{t('insp.sub.fallback')}</p>
             )}
             {store.supported === null && store.error !== null && (
@@ -171,21 +214,29 @@ export function SubagentsTab({ store, sessionId, cwd, events, go }: {
   )
 }
 
-function SubagentDetail({ entry, store, sessionId, cwd, events, go }: {
+function SubagentDetail({ entry, entries, store, sessionId, cwd, events, go, onOpenFile, onOpenDiff }: {
   entry: SubagentEntry
+  entries: SubagentEntry[]
   store: InspectorStore
   sessionId: string
   cwd?: string
   events: AgentEvent[]
   go: PageProps['go']
+  onOpenFile?: InspectorStore['openFile']
+  onOpenDiff?: InspectorStore['openDiff']
 }) {
   const t = useT()
   const status = entryStatus(entry)
-  const transcript = useMemo(() => laneTranscript(events, entry.id), [events, entry.id])
-  const name = entry.name || entry.label || t('insp.sub.nameFallback', { id: shortId(entry.id) })
+  const transcript = useMemo(() => subagentLaneTranscript(events, entry.id), [events, entry.id])
+  const fallback = useMemo(() => subagentToolFallback(events, entry.id), [events, entry.id])
+  const name = entry.name || entry.label || fallback.role || t('insp.sub.nameFallback', { id: shortId(entry.id) })
   const canContinue = store.supported === true && entry.mode === 'continuable'
   const [switcherOpen, setSwitcherOpen] = useState(false)
   const switcherRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    setSwitcherOpen(false)
+  }, [sessionId])
 
   useEffect(() => {
     if (!switcherOpen) return
@@ -203,11 +254,18 @@ function SubagentDetail({ entry, store, sessionId, cwd, events, go }: {
     }
   }, [switcherOpen])
 
-  const parentEntry = entry.parentId ? store.subagents.find((s) => s.id === entry.parentId) : undefined
+  const parentEntry = entry.parentId ? entries.find((s) => s.id === entry.parentId) : undefined
   const parentName = parentEntry ? (parentEntry.name || parentEntry.label || shortId(parentEntry.id)) : null
+  const showBrief = Boolean(
+    fallback.role
+    || fallback.model
+    || fallback.effort
+    || (fallback.prompt && fallback.prompt.trim() !== name.trim()),
+  )
+  const fallbackBody = fallback.summary || fallback.output
 
   return (
-    <div className="cx-sub-detail orca-sub-detail">
+    <div className="cx-sub-detail orca-sub-detail" data-testid="inspector-subagent-detail" data-subagent-id={entry.id}>
       {/* Orca NativeChatSubagentSheetHeader + Switcher */}
       <header className="cx-sub-detail-head orca-sub-sheet-head">
         <button
@@ -231,10 +289,10 @@ function SubagentDetail({ entry, store, sessionId, cwd, events, go }: {
           >
             <StatusDot status={status} label={t(`insp.sub.status.${status}`)} />
             <span className="cx-sub-detail-name orca-sub-switcher-name">{name}</span>
-            {store.subagents.length > 1 && <ChevronDown size={13} className="orca-sub-switcher-chev" aria-hidden />}
+            {entries.length > 1 && <ChevronDown size={13} className="orca-sub-switcher-chev" aria-hidden />}
           </button>
 
-          {switcherOpen && store.subagents.length > 1 && (
+          {switcherOpen && entries.length > 1 && (
             <div className="orca-sub-switcher-menu" role="menu" aria-label={t('wb.sub.switch')}>
               <button
                 type="button"
@@ -246,7 +304,7 @@ function SubagentDetail({ entry, store, sessionId, cwd, events, go }: {
                 <span>{t('wb.sub.allSubagents')}</span>
               </button>
               <div className="orca-sub-switcher-sep" role="separator" />
-              {store.subagents.map((item) => {
+              {entries.map((item) => {
                 const itemStatus = entryStatus(item)
                 const itemName = item.name || item.label || t('insp.sub.nameFallback', { id: shortId(item.id) })
                 const depth = Math.max(1, item.depth ?? 1)
@@ -285,6 +343,18 @@ function SubagentDetail({ entry, store, sessionId, cwd, events, go }: {
         </div>
       )}
 
+      {showBrief && (
+        <section className="orca-sub-brief" aria-label={t('insp.sub.taskPrompt')}>
+          <div className="orca-sub-brief-meta">
+            <span className="orca-sub-brief-label">{t('insp.sub.taskPrompt')}</span>
+            {fallback.role && <span className="orca-sub-brief-pill">{fallback.role}</span>}
+            {fallback.model && <span className="orca-sub-brief-pill">{fallback.model}</span>}
+            {fallback.effort && <span className="orca-sub-brief-pill">{fallback.effort}</span>}
+          </div>
+          {fallback.prompt && <p className="orca-sub-brief-prompt">{fallback.prompt}</p>}
+        </section>
+      )}
+
       <div className="cx-sub-transcript orca-sub-transcript">
         <Transcript
           nodes={transcript.nodes}
@@ -294,30 +364,37 @@ function SubagentDetail({ entry, store, sessionId, cwd, events, go }: {
           canResult={false}
           onResult={noop}
           go={go}
-          cwd={cwd}
-          onOpenFile={store.openFile}
+          cwd={fallback.cwd ?? cwd}
+          onOpenFile={onOpenFile ?? store.openFile}
           onOpenSubagent={store.openSubagent}
-          onOpenDiff={store.openDiff}
+          onOpenDiff={onOpenDiff ?? store.openDiff}
           onOpenTerminal={store.openTerminal}
           onOpenUrl={browserAvailable() ? store.openUrl : undefined}
-          empty={<div className="orca-pane-empty">{t('insp.sub.detail.empty')}</div>}
+          empty={fallbackBody ? (
+            <div className="orca-sub-fallback-output">
+              <div className="orca-sub-brief-label">{t('insp.sub.result')}</div>
+              <pre className="orca-sub-fallback-pre">{fallbackBody}</pre>
+            </div>
+          ) : (
+            <div className="orca-pane-empty">
+              {status === 'running' ? t('insp.sub.detail.running') : t('insp.sub.detail.empty')}
+            </div>
+          )}
           loading={null}
         />
       </div>
 
       {canContinue ? (
-        <SubagentComposer entry={entry} sessionId={sessionId} store={store} />
+        <SubagentComposer key={`${sessionId}\u0000${entry.id}`} entry={entry} sessionId={sessionId} store={store} />
       ) : (
         <div className="cx-inspector-readonly orca-sub-readonly" role="status">
           <Lock size={12} aria-hidden />
           <span>
-            {store.supported === false
-              ? t('insp.sub.unsupported')
-              : entry.mode === 'one-shot'
-                ? t('insp.sub.readonly.oneShot')
-                : entry.mode === 'external'
-                  ? t('insp.sub.readonly.external')
-                  : t('insp.sub.readonly.unknown')}
+            {entry.mode === 'one-shot'
+              ? t('insp.sub.readonly.oneShot')
+              : entry.mode === 'external'
+                ? t('insp.sub.readonly.external')
+                : t('insp.sub.readonly.unknown')}
           </span>
         </div>
       )}

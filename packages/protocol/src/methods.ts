@@ -36,7 +36,7 @@ import {
 } from './commands.ts'
 import { LIMITS } from './limits.ts'
 import { EventsAfterRequestSchema, EventsAfterResponseSchema } from './recovery.ts'
-import { BotKindSchema } from './bot-registry.ts'
+import { BotExecutionStanceSchema, BotKindSchema } from './bot-registry.ts'
 
 // ── event ingestion ────────────────────────────────────────────────────────────────────────────────────────────────
 /** Every appended draft MUST carry `source` so replays after a reconnect are de-duplicated by (streamId, source.seq, source.index). */
@@ -73,6 +73,7 @@ export const SessionOpenParamsSchema = looseObject({
   botRuntime: looseObject({
     botId: Id,
     botKind: BotKindSchema,
+    executionMode: z.enum(['server', 'local']).optional(),
     executorEngine: z.enum(['claude', 'codex', 'antigravity']),
     botToken: z.string().min(1).max(512),
     mcpPath: z.string().min(1).max(500).default('/api/v1/mcp'),
@@ -87,6 +88,8 @@ export const SessionOpenParamsSchema = looseObject({
     strictMcp: z.literal(true).default(true),
     permissionMode: z.enum(['read', 'write', 'full']).optional(),
     permissionModeId: z.string().min(1).max(80).optional(),
+    executionStance: BotExecutionStanceSchema.optional(),
+    codeWritePolicy: z.enum(['vault_only', 'repo_markdown', 'project_code']).optional(),
     systemContract: z.string().max(40_000).optional(),
     providerAuth: looseObject({
       apiKey: z.string().min(1).max(2_000).optional(),

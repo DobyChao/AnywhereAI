@@ -440,7 +440,15 @@ export function BotInfoTab({
     return list
   }, [docsState, projectNotePath, projectNoteMeta, memoryPath, globalMemoryPath, profilePath, t])
 
-  const hasRuntimeTags = Boolean(hostLabel || engineLabel || modelDisplayName || permissionDisplayName || modelConfig?.awaitingModel)
+  const stanceDisplayName = useMemo(() => {
+    if (isBuiltinWorkerBot(agent)) return ''
+    const isKeeper = Boolean(project || agent.projectId)
+    const raw = agent.executionStance ?? (isChief || isKeeper ? 'delegate_only' : undefined)
+    if (raw !== 'delegate_only' && raw !== 'hands_on') return ''
+    return t(`botSettings.stance.${raw}.short`)
+  }, [agent, project, isChief, t])
+
+  const hasRuntimeTags = Boolean(hostLabel || engineLabel || modelDisplayName || permissionDisplayName || stanceDisplayName || modelConfig?.awaitingModel)
   const hostOnlineState = project
     ? (project.deviceOnline === false ? 'offline' : project.deviceOnline === true ? 'online' : undefined)
     : undefined
@@ -538,6 +546,11 @@ export function BotInfoTab({
                   {permissionDisplayName}
                 </span>
               )}
+              {stanceDisplayName && (
+                <span className="aa-botinfo-tag" data-testid="botinfo-stance-field" aria-label={t('botSettings.stance.label')}>
+                  {stanceDisplayName}
+                </span>
+              )}
             </span>
             <ChevronRight size={13} className="aa-botinfo-chev" aria-hidden />
           </button>
@@ -562,6 +575,11 @@ export function BotInfoTab({
               {permissionDisplayName && (
                 <span className="aa-botinfo-tag" data-testid="botinfo-permission-field" aria-label={t('botSettings.permission.label')}>
                   {permissionDisplayName}
+                </span>
+              )}
+              {stanceDisplayName && (
+                <span className="aa-botinfo-tag" data-testid="botinfo-stance-field" aria-label={t('botSettings.stance.label')}>
+                  {stanceDisplayName}
                 </span>
               )}
             </span>

@@ -18,7 +18,15 @@ import { Bot, FileText, Globe, Search, Terminal } from '../../ui/icons'
 import { StateDot, TerminalBlock, ReadBlock, DiffBlock, JsonTree } from '@deepseek-ai/dsh-client-ui-primitives'
 import { copyText } from '../../lib/clipboard'
 import { OrcaDisclosureRow } from './OrcaDisclosureRow'
-import { countGroupActions, subagentCallOf, parseAgentStates, countSubagentStatuses, type SubagentRunStatus } from '../../../../packages/protocol/src/tool-semantics.ts'
+import {
+  countGroupActions,
+  subagentCallOf,
+  parseAgentStates,
+  countSubagentStatuses,
+  extractSubagentIdsFromOutput,
+  formatAgentName,
+  type SubagentRunStatus,
+} from '../../../../packages/protocol/src/tool-semantics.ts'
 import { toolArgsOf, toolField, toolPartialField, toolHasArgs, toolSemantic, toolDiffs, toolTodos, type AgentGroupNode, type ToolNode, type TNode } from '../../lib/agentEvents'
 import { toolFilePaths, type FileOpenRequest } from '../inspector/model'
 import { useT } from '../../lib/i18n'
@@ -32,6 +40,13 @@ import { ProjectReceiptRow, ProjectTranscriptContext, parseProjectToolReceipt } 
 
 /** threadId -> display name of that sub-agent (derived from the folded agent groups), so a `collab.wait` row can name them. */
 export const SubagentNames = createContext<ReadonlyMap<string, string>>(new Map())
+
+/** parentToolCallId -> child subagent id (derived from folded `AgentGroupNode.parentCallId`), so spawn tool rows jump directly to their child lane. */
+export const SubagentToolLinks = createContext<ReadonlyMap<string, string>>(new Map())
+
+function subagentCallForTool(n: ToolNode) {
+  return subagentCallOf(n.name, n.input) ?? (n.rawTool ? subagentCallOf(n.rawTool, n.input) : undefined)
+}
 
 export interface SidebarLinks {
   onOpenFile?: (target: FileOpenRequest) => void
@@ -227,6 +242,7 @@ export function ToolDetails({ n, onOpenFile, onOpenSubagent }: { n: ToolNode } &
   const t = useT()
   const labels = useToolLabels()
   const subNames = useContext(SubagentNames)
+  const subToolLinks = useContext(SubagentToolLinks)
   const filePaths = useMemo(() => toolFilePaths(n.input, n.locations), [n.input, n.locations])
 
   if (isQuestionTool(n.name)) {
@@ -247,26 +263,42 @@ export function ToolDetails({ n, onOpenFile, onOpenSubagent }: { n: ToolNode } &
   const field = (...keys: string[]) => toolField(n, ...keys)
   const partial = n.inputPartial === true && !!view.raw
   const sem0 = toolSemantic(n)
-  const subCall = subagentCallOf(n.name, n.input)
+  const subCall = subagentCallForTool(n)
 
   if (subCall !== undefined) {
     const states = subCall.action === 'wait' ? parseAgentStates(n.output) : []
     const byId = new Map(states.map((st) => [st.id, st]))
-    const ids = subCall.receivers.length > 0 ? subCall.receivers : states.map((st) => st.id)
-    const plain = n.output !== undefined && !/^\s*[\[{]/.test(n.output) ? n.output.trim() : undefined
+    const outputIds = extractSubagentIdsFromOutput(n.output)
+    const linkedSubId = subToolLinks.get(n.id)
+    const ids = [...new Set([
+      ...(linkedSubId ? [linkedSubId] : []),
+      ...subCall.receivers,
+      ...states.map((st) => st.id),
+      ...outputIds,
+    ])]
+    if (ids.length === 0 && subCall.action === 'spawn') ids.push(n.id)
+    const fallbackStatus: SubagentRunStatus = n.status === 'running' ? 'running' : n.status === 'failed' ? 'failed' : n.status === 'stopped' ? 'stopped' : 'done'
+    const roleLabel = subCall.role ? (formatAgentName(subCall.role) ?? subCall.role) : undefined
+    const trimmedOut = n.output?.trim()
+    const isEmptyWaitJson = subCall.action === 'wait' && (trimmedOut === '{}' || trimmedOut === '[]')
+    const plain = trimmedOut && subCall.action !== 'wait' && !/^\s*[\[{]/.test(trimmedOut) ? trimmedOut : undefined
+    const rawStructuredOut = ids.length === 0 && trimmedOut && !plain && !isEmptyWaitJson ? trimmedOut : undefined
     return (
       <div className="cx-subcall">
         {subCall.prompt && <p className="cx-subcall-prompt">{subCall.prompt}</p>}
         {ids.map((id) => {
           const st = byId.get(id)
-          const label = subagentLabel(id, subNames)
+          const effectiveStatus = st?.status ?? fallbackStatus
+          const label = subNames.get(id) ?? (id === ids[0] && roleLabel ? roleLabel : subagentLabel(id, subNames))
           return (
             <div key={id} className="cx-subcall-state">
-              <StateDot state={st?.status === 'done' ? 'done' : st?.status === 'failed' ? 'error' : st === undefined || st.status === 'running' ? 'ongoing' : 'idle'} />
+              <StateDot state={effectiveStatus === 'done' ? 'done' : effectiveStatus === 'failed' ? 'error' : effectiveStatus === 'running' ? 'ongoing' : 'idle'} />
               {onOpenSubagent ? (
                 <button
                   type="button"
                   className="orca-sub-jump-link"
+                  data-testid="tool-subagent-detail-open"
+                  data-subagent-id={id}
                   title={t('cx.agent.openInSidebar')}
                   onClick={() => onOpenSubagent(id)}
                 >
@@ -276,13 +308,14 @@ export function ToolDetails({ n, onOpenFile, onOpenSubagent }: { n: ToolNode } &
               ) : (
                 <span>{label}</span>
               )}
-              <span className="faint">{st ? t(`cx.agent.${st.status}`) : t('cx.agent.call.running')}</span>
+              <span className="faint">{effectiveStatus === 'running' ? t('cx.agent.call.running') : t(`cx.agent.${effectiveStatus}`)}</span>
               {st?.message && <span className="faint clamp-1">{st.message}</span>}
             </div>
           )
         })}
         {plain && <p className="cx-subcall-result">{plain}</p>}
-        {ids.length === 0 && !plain && <p className="cx-inspector-note">{t('cx.subcall.none')}</p>}
+        {rawStructuredOut && <CopyablePre text={rawStructuredOut} copyLabel={t('cx.tool.copyOutput')} copiedLabel={t('cx.copied')} />}
+        {ids.length === 0 && !subCall.prompt && !plain && !rawStructuredOut && <p className="cx-inspector-note">{t('cx.subcall.none')}</p>}
       </div>
     )
   }
@@ -449,9 +482,13 @@ export const ToolRow = memo(function ToolRow({
   const webUrl = (sem.category === 'web_fetch' || sem.category === 'web_search') && path && HTTP_URL.test(path) ? path : undefined
   const args = toolArgsOf(n)
   const subNames = useContext(SubagentNames)
-  const sub = subagentCallOf(n.name, n.input)
+  const subToolLinks = useContext(SubagentToolLinks)
+  const sub = subagentCallForTool(n)
   const subStatuses = useMemo(() => (sub?.action === 'wait' ? parseAgentStates(n.output) : []), [sub?.action, n.output])
-  const firstSubId = sub?.receivers[0] ?? subStatuses[0]?.id
+  const outputSubIds = useMemo(() => (sub !== undefined ? extractSubagentIdsFromOutput(n.output) : []), [sub, n.output])
+  const linkedSubId = subToolLinks.get(n.id)
+  const firstSubId = linkedSubId ?? sub?.receivers[0] ?? subStatuses[0]?.id ?? outputSubIds[0] ?? (sub?.action === 'spawn' ? n.id : undefined)
+  const subRoleLabel = sub?.role ? (formatAgentName(sub.role) ?? sub.role) : undefined
   const rowDiffs = useMemo(() => toolDiffs(n), [n.diff, n.input, n.inputPartial, n.name])
   const todoList = useMemo(() => toolTodos(n), [n.input, n.inputPartial, n.name])
   const detail = sub !== undefined ? true : !!(n.output || rowDiffs.length || todoList.length || toolHasArgs(n) || (n.inputPartial && !!args.raw) || command)
@@ -498,9 +535,10 @@ export const ToolRow = memo(function ToolRow({
       collapsedContent={
         <>
           {sem.category === 'mcp' && sem.mcp?.tool && <span className="orca-mcp-badge">{sem.mcp.tool}</span>}
+          {subRoleLabel && subRoleLabel !== summary && <span className="cx-agent-chip">{subRoleLabel}</span>}
           {summary && <span className="cx-step-title clamp-1">{summary}</span>}
           {todoList.length > 0 && <span className="cx-step-title orca-count-pill clamp-1">{todoList.filter((e) => e.status === 'done').length}/{todoList.length}</span>}
-          {sem.category === 'subagent' && sem.target && <span className="cx-step-title clamp-1">{sem.target}</span>}
+          {sem.category === 'subagent' && !summary && sem.target && sem.target !== subRoleLabel && <span className="cx-step-title clamp-1">{sem.target}</span>}
           {command && <span className="cx-step-title orca-code-pill clamp-1 cx-mono">{command}</span>}
           {webUrl ? (onOpenUrl ? (
             <button
@@ -572,7 +610,9 @@ export const ToolRow = memo(function ToolRow({
           {sub !== undefined && firstSubId && onOpenSubagent && (
             <button
               type="button"
-              className="orca-sidebar-jump"
+              className="orca-sidebar-jump is-visible"
+              data-testid="tool-subagent-open-sidebar"
+              data-subagent-id={firstSubId}
               title={t('cx.agent.openInSidebar')}
               aria-label={t('cx.agent.openInSidebar')}
               onClick={(e) => { e.stopPropagation(); onOpenSubagent(firstSubId) }}
@@ -772,6 +812,8 @@ export const AgentRow = memo(function AgentRow({ n, ...links }: { n: AgentGroupN
             <button
               type="button"
               className="orca-sidebar-jump is-visible"
+              data-testid="agent-open-sidebar"
+              data-subagent-id={childId}
               title={t('cx.agent.openInSidebar')}
               aria-label={t('cx.agent.openInSidebar')}
               onClick={(e) => { e.stopPropagation(); links.onOpenSubagent!(childId) }}
@@ -1113,7 +1155,7 @@ export const ProcessGroup = memo(function ProcessGroup({
   }, [nodes, isBotProj, isAnywhere])
 
   const grouped = useMemo(() => {
-    const isSubTool = (n: ProcNode): boolean => n.k === 'tool' && subagentCallOf(n.name, n.input) !== undefined
+    const isSubTool = (n: ProcNode): boolean => n.k === 'tool' && subagentCallForTool(n) !== undefined
     const isReceipt = (n: ProcNode): boolean => n.k === 'tool' && receiptById.has(n.id)
     const isWorkStep = (n: ProcNode): n is WorkStepNode =>
       (n.k === 'tool' && !isQuestionTool(n.name) && !isSubTool(n) && !isReceipt(n)) || n.k === 'thought' || n.k === 'plan'
@@ -1128,9 +1170,27 @@ export const ProcessGroup = memo(function ProcessGroup({
         while (j < nodes.length && (nodes[j]!.k === 'agent' || isSubTool(nodes[j]!))) span.push(nodes[j++]!)
         const agents = span.filter((x): x is AgentGroupNode => x.k === 'agent')
         if (agents.length > 1) {
+          const representedCallIds = new Set<string>()
+          const representedAgentIds = new Set<string>()
+          for (const a of agents) {
+            if (a.parentCallId) representedCallIds.add(a.parentCallId)
+            const cid = a.path[a.path.length - 1]
+            if (cid) representedAgentIds.add(cid)
+          }
           out.push({
             workflow: agents,
-            calls: span.filter((x): x is ToolNode => x.k === 'tool' && subagentCallOf(x.name, x.input)?.action !== 'spawn'),
+            calls: span.filter((x): x is ToolNode => {
+              if (x.k !== 'tool') return false
+              const sc = subagentCallForTool(x)
+              if (sc?.action !== 'spawn') return true
+              if (representedCallIds.has(x.id) || representedAgentIds.has(x.id)) return false
+              const outIds = extractSubagentIdsFromOutput(x.output)
+              if (sc.receivers.some((id) => representedAgentIds.has(id)) || outIds.some((id) => representedAgentIds.has(id))) {
+                return false
+              }
+              // Keep unrepresented / failed parallel spawns visible so they are never silently dropped.
+              return true
+            }),
           })
           i = j
           continue

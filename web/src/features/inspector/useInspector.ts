@@ -17,7 +17,7 @@ import { hubClient, hubKey, stableHubKey, useHub } from '../../lib/api'
 import { isApiError } from '../../lib/api/client'
 import type { AgentEvent } from '../../lib/agentEvents'
 import {
-  cleanReadOutput, deriveSessionChanges, deriveSubagents, fileTargets, mergeSubagents, presentedFiles, subagentRefreshSignature,
+  cleanReadOutput, deriveSessionChanges, deriveSubagents, fileTargets, mergeSubagents, presentedFiles, subagentRefreshSignature, subagentSignalSignature,
   type FileOpenRequest, type PresentedFile, type SessionFileChange, type SubagentEntry, type SubagentListResult,
 } from './model'
 import {
@@ -262,9 +262,13 @@ export function useInspector(options: {
   useEffect(() => {
     setDrawerOpen(false)
   }, [panelScope])
-  const [panelState, setPanelState] = useState<SessionInspectorState>(() =>
-    readSessionInspectorState(storageKey, panelSessionKey, { hidden: defaultHidden, tab: defaultTab, allowedTabs }),
-  )
+  const [panelStateBox, setPanelStateBox] = useState<{ scope: string; state: SessionInspectorState }>(() => ({
+    scope: panelScope,
+    state: readSessionInspectorState(storageKey, panelSessionKey, { hidden: defaultHidden, tab: defaultTab, allowedTabs }),
+  }))
+  const panelState: SessionInspectorState = panelStateBox.scope === panelScope
+    ? panelStateBox.state
+    : readSessionInspectorState(storageKey, panelSessionKey, { hidden: defaultHidden, tab: defaultTab, allowedTabs })
   const initialSnapRef = useRef<{
     files: OpenFile[]
     activePath: string | null
@@ -282,24 +286,49 @@ export function useInspector(options: {
       activeDiffPath: ui.activeDiffPath ?? null,
     }
   }
-  const [selectedId, setSelectedIdState] = useState<string | null>(() => initialSnapRef.current!.selectedId)
+  const [selectedIdBox, setSelectedIdBox] = useState<{ scope: string | null; value: string | null }>(() => ({
+    scope: fileCacheKey,
+    value: initialSnapRef.current!.selectedId,
+  }))
   const [activeDiffPath, setActiveDiffPathState] = useState<string | null>(() => initialSnapRef.current!.activeDiffPath)
   const [activeAcceptanceId, setActiveAcceptanceId] = useState<string | null>(null)
-  const [pendingUrl, setPendingUrl] = useState<{ id: number; url: string } | null>(null)
-  const [pendingDir, setPendingDir] = useState<{ id: number; path: string } | null>(null)
-  const [fileReq, setFileReq] = useState<{ id: number; key: string; path: string; title?: string; inCurrentTab?: boolean } | null>(null)
-  const [diffReq, setDiffReq] = useState<{ id: number; path: string | null } | null>(null)
-  const [subagentReq, setSubagentReq] = useState<{ id: number; subagentId: string | null } | null>(null)
-  const [acceptanceReq, setAcceptanceReq] = useState<{ id: number; acceptanceId: string | null } | null>(null)
-  const [infoReq, setInfoReq] = useState(0)
-  const [closedFileReq, setClosedFileReq] = useState<{ id: number; key: string } | null>(null)
-  const [terminalReq, setTerminalReq] = useState(0)
-  const [files, setFilesState] = useState<OpenFile[]>(() => initialSnapRef.current!.files)
-  const [activePath, setActivePathState] = useState<string | null>(() => initialSnapRef.current!.activePath)
+  const [pendingUrlBox, setPendingUrlBox] = useState<{ id: number; url: string; scope: string | null } | null>(null)
+  const [pendingDirBox, setPendingDirBox] = useState<{ id: number; path: string; scope: string | null } | null>(null)
+  const [fileReqBox, setFileReqBox] = useState<{ id: number; key: string; path: string; title?: string; inCurrentTab?: boolean; scope: string | null } | null>(null)
+  const [diffReqBox, setDiffReqBox] = useState<{ id: number; path: string | null; scope: string | null } | null>(null)
+  const [subagentReqBox, setSubagentReqBox] = useState<{ id: number; subagentId: string | null; scope: string | null } | null>(null)
+  const [acceptanceReqBox, setAcceptanceReqBox] = useState<{ id: number; acceptanceId: string | null; scope: string | null } | null>(null)
+  const [infoReqBox, setInfoReqBox] = useState<{ id: number; scope: string | null }>({ id: 0, scope: fileCacheKey })
+  const [closedFileReqBox, setClosedFileReqBox] = useState<{ id: number; key: string; scope: string | null } | null>(null)
+  const [terminalReqBox, setTerminalReqBox] = useState<{ id: number; scope: string | null }>({ id: 0, scope: fileCacheKey })
+  const [filesBox, setFilesBox] = useState<{ scope: string | null; value: OpenFile[] }>(() => ({
+    scope: fileCacheKey,
+    value: initialSnapRef.current!.files,
+  }))
+  const [activePathBox, setActivePathBox] = useState<{ scope: string | null; value: string | null }>(() => ({
+    scope: fileCacheKey,
+    value: initialSnapRef.current!.activePath,
+  }))
+  const selectedId = selectedIdBox.scope === fileCacheKey
+    ? selectedIdBox.value
+    : (readSessionInspectorUi(fileCacheKey).selectedSubagentId ?? null)
+  const files = filesBox.scope === fileCacheKey ? filesBox.value : readSessionFiles(fileCacheKey).files
+  const activePath = activePathBox.scope === fileCacheKey ? activePathBox.value : readSessionFiles(fileCacheKey).activePath
+  const pendingUrl = pendingUrlBox && pendingUrlBox.scope === fileCacheKey ? pendingUrlBox : null
+  const pendingDir = pendingDirBox && pendingDirBox.scope === fileCacheKey ? pendingDirBox : null
+  const fileReq = fileReqBox && fileReqBox.scope === fileCacheKey ? fileReqBox : null
+  const diffReq = diffReqBox && diffReqBox.scope === fileCacheKey ? diffReqBox : null
+  const subagentReq = subagentReqBox && subagentReqBox.scope === fileCacheKey ? subagentReqBox : null
+  const acceptanceReq = acceptanceReqBox && acceptanceReqBox.scope === fileCacheKey ? acceptanceReqBox : null
+  const infoReq = infoReqBox.scope === fileCacheKey ? infoReqBox.id : 0
+  const closedFileReq = closedFileReqBox && closedFileReqBox.scope === fileCacheKey ? closedFileReqBox : null
+  const terminalReq = terminalReqBox.scope === fileCacheKey ? terminalReqBox.id : 0
   const [apiEntries, setApiEntries] = useState<SubagentEntry[]>([])
   const [supported, setSupported] = useState<boolean | null>(null)
   const supportedRef = useRef<boolean | null>(null)
   supportedRef.current = supported
+  const endpointUnsupportedRef = useRef(false)
+  const unsupportedReprobesRef = useRef(0)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const requestSeq = useRef(0)
@@ -309,11 +338,15 @@ export function useInspector(options: {
   const diffReqSeq = useRef(0)
   const subagentReqSeq = useRef(0)
   const acceptanceReqSeq = useRef(0)
+  const infoReqSeq = useRef(0)
+  const terminalReqSeq = useRef(0)
   const closedFileReqSeq = useRef(0)
   const fileSeq = useRef(new Map<string, number>())
   const fileAbort = useRef(new Map<string, AbortController>())
   const panelStateRef = useRef<SessionInspectorState>(panelState)
   panelStateRef.current = panelState
+  const panelScopeRef = useRef(panelScope)
+  panelScopeRef.current = panelScope
   const storageKeyRef = useRef(storageKey)
   storageKeyRef.current = storageKey
   const panelSessionKeyRef = useRef<string | null>(panelSessionKey)
@@ -330,6 +363,7 @@ export function useInspector(options: {
   const prevFileCacheKeyRef = useRef<string | null>(fileCacheKey)
   const fileGeneration = useRef(0)
   const hydratedFor = useRef<string | undefined>(undefined)
+  const prevSubSignalRef = useRef<string>('')
   const subSeeded = useRef<Set<string> | null>(null)
   const apiInitialSeeded = useRef<boolean>(false)
   const derivedInitialSeeded = useRef<boolean>(false)
@@ -351,11 +385,11 @@ export function useInspector(options: {
     }
     panelStateRef.current = next
     writeSessionInspectorState(storageKeyRef.current, panelSessionKeyRef.current, next)
-    setPanelState(next)
+    setPanelStateBox({ scope: panelScopeRef.current, state: next })
   }, [])
 
   const commitSelectedId = useCallback((next: string | null) => {
-    setSelectedIdState(next)
+    setSelectedIdBox({ scope: fileCacheKeyRef.current, value: next })
     patchSessionInspectorUi(fileCacheKeyRef.current, { selectedSubagentId: next })
   }, [])
 
@@ -375,15 +409,15 @@ export function useInspector(options: {
     filesRef.current = nextFiles
     activePathRef.current = validActive
     writeSessionFiles(fileCacheKeyRef.current, nextFiles, validActive)
-    setFilesState(nextFiles)
-    setActivePathState(validActive)
+    setFilesBox({ scope: fileCacheKeyRef.current, value: nextFiles })
+    setActivePathBox({ scope: fileCacheKeyRef.current, value: validActive })
   }, [])
 
   const commitActivePath = useCallback((nextActive: string | null) => {
     const validActive = nextActive !== null && filesRef.current.some((f) => openFileKey(f) === nextActive) ? nextActive : null
     activePathRef.current = validActive
     writeSessionFiles(fileCacheKeyRef.current, filesRef.current, validActive)
-    setActivePathState(validActive)
+    setActivePathBox({ scope: fileCacheKeyRef.current, value: validActive })
   }, [])
 
   const abortAllFiles = useCallback(() => {
@@ -408,7 +442,7 @@ export function useInspector(options: {
       allowedTabs,
     })
     panelStateRef.current = restored
-    setPanelState(restored)
+    setPanelStateBox({ scope: panelScope, state: restored })
   }, [panelScope, storageKey, panelSessionKey, defaultHidden, defaultTab, allowedTabs])
 
   // Event-derived views scan the whole transcript. Streaming replaces `events` on every delta batch, so derive from a
@@ -446,14 +480,32 @@ export function useInspector(options: {
           for (const entry of normalized) subSeeded.current.add(entry.id)
         }
       }
-      setSupported(result?.supported === true)
+      const isSupported = result?.supported === true
+      if (isSupported) {
+        endpointUnsupportedRef.current = false
+        unsupportedReprobesRef.current = 0
+      }
+      setSupported(isSupported)
       setApiEntries(normalized)
       setError(null)
     } catch (e) {
       if (seq !== requestSeq.current) return
       setApiEntries([])
-      setSupported(null)
-      setError(isApiError(e) ? e.code : 'E_NETWORK')
+      if (isApiError(e) && (
+        e.status === 404
+        || e.status === 501
+        || e.code === 'E_NOT_FOUND'
+        || e.code === 'E_UNSUPPORTED_METHOD'
+        || e.code === 'E_NOT_IMPLEMENTED'
+      )) {
+        // Endpoint genuinely absent or unimplemented: fall back cleanly to read-only event derivation without re-polling.
+        endpointUnsupportedRef.current = true
+        setSupported(false)
+        setError(null)
+      } else {
+        setSupported(null)
+        setError(isApiError(e) ? e.code : 'E_NETWORK')
+      }
     } finally {
       if (seq === requestSeq.current) setLoading(false)
     }
@@ -471,22 +523,27 @@ export function useInspector(options: {
       const restoredUi = readSessionInspectorUi(fileCacheKey)
       filesRef.current = restored.files
       activePathRef.current = restored.activePath
-      setFilesState(restored.files)
-      setActivePathState(restored.activePath)
-      setSelectedIdState(restoredUi.selectedSubagentId ?? null)
+      setFilesBox({ scope: fileCacheKey, value: restored.files })
+      setActivePathBox({ scope: fileCacheKey, value: restored.activePath })
+      setSelectedIdBox({ scope: fileCacheKey, value: restoredUi.selectedSubagentId ?? null })
       setActiveDiffPathState(restoredUi.activeDiffPath ?? null)
       setActiveAcceptanceId(null)
-      setPendingUrl(null)
-      setPendingDir(null)
-      setFileReq(null)
-      setDiffReq(null)
-      setSubagentReq(null)
-      setAcceptanceReq(null)
-      setClosedFileReq(null)
+      setPendingUrlBox(null)
+      setPendingDirBox(null)
+      setFileReqBox(null)
+      setDiffReqBox(null)
+      setSubagentReqBox(null)
+      setAcceptanceReqBox(null)
+      setInfoReqBox({ id: 0, scope: fileCacheKey })
+      setTerminalReqBox({ id: 0, scope: fileCacheKey })
+      setClosedFileReqBox(null)
       fileSeq.current = new Map()
       fileGeneration.current++
     }
     hydratedFor.current = undefined
+    prevSubSignalRef.current = ''
+    endpointUnsupportedRef.current = false
+    unsupportedReprobesRef.current = 0
     subSeeded.current = null
     apiInitialSeeded.current = false
     derivedInitialSeeded.current = false
@@ -505,13 +562,27 @@ export function useInspector(options: {
   }, [disableSubagents, enabled, deviceOnline, sessionId, hub, refresh])
 
   const signature = useMemo(() => subagentRefreshSignature(liveEvents), [liveEvents])
+  const subSignal = useMemo(() => subagentSignalSignature(liveEvents), [liveEvents])
   useEffect(() => {
     if (disableSubagents || !enabled || !deviceOnline || !sessionId || !hub) return
-    if (hydratedFor.current !== sessionId) { hydratedFor.current = sessionId; return }
-    if (supportedRef.current === false) return
+    if (hydratedFor.current !== sessionId) {
+      hydratedFor.current = sessionId
+      prevSubSignalRef.current = subSignal
+      return
+    }
+    const newSubagentActivity = subSignal !== prevSubSignalRef.current
+    prevSubSignalRef.current = subSignal
+    if (endpointUnsupportedRef.current) return
+    // Adapters like Claude / Codex / ACP report `supported: false` on initial open when 0 subagents exist yet.
+    // Ignore plain `turn.end` while unsupported, and cap automatic re-probes when genuine subagent activity arrives.
+    if (supportedRef.current === false && !newSubagentActivity) return
+    if (supportedRef.current === false) {
+      if (unsupportedReprobesRef.current >= 3) return
+      unsupportedReprobesRef.current++
+    }
     const timer = window.setTimeout(() => { void refresh() }, SUBAGENT_REFRESH_MS)
     return () => window.clearTimeout(timer)
-  }, [disableSubagents, signature, enabled, deviceOnline, sessionId, hub, refresh])
+  }, [disableSubagents, signature, subSignal, enabled, deviceOnline, sessionId, hub, refresh])
 
   // A subagent appearing live after load switches the right sidebar to Subagents.
   useEffect(() => {
@@ -528,7 +599,7 @@ export function useInspector(options: {
     const fresh = ids.filter((id) => !subSeeded.current!.has(id))
     if (fresh.length === 0) return
     for (const id of ids) subSeeded.current.add(id)
-    setSubagentReq({ id: ++subagentReqSeq.current, subagentId: null })
+    setSubagentReqBox({ id: ++subagentReqSeq.current, subagentId: null, scope: fileCacheKeyRef.current })
     commitPanelState((cur) => ({ ...cur, hidden: false, tab: 'subagents' }))
   }, [disableSubagents, subagents, liveEvents.length, enabled, commitPanelState])
 
@@ -578,7 +649,7 @@ export function useInspector(options: {
 
   const openDirectory = useCallback((path: string) => {
     commitActivePath(null)
-    setPendingDir({ id: ++dirSeq.current, path })
+    setPendingDirBox({ id: ++dirSeq.current, path, scope: fileCacheKeyRef.current })
     commitPanelState((cur) => ({ ...cur, tab: 'files', hidden: false, manual: false }))
   }, [commitActivePath, commitPanelState])
 
@@ -674,12 +745,13 @@ export function useInspector(options: {
       opts?.background ? undefined : key,
     )
     if (!opts?.background) {
-      setFileReq({
+      setFileReqBox({
         id: ++fileReqSeq.current,
         key,
         path,
         ...(opts?.title ? { title: opts.title } : {}),
         ...(opts?.inCurrentTab ? { inCurrentTab: true } : {}),
+        scope: fileCacheKeyRef.current,
       })
       commitPanelState((cur) => ({ ...cur, tab: 'files', hidden: false, manual: false }))
     }
@@ -1164,9 +1236,9 @@ export function useInspector(options: {
 
   const openSubagent = useCallback((id: string) => {
     commitSelectedId(id)
-    setSubagentReq({ id: ++subagentReqSeq.current, subagentId: id })
+    setSubagentReqBox({ id: ++subagentReqSeq.current, subagentId: id, scope: fileCacheKeyRef.current })
     commitPanelState((cur) => ({ ...cur, tab: 'subagents', hidden: false, manual: false }))
-    void refresh()
+    if (!endpointUnsupportedRef.current) void refresh()
   }, [refresh, commitPanelState, commitSelectedId])
 
   const selectAcceptance = useCallback((id: string | null) => {
@@ -1176,12 +1248,12 @@ export function useInspector(options: {
   const openAcceptance = useCallback((acceptanceId?: string) => {
     const nextId = acceptanceId?.trim() || null
     if (nextId !== null) setActiveAcceptanceId(nextId)
-    setAcceptanceReq({ id: ++acceptanceReqSeq.current, acceptanceId: nextId })
+    setAcceptanceReqBox({ id: ++acceptanceReqSeq.current, acceptanceId: nextId, scope: fileCacheKeyRef.current })
     commitPanelState((cur) => ({ ...cur, tab: 'acceptance', hidden: false, manual: false }))
   }, [commitPanelState])
 
   const openInfo = useCallback(() => {
-    setInfoReq((n) => n + 1)
+    setInfoReqBox({ id: ++infoReqSeq.current, scope: fileCacheKeyRef.current })
     commitPanelState((cur) => ({ ...cur, tab: 'info', hidden: false, manual: false }))
   }, [commitPanelState])
 
@@ -1194,26 +1266,26 @@ export function useInspector(options: {
       if (!drawerModeRef.current && !cur.hidden && cur.tab === 'info') {
         return { ...cur, hidden: true, manual: true }
       }
-      setInfoReq((n) => n + 1)
+      setInfoReqBox({ id: ++infoReqSeq.current, scope: fileCacheKeyRef.current })
       return { ...cur, tab: 'info', hidden: false, manual: false }
     })
   }, [commitPanelState])
 
   const openDiff = useCallback((path?: string) => {
     commitActiveDiffPath(path ?? null)
-    setDiffReq({ id: ++diffReqSeq.current, path: path ?? null })
+    setDiffReqBox({ id: ++diffReqSeq.current, path: path ?? null, scope: fileCacheKeyRef.current })
     commitPanelState((cur) => ({ ...cur, tab: 'changes', hidden: false, manual: false }))
   }, [commitPanelState, commitActiveDiffPath])
 
   const openTerminal = useCallback(() => {
-    setTerminalReq((n) => n + 1)
+    setTerminalReqBox({ id: ++terminalReqSeq.current, scope: fileCacheKeyRef.current })
     commitPanelState((cur) => ({ ...cur, tab: 'terminal', hidden: false, manual: false }))
   }, [commitPanelState])
 
   const openUrl = useCallback((url: string) => {
     const trimmed = url.trim()
     if (!trimmed) return
-    setPendingUrl({ id: ++urlSeq.current, url: trimmed })
+    setPendingUrlBox({ id: ++urlSeq.current, url: trimmed, scope: fileCacheKeyRef.current })
     commitPanelState((cur) => ({ ...cur, tab: 'browser', hidden: false, manual: false }))
   }, [commitPanelState])
 
@@ -1313,7 +1385,7 @@ export function useInspector(options: {
     fileAbort.current.get(key)?.abort()
     fileAbort.current.delete(key)
     setSessionFileBlob(fileCacheKeyRef.current, key, undefined)
-    setClosedFileReq({ id: ++closedFileReqSeq.current, key })
+    setClosedFileReqBox({ id: ++closedFileReqSeq.current, key, scope: fileCacheKeyRef.current })
     commitFiles(
       (current) => current.filter((file) => openFileKey(file) !== key),
       (active, next) => (active === key ? (next.length > 0 ? openFileKey(next[next.length - 1]!) : null) : active),

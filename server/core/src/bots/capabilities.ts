@@ -754,6 +754,9 @@ export function evaluateCapabilityParity(input: EvaluateParityInput): Capability
   // - Built-in `dsh-builtin`, verified CLI (`claude`, `codex`), verified ACP dialects (`antigravity`), and role-gated `external-mcp`.
   // - All unverified or isolation-failing ACP dialects (`cursor`, `gemini`, `opencode`, `*-acp`, etc.) are HARD REJECTED with exact reasons.
   if (executorKind === 'acp') {
+    if (botKind === 'chief' || botKind === 'project') {
+      promptCompensatedBehaviors.push('native_readonly_delegation')
+    }
     if (!isEnabledAcpBotExecutor(executorEngine)) {
       const rawDialect = (input.dialectId ?? '').trim().toLowerCase()
       if (rawDialect === 'cursor' || rawDialect === 'cursor-agent') {

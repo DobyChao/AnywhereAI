@@ -34,6 +34,7 @@ import type { Db, Tx } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
 import { deviceIdentityKeys, engineIdOfAgentDecl, isModeCompatibleWithEngine, stripDeviceAgentPrefix, type Hub } from '../hub/hub.ts'
 import type { ChiefEvents } from '../chief/events.ts'
+import { sessionMatchesBotSql } from '../bots/session-identity.ts'
 import {
   ACCEPTANCE_REPLY_TIMEOUT_DEFAULT_HOURS,
   clampAcceptanceReplyTimeoutHours,
@@ -1177,7 +1178,7 @@ const ACCEPTANCE_SELECT = `
     LEFT JOIN sessions s ON s.id = COALESCE(a.session_id, t.session_ids->>0)
     LEFT JOIN LATERAL (
       SELECT id FROM sessions
-       WHERE agent_id = COALESCE(a.owner_agent_id, p.target->>'botAgentId', 'chief')
+       WHERE ${sessionMatchesBotSql("COALESCE(a.owner_agent_id, p.target->>'botAgentId', 'chief')", '')}
          AND kind = 'normal' AND worker = false AND state <> 'archived'
        ORDER BY last_at DESC LIMIT 1
     ) os ON true

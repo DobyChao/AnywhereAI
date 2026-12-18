@@ -1497,6 +1497,7 @@ function startDesktopShell() {
   let serverUpdater = null
   appUpdater = createAppUpdater({
     app,
+    diagnostics,
     fetchImpl: updaterFetch,
     openExternal,
     webHotUpdater,

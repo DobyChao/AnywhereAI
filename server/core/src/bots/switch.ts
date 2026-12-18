@@ -174,8 +174,11 @@ export async function executeBotModeSwitch(
   }
   const isBackgroundWorkerBot = bot.kind === 'monitor' || bot.kind === 'reporter'
 
-  if ((req.permissionMode !== undefined || req.permissionModeId !== undefined) && isBackgroundWorkerBot) {
-    throw new ProtocolError('E_FORBIDDEN', 'built-in worker bot permission mode is locked', { botId: bot.id, kind: bot.kind })
+  if ((req.permissionMode !== undefined || req.permissionModeId !== undefined || req.executionStance !== undefined) && isBackgroundWorkerBot) {
+    throw new ProtocolError('E_FORBIDDEN', 'built-in worker bot permission mode or execution stance is locked', { botId: bot.id, kind: bot.kind })
+  }
+  if (req.executionStance !== undefined && !isBackgroundWorkerBot && req.executionStance !== 'delegate_only' && req.executionStance !== 'hands_on') {
+    throw new ProtocolError('E_VALIDATION', 'interactive bots only support executionStance delegate_only or hands_on', { botId: bot.id, executionStance: req.executionStance })
   }
 
   // Fast path: built-in system worker bots (`monitor` / `reporter`) resetting back to dynamically follow Chief.
@@ -590,6 +593,11 @@ export async function executeBotModeSwitch(
     effectiveBotPermission = bot.permissionMode ?? 'full'
     effectiveBotModeId = bot.permissionModeId ?? nativeModeForTier(targetPermEngine, effectiveBotPermission) ?? null
   }
+  const effectiveExecutionStance = bot.kind === 'monitor'
+    ? 'readonly_mcp'
+    : bot.kind === 'reporter'
+      ? 'vault_mcp_only'
+      : (req.executionStance ?? bot.executionStance ?? (bot.kind === 'chief' || bot.kind === 'project' ? 'delegate_only' : 'hands_on'))
   if (!sess && !isBackgroundWorkerBot) {
     sess = await hub.store.createBotPrimarySession({
       botId: bot.id,
@@ -695,6 +703,7 @@ export async function executeBotModeSwitch(
               effort = CASE WHEN $12::boolean THEN NULL ELSE effort END,
               permission_mode = $13,
               permission_mode_id = $14,
+              execution_stance = $15,
               declared_capabilities = $8::jsonb,
               capability_status = $9,
               capability_report = $10::jsonb,
@@ -719,6 +728,7 @@ export async function executeBotModeSwitch(
         engineChanged,
         effectiveBotPermission,
         effectiveBotModeId,
+        effectiveExecutionStance,
       ],
     )
     await c.query(

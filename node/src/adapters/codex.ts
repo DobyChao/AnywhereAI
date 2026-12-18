@@ -243,11 +243,16 @@ export function codexSubagentMetaFromThread(th: Record<string, unknown>): CodexS
     const sub = src.subAgent ?? src.subagent
     if (sub !== undefined) {
       const subObj = recOf(sub)
-      const spawn = recOf(subObj?.thread_spawn)
+      const spawn = recOf(subObj?.thread_spawn) ?? recOf(subObj?.threadSpawn)
       if (spawn === undefined) return undefined // compact / review / memory_consolidation / other
-      const parentThreadId = nonEmptyStr(spawn.parent_thread_id) ?? nonEmptyStr(th.parentThreadId)
+      const parentThreadId = nonEmptyStr(spawn.parent_thread_id) ?? nonEmptyStr(spawn.parentThreadId) ?? nonEmptyStr(th.parentThreadId) ?? nonEmptyStr(th.parent_thread_id)
       if (parentThreadId === undefined) return undefined
-      const name = nonEmptyStr(spawn.agent_path) ?? nonEmptyStr(spawn.agent_nickname) ?? nonEmptyStr(th.agentNickname) ?? nonEmptyStr(spawn.agent_role) ?? nonEmptyStr(th.agentRole)
+      const name =
+        nonEmptyStr(spawn.agent_path) ?? nonEmptyStr(spawn.agentPath)
+        ?? nonEmptyStr(spawn.agent_nickname) ?? nonEmptyStr(spawn.agentNickname)
+        ?? nonEmptyStr(th.agentNickname) ?? nonEmptyStr(th.agent_nickname)
+        ?? nonEmptyStr(spawn.agent_role) ?? nonEmptyStr(spawn.agentRole)
+        ?? nonEmptyStr(th.agentRole) ?? nonEmptyStr(th.agent_role)
       return { parentThreadId, ...(name !== undefined ? { name } : {}) }
     }
   }
@@ -1288,7 +1293,7 @@ class CodexHost {
 
   async buildCollaborationMode(s: CodexSession, mode: 'plan' | 'default'): Promise<{
     mode: 'plan' | 'default'
-    settings: { model: string; reasoning_effort: string | null; developer_instructions: null }
+    settings: { model: string; reasoning_effort: string | null; developer_instructions: string | null }
   }> {
     const model = s.model ?? (await this.resolveDefaultModel()) ?? 'default'
     return {
@@ -1296,7 +1301,7 @@ class CodexHost {
       settings: {
         model,
         reasoning_effort: s.effort ?? null,
-        developer_instructions: null,
+        developer_instructions: s.botRuntime?.systemContract ?? null,
       },
     }
   }
@@ -1523,7 +1528,7 @@ class CodexHost {
     // Display/navigation row for native sub-agent spawn (locale-neutral title; UI handles localization).
     // Emit spawn tool, session_linked, and task_started on `parent`'s path so `web-bridge` prefixes
     // `task_started.toolCallId` identically to `tool_call_started.callId` (`parentCallId` matches cleanly at every depth).
-    parent.emit({ kind: 'tool_call_started', callId: child.spawnCallId, tool: 'subagent.spawn', toolKind: 'other', title: 'Subagent', input: JSON.stringify({ child: threadId }) })
+    parent.emit({ kind: 'tool_call_started', callId: child.spawnCallId, tool: 'subagent.spawn', toolKind: 'other', title: 'Subagent', input: JSON.stringify({ child: threadId, receivers: [threadId] }) })
     parent.emit({ kind: 'session_linked', parent: parentOwnerId, child: threadId, via: 'tool_call' })
     parent.emit({
       kind: 'task_started', taskId: threadId, taskType: 'agent', childSessionId: threadId, background: true, stoppable: true, toolCallId: child.spawnCallId,
@@ -1692,9 +1697,14 @@ class CodexHost {
           const tool = String(item.tool ?? 'collab')
           const statesObj = (recOf(item.agents_states) ?? recOf(item.agentsStates) ?? {})
           const receiverList = (v: unknown): string[] => Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string' && x !== '') : []
+          const singleReceiver = (v: unknown): string[] => typeof v === 'string' && v.trim() !== '' ? [v.trim()] : []
           const explicitReceivers = [...new Set([
             ...receiverList(item.receiver_thread_ids), ...receiverList(item.receiverThreadIds),
             ...receiverList(item.new_thread_ids), ...receiverList(item.newThreadIds),
+            ...singleReceiver(item.receiver_thread_id), ...singleReceiver(item.receiverThreadId),
+            ...singleReceiver(item.new_thread_id), ...singleReceiver(item.newThreadId),
+            ...singleReceiver(item.agent_id), ...singleReceiver(item.agentId),
+            ...singleReceiver(item.thread_id), ...singleReceiver(item.threadId),
             ...Object.keys(statesObj),
           ])].filter((rid) => {
             if (rid === t.threadId) return false
@@ -1713,26 +1723,54 @@ class CodexHost {
             DEFAULT_TOOL_OUTPUT_MAX_BYTES,
             { mode: 'head' },
           ).text
+          const isCloseTool = /close|kill|stop|terminate/i.test(tool)
+          const isResumeOrSend = /resume|send|interact/i.test(tool)
+          const itemFailed = item.status === 'failed' || item.status === 'interrupted'
           if (!done) {
             if (!t.announced.has(callId)) {
               t.announced.add(callId)
               t.emit({ kind: 'tool_call_started', callId, tool: `collab.${tool}`, toolKind: 'other', input })
             }
-            for (const child of receivers) this.ensureChild(child, t)
+            if (!isCloseTool) {
+              for (const child of receivers) {
+                if (!this.retired.has(child) || isResumeOrSend) this.ensureChild(child, t)
+              }
+            }
           } else {
             if (!t.announced.has(callId)) {
               t.announced.add(callId)
               t.emit({ kind: 'tool_call_started', callId, tool: `collab.${tool}`, toolKind: 'other', input })
+            } else {
+              // Emit updated input so receivers / prompt / model populated only at completion reach the UI.
+              t.emit({ kind: 'tool_call_input', callId, input })
             }
             t.announced.delete(callId)
             const collabOut = item.agents_states !== undefined || item.agentsStates !== undefined
               ? boundText(JSON.stringify(item.agents_states ?? item.agentsStates), DEFAULT_TOOL_OUTPUT_MAX_BYTES, { mode: 'head-tail' }).text
               : undefined
-            t.emit({ kind: 'tool_call_ended', callId, result: item.status === 'failed' || item.status === 'interrupted' ? 'failed' : 'ok', content: collabOut !== undefined ? [{ type: 'text', text: collabOut }] : [] })
-            // A completed spawn can name receivers for the first time at completion: register them explicitly.
-            for (const child of receivers) this.ensureChild(child, t)
-            // The spawn item carries the task prompt; attach it to the child lane so the UI can show what was delegated.
-            if (prompt !== undefined || cModel !== undefined) for (const child of receivers) t.emit({ kind: 'task_updated', taskId: child, ...(prompt !== undefined ? { description: prompt.slice(0, 500) } : {}), ...(cModel ? { model: cModel } : {}), ...(cEffort ? { effort: cEffort } : {}), ...(t.cwd ? { cwd: t.cwd } : {}) })
+            t.emit({ kind: 'tool_call_ended', callId, result: itemFailed ? 'failed' : 'ok', content: collabOut !== undefined ? [{ type: 'text', text: collabOut }] : [] })
+            if (isCloseTool) {
+              // Never revive closed/retired children; settle any still-tracked active child to stopped.
+              if (!itemFailed) {
+                for (const child of receivers) {
+                  if (this.children.has(child)) this.endChild(child, 'stopped', false)
+                }
+              }
+            } else if (!itemFailed) {
+              // A completed spawn can name receivers for the first time at completion: register them explicitly,
+              // without resurrecting already-retired children on `wait`.
+              for (const child of receivers) {
+                if (!this.retired.has(child) || isResumeOrSend) {
+                  this.ensureChild(child, t)
+                  const stRaw = String(recOf(statesObj[child])?.status ?? '').toLowerCase()
+                  if (stRaw === 'completed' || stRaw === 'done') this.endChild(child, 'completed', false)
+                  else if (stRaw === 'failed' || stRaw === 'errored' || stRaw === 'error') this.endChild(child, 'failed', false)
+                  else if (stRaw === 'shutdown' || stRaw === 'stopped' || stRaw === 'cancelled' || stRaw === 'interrupted') this.endChild(child, 'stopped', false)
+                }
+              }
+              // The spawn item carries the task prompt; attach it to the child lane so the UI can show what was delegated.
+              if (prompt !== undefined || cModel !== undefined) for (const child of receivers) t.emit({ kind: 'task_updated', taskId: child, ...(prompt !== undefined ? { description: prompt.slice(0, 500) } : {}), ...(cModel ? { model: cModel } : {}), ...(cEffort ? { effort: cEffort } : {}), ...(t.cwd ? { cwd: t.cwd } : {}) })
+            }
           }
         }
         else if (type === 'subAgentActivity') {
@@ -1990,6 +2028,7 @@ class CodexHost {
         engine: 'codex',
         permissionMode: t.planMode ? 'read' : (tierForNativeMode('codex', t.modeId) ?? activeBotRt.permissionMode),
         permissionModeId: t.planMode ? 'plan' : (t.modeId ?? activeBotRt.permissionModeId),
+        ...(activeBotRt.executionStance ? { executionStance: activeBotRt.executionStance } : {}),
       })
       if (decision.action === 'deny') {
         return Promise.resolve(refusalFor(method))
@@ -2374,7 +2413,7 @@ export function createCodexAdapter(spec: LaunchSpec, options: CodexAdapterOption
           ...(spec.args ? { args: [...spec.args] } : {}),
           env: { ...opts.botRuntime.isolatedEnv },
         }
-        const hostKey = `${opts.botRuntime.botId}\u0000${opts.botRuntime.configDir}\u0000${opts.botRuntime.botToken.slice(-8)}\u0000${opts.botRuntime.permissionMode}\u0000${opts.botRuntime.permissionModeId ?? ''}`
+        const hostKey = `${opts.botRuntime.botId}\u0000${opts.botRuntime.configDir}\u0000${opts.botRuntime.botToken.slice(-8)}\u0000${opts.botRuntime.permissionMode}\u0000${opts.botRuntime.permissionModeId ?? ''}\u0000${opts.botRuntime.executionStance ?? ''}`
         let existingBotHost = botHosts.get(hostKey)
         if (!existingBotHost) {
           // Close any superseded host for this same botId (e.g. rotated token / config change)
@@ -2401,7 +2440,8 @@ export function createCodexAdapter(spec: LaunchSpec, options: CodexAdapterOption
       const botPermissionTier = opts.botRuntime?.permissionMode ?? 'full'
       const effectiveTier = opts.botRuntime ? botPermissionTier : (opts.mode ?? 'full')
       const botPlanOpen = Boolean(opts.botRuntime && (requestedBotModeId === 'plan' || opts.planMode === true))
-      const botSandbox = botPlanOpen ? 'read-only' : (explicitProf ? explicitProf.sandbox : SANDBOX[botPermissionTier])
+      const isDelegateOnly = opts.botRuntime?.executionStance === 'delegate_only'
+      const botSandbox = isDelegateOnly ? 'read-only' : (botPlanOpen ? 'read-only' : (explicitProf ? explicitProf.sandbox : SANDBOX[botPermissionTier]))
       const effectiveModel = opts.model && opts.model !== 'default' ? opts.model : opts.botRuntime?.providerAuth?.model
       const effectiveInstructions = opts.botRuntime ? opts.botRuntime.systemContract : opts.system
       const params = {

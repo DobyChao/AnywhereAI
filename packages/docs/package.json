@@ -1,6 +1,6 @@
 {
   "name": "@anywhereai/docs",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "description": "AnywhereAI document logic: workbench/nav/todo/event parse+serialize+validate, shard paths, guide chain (E_GUIDE_UNREAD), doc tree, approval rules, all-files, validator, guide seeds. Pure, React-free.",
   "private": true,
   "license": "Apache-2.0",

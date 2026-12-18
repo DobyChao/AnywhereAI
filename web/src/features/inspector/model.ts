@@ -14,7 +14,15 @@
  */
 import { languageForPath } from '@deepseek-ai/dsh-util-code-language'
 import { foldEvents, toolArgsView, toolDiffs, type AgentEvent, type Transcript } from '../../lib/agentEvents'
-import { subagentCallOf, formatAgentName, composeFileDiffs, countDiffLines } from '../../../../packages/protocol/src/tool-semantics'
+import {
+  subagentCallOf,
+  formatAgentName,
+  composeFileDiffs,
+  countDiffLines,
+  extractSubagentIdsFromOutput,
+  parseAgentStates,
+  toolArgs,
+} from '../../../../packages/protocol/src/tool-semantics'
 
 type ToolDiff = ReturnType<typeof toolDiffs>[number]
 
@@ -271,18 +279,172 @@ export function laneTranscript(events: AgentEvent[], childId: string | undefined
   return foldEvents(lane)
 }
 
+/**
+ * Full detail transcript for inspecting a subagent at ANY nesting depth (depth 1, 2, 3+):
+ * matches events whose `agentPath` contains `childId`, strips the prefix up to and including `childId`
+ * so the child's own steps render as root nodes while any grandchildren stay nested `AgentGroupNode`s.
+ */
+export function subagentLaneTranscript(events: AgentEvent[], childId: string | undefined): Transcript {
+  if (!childId) return foldEvents([])
+  const lane: AgentEvent[] = []
+  for (const ev of events) {
+    if (!Array.isArray(ev.agentPath) || ev.agentPath.length === 0) continue
+    const idx = ev.agentPath.indexOf(childId)
+    if (idx < 0) continue
+    const restPath = ev.agentPath.slice(idx + 1)
+    if (restPath.length === 0) {
+      const { agentPath: _ignored, ...rest } = ev
+      void _ignored
+      lane.push(rest as AgentEvent)
+    } else {
+      lane.push({ ...ev, agentPath: restPath } as AgentEvent)
+    }
+  }
+  return foldEvents(lane)
+}
+
+export interface SubagentToolFallback {
+  callId?: string
+  toolName?: string
+  role?: string
+  prompt?: string
+  output?: string
+  summary?: string
+  model?: string
+  effort?: string
+  cwd?: string
+  status?: 'running' | 'done' | 'failed' | 'stopped'
+}
+
+const isTrivialLaunchPayload = (text: string): boolean => {
+  const s = text.trim()
+  if (!s || s.length > 260) return false
+  if (s.startsWith('{') && s.endsWith('}')) {
+    try {
+      const o = JSON.parse(s) as Record<string, unknown>
+      if (o && typeof o === 'object' && !Array.isArray(o)) {
+        const keys = Object.keys(o)
+        return keys.length <= 4 && keys.every((k) => /^(?:conversationId|conversation_id|agent_id|agentId|thread_id|threadId|childSessionId|subagentId|status|nickname|ok)$/i.test(k))
+      }
+    } catch { /* ignore */ }
+  }
+  return /^(?:subagent\s+(?:launched|started)|async\s+agent\s+launched)\b/i.test(s)
+}
+
+function subagentCallFromToolEvent(ev: Extract<AgentEvent, { t: 'tool.start' }>, input: unknown) {
+  return subagentCallOf(ev.name, input) ?? (ev.rawTool ? subagentCallOf(ev.rawTool, input) : undefined)
+}
+
+/**
+ * Extract read-only task brief, metadata, and fallback output for `childId` from `task.*` and subagent `tool.*` events.
+ * Powers the Inspector header brief and provides a full read-only result view even when an engine does not stream child-lane events.
+ */
+export function subagentToolFallback(events: readonly AgentEvent[], childId: string | undefined): SubagentToolFallback {
+  if (!childId || !events.length) return {}
+  const out: SubagentToolFallback = {}
+  const linkedCallIds = new Set<string>([childId])
+  const toolStarts = new Map<string, Extract<AgentEvent, { t: 'tool.start' }>>()
+  const toolInputs = new Map<string, unknown>()
+  const toolOutputs = new Map<string, string>()
+  const toolStatuses = new Map<string, 'running' | 'done' | 'failed' | 'stopped'>()
+
+  let taskStarted = false
+  let hasTaskStatus = false
+
+  for (const ev of events) {
+    if (ev.t === 'task.start') {
+      if (ev.childSessionId === childId || ev.taskId === childId || ev.toolCallId === childId) {
+        taskStarted = true
+        if (ev.toolCallId) {
+          linkedCallIds.add(ev.toolCallId)
+          if (ev.agentPath && ev.agentPath.length > 0) {
+            linkedCallIds.add(`${ev.agentPath.join('/')}#${ev.toolCallId}`)
+          }
+        }
+        if (ev.description && !out.prompt) out.prompt = ev.description
+        if (ev.model) out.model = ev.model
+        if (ev.effort) out.effort = ev.effort
+        if (ev.cwd) out.cwd = ev.cwd
+      }
+    } else if (ev.t === 'task.update') {
+      if (ev.taskId === childId || linkedCallIds.has(ev.taskId)) {
+        if (ev.description && !out.prompt) out.prompt = ev.description
+        if (ev.model) out.model = ev.model
+        if (ev.effort) out.effort = ev.effort
+        if (ev.cwd) out.cwd = ev.cwd
+        if (ev.status === 'running') { out.status = 'running'; hasTaskStatus = true }
+        else if (ev.status === 'completed') { out.status = 'done'; hasTaskStatus = true }
+        else if (ev.status === 'failed') { out.status = 'failed'; hasTaskStatus = true }
+        else if (ev.status === 'stopped') { out.status = 'stopped'; hasTaskStatus = true }
+      }
+    } else if (ev.t === 'task.end') {
+      if (ev.taskId === childId || linkedCallIds.has(ev.taskId)) {
+        out.status = ev.status === 'completed' ? 'done' : ev.status === 'failed' ? 'failed' : 'stopped'
+        hasTaskStatus = true
+        if (ev.summary?.trim()) out.summary = ev.summary.trim()
+      }
+    } else if (ev.t === 'tool.start') {
+      toolStarts.set(ev.callId, ev)
+      if (ev.input !== undefined) toolInputs.set(ev.callId, ev.input)
+      toolStatuses.set(ev.callId, 'running')
+    } else if (ev.t === 'tool.update') {
+      if (ev.input !== undefined) toolInputs.set(ev.callId, ev.input)
+      if (ev.output !== undefined) toolOutputs.set(ev.callId, ev.output)
+      if (ev.status !== undefined) toolStatuses.set(ev.callId, ev.status)
+    }
+  }
+
+  for (const [callId, startEv] of toolStarts) {
+    const input = toolInputs.get(callId) ?? startEv.input
+    const output = toolOutputs.get(callId)
+    const call = subagentCallFromToolEvent(startEv, input)
+    if (!call) continue
+    const outputIds = output !== undefined ? extractSubagentIdsFromOutput(output) : []
+    const matches = linkedCallIds.has(callId) || call.receivers.includes(childId) || outputIds.includes(childId)
+    if (!matches) continue
+    const st = toolStatuses.get(callId)
+    const args = toolArgs(input)
+    if (call.action === 'spawn') {
+      out.callId ??= callId
+      out.toolName ??= startEv.name
+      if (call.role) out.role = formatAgentName(call.role) ?? call.role
+      if (call.prompt) out.prompt = call.prompt
+      if (!out.model && typeof args?.model === 'string' && args.model.trim()) out.model = args.model.trim()
+      if (!out.effort && typeof args?.effort === 'string' && args.effort.trim()) out.effort = args.effort.trim()
+      if (output && output.trim() && !isTrivialLaunchPayload(output)) {
+        out.output = output.trim()
+      }
+      if (!hasTaskStatus && st !== undefined) out.status = st
+    } else if (call.action === 'wait' && output) {
+      const states = parseAgentStates(output)
+      const hit = states.find((s) => s.id === childId)
+      if (hit) {
+        if (hit.message) out.summary = hit.message
+        out.status = hit.status
+      }
+    }
+  }
+  if (out.status === undefined && taskStarted) {
+    out.status = 'running'
+  }
+  return out
+}
+
 const statusFromActivity = (activity: SubagentEntry['activity']): SubagentStatus | undefined =>
   activity === 'running' ? 'running' : activity === 'inactive' ? 'inactive' : undefined
 
 /**
  * Read-only fallback for engines without a subagent API: the fold already builds one `AgentGroupNode` per lane with
  * its name/status/depth (from `agentPath`, `task_started`, `session_linked`), so walk that tree. Lanes that only have
- * a `session_linked` event and no activity yet are added from the raw protocol events.
+ * a `session_linked` event, `task_started`, or any sub-agent tool call (`Agent`, `Task`, `invoke_subagent`, `spawn_agent`,
+ * `collab.*`, `subagent.*`) are added from the raw protocol events.
  */
 export function deriveSubagents(events: AgentEvent[]): SubagentEntry[] {
   if (!events.length) return []
   const out: SubagentEntry[] = []
   const seen = new Set<string>()
+  const linkedToolCallIds = new Set<string>()
+  const unlinkedChildCountByParent = new Map<string, number>()
   const push = (entry: SubagentEntry) => {
     if (!entry.id || seen.has(entry.id)) return
     seen.add(entry.id)
@@ -295,6 +457,8 @@ export function deriveSubagents(events: AgentEvent[]): SubagentEntry[] {
       const path = node.path
       const id = path[path.length - 1]
       if (!id) continue
+      if (node.parentCallId) linkedToolCallIds.add(node.parentCallId)
+      else if (parentId) unlinkedChildCountByParent.set(parentId, (unlinkedChildCountByParent.get(parentId) ?? 0) + 1)
       const status: SubagentStatus = node.status === 'running' ? 'running' : node.status === 'failed' ? 'failed' : 'inactive'
       const fallbackName = node.name && node.name !== id && node.name !== path.join('/') ? node.name : undefined
       push({
@@ -311,15 +475,32 @@ export function deriveSubagents(events: AgentEvent[]): SubagentEntry[] {
     }
   }
   walk(tree.nodes)
-  // Track completed/failed tasks and non-agent tasks (shell/workflow/tool/other) so background shells never appear as subagents.
+  // Track tool statuses/inputs/outputs, completed/failed tasks, and non-agent tasks (shell/workflow/tool/other).
+  const toolStatus = new Map<string, string>()
+  const toolInput = new Map<string, unknown>()
+  const toolOutput = new Map<string, string>()
   const endedTasks = new Map<string, 'completed' | 'failed' | 'stopped'>()
   const nonAgentIds = new Set<string>()
   for (const ev of events) {
-    if (ev.t === 'task.end') endedTasks.set(ev.taskId, ev.status)
-    else if (ev.t === 'task.start' && ev.taskType !== undefined && ev.taskType !== 'agent') {
-      nonAgentIds.add(ev.taskId)
-      if (ev.childSessionId) nonAgentIds.add(ev.childSessionId)
-      if (ev.toolCallId) nonAgentIds.add(ev.toolCallId)
+    if (ev.t === 'tool.start') {
+      toolStatus.set(ev.callId, 'running')
+    } else if (ev.t === 'tool.update') {
+      if (ev.status !== undefined) toolStatus.set(ev.callId, ev.status)
+      if (ev.input !== undefined) toolInput.set(ev.callId, ev.input)
+      if (ev.output !== undefined) toolOutput.set(ev.callId, ev.output)
+    } else if (ev.t === 'task.end') {
+      endedTasks.set(ev.taskId, ev.status)
+    } else if (ev.t === 'task.start') {
+      if (ev.taskType !== undefined && ev.taskType !== 'agent') {
+        nonAgentIds.add(ev.taskId)
+        if (ev.childSessionId) nonAgentIds.add(ev.childSessionId)
+        if (ev.toolCallId) nonAgentIds.add(ev.toolCallId)
+      } else if (ev.toolCallId) {
+        linkedToolCallIds.add(ev.toolCallId)
+        if (ev.agentPath && ev.agentPath.length > 0) {
+          linkedToolCallIds.add(`${ev.agentPath.join('/')}#${ev.toolCallId}`)
+        }
+      }
     }
   }
   // `session_linked` without any lane activity (or `task_started` before its first token): still a row.
@@ -332,29 +513,82 @@ export function deriveSubagents(events: AgentEvent[]): SubagentEntry[] {
       const id = ev.childSessionId ?? ev.taskId
       if (!id) continue
       const ended = endedTasks.get(ev.taskId)
+      const lanePrefixedCallId = ev.toolCallId && ev.agentPath && ev.agentPath.length > 0
+        ? `${ev.agentPath.join('/')}#${ev.toolCallId}`
+        : undefined
+      const linkedToolSt = ev.toolCallId
+        ? (toolStatus.get(ev.toolCallId) ?? (lanePrefixedCallId ? toolStatus.get(lanePrefixedCallId) : undefined))
+        : undefined
       const status: SubagentStatus = ended !== undefined
         ? (ended === 'failed' ? 'failed' : 'inactive')
-        : (ev.background ? 'running' : 'inactive')
+        : ev.background
+          ? 'running'
+          : linkedToolSt === 'failed'
+            ? 'failed'
+            : linkedToolSt === 'done' || linkedToolSt === 'stopped'
+              ? 'inactive'
+              : linkedToolSt === 'running'
+                ? 'running'
+                : 'inactive'
+      const parentId = ev.agentPath && ev.agentPath.length > 0 ? ev.agentPath[ev.agentPath.length - 1] : undefined
       push({
         id,
         ...(ev.description ? { name: formatAgentName(ev.description) ?? ev.description } : {}),
         mode: 'unknown',
         activity: status === 'running' ? 'running' : 'inactive',
         status,
-        depth: 1,
+        ...(parentId ? { parentId } : {}),
+        depth: (ev.agentPath?.length ?? 0) + 1,
       })
     }
   }
-  // `collab.*` tool calls name their children even when no lane/task event arrived (and before any token): keep them visible.
-  const toolStatus = new Map<string, string>()
-  for (const ev of events) if (ev.t === 'tool.update' && ev.status !== undefined) toolStatus.set(ev.callId, ev.status)
+  // Subagent tool calls across all engines (`Agent`, `Task`, `invoke_subagent`, `spawn_agent`, `collab.*`, `subagent.*`):
+  // keep children discoverable even when the engine emitted no `task_started` or `agentPath` frames yet.
   for (const ev of events) {
-    if (ev.t !== 'tool.start' || !/^(collab\.|subagent\.)/.test(ev.name)) continue
-    const call = subagentCallOf(ev.name, ev.input)
+    if (ev.t !== 'tool.start') continue
+    if (nonAgentIds.has(ev.callId)) continue
+    const mergedInput = toolInput.get(ev.callId) ?? ev.input
+    const call = subagentCallFromToolEvent(ev, mergedInput)
     if (call === undefined || call.action === 'list') continue
-    const running = (toolStatus.get(ev.callId) ?? 'running') === 'running'
-    for (const id of call.receivers) {
-      push({ id, mode: 'unknown', activity: running ? 'running' : 'inactive', status: running ? 'running' : 'inactive', depth: 1, ...(call.prompt ? { name: formatAgentName(call.prompt) ?? call.prompt } : {}) })
+    const st = toolStatus.get(ev.callId) ?? 'running'
+    const running = st === 'running'
+    const status: SubagentStatus = st === 'failed' ? 'failed' : running ? 'running' : 'inactive'
+    const labelRaw = call.role ?? call.prompt ?? (ev.title && ev.title !== ev.name ? ev.title : undefined)
+    const name = labelRaw ? (formatAgentName(labelRaw) ?? labelRaw) : undefined
+    const parentId = ev.agentPath && ev.agentPath.length > 0 ? ev.agentPath[ev.agentPath.length - 1] : undefined
+    const depth = (ev.agentPath?.length ?? 0) + 1
+    const outputIds = extractSubagentIdsFromOutput(toolOutput.get(ev.callId))
+    const ids = [...new Set([...call.receivers, ...outputIds])]
+    if (ids.length > 0) {
+      for (const id of ids) {
+        if (nonAgentIds.has(id)) continue
+        push({
+          id,
+          mode: 'unknown',
+          activity: running ? 'running' : 'inactive',
+          status,
+          ...(parentId ? { parentId } : {}),
+          depth,
+          ...(name ? { name } : {}),
+        })
+      }
+    } else if (call.action === 'spawn' && !linkedToolCallIds.has(ev.callId)) {
+      if (parentId) {
+        const remainingUnlinked = unlinkedChildCountByParent.get(parentId) ?? 0
+        if (remainingUnlinked > 0) {
+          unlinkedChildCountByParent.set(parentId, remainingUnlinked - 1)
+          continue
+        }
+      }
+      push({
+        id: ev.callId,
+        mode: 'one-shot',
+        activity: running ? 'running' : 'inactive',
+        status,
+        ...(parentId ? { parentId } : {}),
+        depth,
+        ...(name ? { name } : {}),
+      })
     }
   }
   return out
@@ -417,18 +651,63 @@ export function subagentRefreshSignature(events: readonly AgentEvent[]): string 
   let lastAt = 0
   let lastType = ''
   const agentToolIds = new Set<string>()
+  const seenLanes = new Set<string>()
   for (const ev of events) {
     let relevant = false
     if (ev.agentPath && ev.agentPath.length > 0) {
+      const lane = ev.agentPath.join('/')
+      if (!seenLanes.has(lane)) {
+        seenLanes.add(lane)
+        relevant = true
+      }
+    }
+    if (ev.t === 'agent.link' || ev.t === 'task.start' || ev.t === 'task.update' || ev.t === 'task.end') {
       relevant = true
-    } else if (ev.t === 'agent.link' || ev.t === 'task.start' || ev.t === 'task.update' || ev.t === 'task.end') {
-      relevant = true
-    } else if (ev.t === 'tool.start' && subagentCallOf(ev.name, ev.input) !== undefined) {
+    } else if (ev.t === 'tool.start' && subagentCallFromToolEvent(ev, ev.input) !== undefined) {
       agentToolIds.add(ev.callId)
       relevant = true
     } else if (ev.t === 'tool.update' && ev.status !== undefined && agentToolIds.has(ev.callId)) {
       relevant = true
     } else if (ev.t === 'turn.end' && ev.reason === 'done') {
+      relevant = true
+    }
+    if (relevant) {
+      count++
+      lastAt = ev.at ?? 0
+      lastType = ev.t
+    }
+  }
+  return `${count}:${lastAt}:${lastType}`
+}
+
+/**
+ * Signature over strictly subagent-specific structural events (excludes plain `turn.end` and repeated streaming deltas
+ * inside already-seen lanes), so `useInspector` can safely re-probe `GET /subagents` when a session whose initial
+ * probe returned `supported: false` spawns its first subagent without polling on every streamed chunk.
+ */
+export function subagentSignalSignature(events: readonly AgentEvent[]): string {
+  let count = 0
+  let lastAt = 0
+  let lastType = ''
+  const agentToolIds = new Set<string>()
+  const seenLanes = new Set<string>()
+  for (const ev of events) {
+    let relevant = false
+    if (ev.agentPath && ev.agentPath.length > 0) {
+      const lane = ev.agentPath.join('/')
+      if (!seenLanes.has(lane)) {
+        seenLanes.add(lane)
+        relevant = true
+      }
+    }
+    if (ev.t === 'agent.link' || ev.t === 'task.update' || ev.t === 'task.end') {
+      relevant = true
+    } else if (ev.t === 'task.start' && (ev.taskType === undefined || ev.taskType === 'agent')) {
+      relevant = true
+    } else if (ev.t === 'tool.start' && subagentCallFromToolEvent(ev, ev.input) !== undefined) {
+      agentToolIds.add(ev.callId)
+      relevant = true
+    } else if (ev.t === 'tool.update' && ev.status !== undefined && agentToolIds.has(ev.callId)) {
       relevant = true
     }
     if (relevant) {

@@ -25,12 +25,12 @@ import { NOW, localIso } from '../../data/mock'
 import { useStore } from '../../lib/store'
 import { useLang, useT } from '../../lib/i18n'
 import { relTime, fullDate } from '../../lib/format'
-import { previousRoute, useBreakpoint, type PageId } from '../../lib/router'
+import { parseHashRoute, previousRoute, useBreakpoint, type PageId } from '../../lib/router'
 import { registerBackHandler, setPhoneDirectChatRoot } from '../../lib/native'
-import { useActivePage } from '../../lib/active'
+import { PageActiveProvider, useActivePage } from '../../lib/active'
 import { WindowBarContent } from '../../shell/WindowBar'
 import { setSidebarCollapsed, useShellInboxBadge, useSidebarCollapsed } from '../../shell/sidebarState'
-import { CHAT_DOCK_W, CHAT_EXPANDED_MAX_W, CHAT_EXPANDED_MIN_W, CHAT_MORPH_START_W, computeDockMorphVars, mergedTotalXFor, morphProgressForWidth, paneWidthForMergedTotalX, settleTargetWidth, stepSpring } from './chatDockMorph'
+import { CHAT_DOCK_W, CHAT_EXPANDED_MAX_W, CHAT_EXPANDED_MIN_W, CHAT_MORPH_START_W, computeDockMorphVars, mergedRailWidthFor, mergedTotalXFor, morphProgressForWidth, paneWidthForMergedTotalX, settleTargetWidth, stepSpring } from './chatDockMorph'
 import { BotAvatar, BrandIcon, Button, ConfirmDialog, ContextMenu, Dot, EmptyState, IconButton, Overlay, Skeleton, brandOfAgent, cx, isImeEvent, isQuietCatAgent, platformIcon, type ContextMenuAnchor, type ContextMenuEntry } from '../../ui'
 import { PaneErrorBoundary } from '../../ui/PaneErrorBoundary'
 import { useTodoLaunch } from '../../lib/todoSessions'
@@ -66,6 +66,7 @@ import { canDisconnectWorkAgent, collectProjectKeepers, computeFloatingMenuPosit
 import { DevicesAgentsModal } from '../../features/devices/DevicesAgentsModal'
 import { ServerModeDock, type ServerDockModeInfo } from '../../features/devices/ServerModeDock'
 import { AcceptanceTab, selectSessionAcceptances } from '../../features/inspector/AcceptanceTab'
+import { clampInspectorWidth, defaultInspectorWidthFor, measureInspectorContainerBounds, sanitizePersistedInspectorWidth } from '../../features/inspector/inspectorWidth'
 import { decideAcceptance, errorCodeOf, useCompletedInbox, useExtractionInbox, type Acceptance } from '../../lib/api/extraction'
 import { openDocQuickPreview } from '../../features/docs/docQuickPreview'
 import {
@@ -135,6 +136,7 @@ import { prefetchSession, prefetchSessions, prehydrateCachedSessions, ensureSnap
 import { errText } from '../../features/live/errors'
 import { Inspector } from '../../features/inspector/Inspector'
 import { BotInfoTab } from '../../features/inspector/BotInfoTab'
+import { SubagentsTab } from '../../features/inspector/SubagentsTab'
 import { BotCircuitBreakerBanner } from '../../features/bots/BotCircuitBreakerBanner'
 import { BotExecutorModal } from '../../features/bots/BotExecutorModal'
 import { getBotRegistryDetail, isBotCircuitOpen, type BotRegistryRecordView } from '../../lib/api/botExecutors'
@@ -148,6 +150,7 @@ import { buildPhoneKeepersModel, findActivePhoneKeeper, type PhoneKeeperItem } f
 import { setPhoneDirectPushed } from '../../shell/phone'
 import { openFileKey, useInspector } from '../../features/inspector/useInspector'
 import { useDocActiveViewing, useReportViewedTarget } from '../../features/notifications/reminderReadStore'
+import { deleteChatScrollPosition, deleteChatScrollPositions, makeChatScrollMemoryKey, parseChatScrollTarget, stripChatScrollTargetParams, type ChatScrollTarget } from '../../features/orca-chat/chatScrollMemory'
 
 type SavedChatState = { created: Session[]; archived: string[]; activity: Record<string, string> }
 const CHAT_STATE_KEY = 'anywhereai.chat.sessions.v1'
@@ -163,6 +166,23 @@ const NO_AGENTS: Agent[] = []
 const NO_SESSIONS: Session[] = []
 const EMPTY_STRINGS: ReadonlySet<string> = new Set()
 
+function dropBotScrollMemory(
+  curHub: ReturnType<typeof getHub>,
+  bot: Pick<Agent, 'id' | 'primarySessionId'>,
+  wireId: string,
+  sessions: readonly Session[],
+  selected?: Session,
+): void {
+  if (!curHub) return
+  const sids = new Set<string>()
+  if (bot.primarySessionId) sids.add(bot.primarySessionId)
+  for (const s of sessions) {
+    if (s.agentId === bot.id || s.botId === wireId) sids.add(s.id)
+  }
+  if (selected && (selected.agentId === bot.id || selected.botId === wireId)) sids.add(selected.id)
+  deleteChatScrollPositions(stableHubKey(curHub), sids)
+}
+
 export default function Page(props: PageProps) {
   const live = useLiveMode()
   const demo = useDemoMode()
@@ -172,10 +192,24 @@ export default function Page(props: PageProps) {
   return <ChatPageInner {...props} />
 }
 
-function ChatPageInner({ param, go }: PageProps) {
+function ChatPageInner({ param, query, go }: PageProps) {
+  const routeScrollTarget = useMemo(() => parseChatScrollTarget(query), [query])
   const { agents: demoAgents, sessions: demoSessions, chat: demoChat, devices, lang, online, stopSession, toast, markResult: storeMarkResult, updateDemoAgent } = useStore()
   const t = useT()
   const activePage = useActivePage()
+  const activePageRef = useRef(activePage); activePageRef.current = activePage
+  const handleConsumeScrollTarget = useCallback((token: string) => {
+    if (!activePageRef.current || typeof window === 'undefined') return
+    queueMicrotask(() => {
+      if (!activePageRef.current) return
+      const live = parseHashRoute(window.location.hash)
+      if (live.page !== 'chat' || !live.query) return
+      const cur = parseChatScrollTarget(live.query)
+      if (!cur || cur.token !== token) return
+      const remaining = stripChatScrollTargetParams(live.query)
+      go('chat', live.param, { replace: true, ...(remaining ? { query: remaining } : {}) })
+    })
+  }, [go])
   const liveOn = useLiveMode()
   const hub = useHub()
   const liveDevices = useLiveDevices(), liveAgents = useLiveAgents(), liveSessions = useLiveSessions(), liveProjects = useLiveProjects({ status: 'all', includeStats: true })
@@ -392,7 +426,8 @@ function ChatPageInner({ param, go }: PageProps) {
   const handleSetChatCollapsed = useCallback((next: boolean) => {
     setSidebarCollapsed('chat', next)
   }, [])
-  const panes = usePaneWidths({ desktop, collapsed: chatSideCollapsed, onSetCollapsed: handleSetChatCollapsed })
+  const [chatContainerEl, setChatContainerEl] = useState<HTMLDivElement | null>(null)
+  const panes = usePaneWidths({ desktop, collapsed: chatSideCollapsed, onSetCollapsed: handleSetChatCollapsed, containerEl: chatContainerEl })
   const [creating, setCreating] = useState(false)
   const [openError, setOpenError] = useState<string | null>(null)
   const [unattachedAgent, setUnattachedAgent] = useState<Agent | null>(null)
@@ -1445,6 +1480,7 @@ function ChatPageInner({ param, go }: PageProps) {
       setArchived((cur) => cur.filter((x) => x !== id))
       setDemoUnarchived((cur) => cur.filter((x) => x !== id))
       unpinSessionIds(new Set([id]))
+      deleteChatScrollPosition(makeChatScrollMemoryKey('demo', id))
       toast(t('chat.deleted.toast'), { tone: 'ok' })
       if (wasSelected) {
         if (phone) go('chat')
@@ -2010,7 +2046,9 @@ function ChatPageInner({ param, go }: PageProps) {
       if (childIds.length > 0) {
         setDemoDeletedIds((cur) => [...new Set([...cur, ...childIds])])
         unpinSessionIds(new Set(childIds))
+        for (const cid of childIds) deleteChatScrollPosition(makeChatScrollMemoryKey('demo', cid))
       }
+      if (target.botSessionId) deleteChatScrollPosition(makeChatScrollMemoryKey('demo', target.botSessionId))
       setDeleteProjTarget(null)
       toast(t('projects.modal.deletedToast', { name: target.name }), { tone: 'ok' })
       if (
@@ -2186,6 +2224,7 @@ function ChatPageInner({ param, go }: PageProps) {
       })
       setDeleteBotTarget(null)
       removeCachedBotAgent(wireId, target.deviceId)
+      dropBotScrollMemory(getHub(), target, wireId, sessions, selected)
       setHydratedSessions((cur) => {
         let changed = false
         const next: Record<string, Session> = {}
@@ -2206,7 +2245,7 @@ function ChatPageInner({ param, go }: PageProps) {
     } catch (e) {
       toast(isApiError(e) ? errText(t, e.code, e.details, e.message) : errText(t, 'E_INTERNAL'), { tone: 'danger' })
     }
-  }, [deleteBotTarget, liveOn, liveAgents, liveSessions, selected, go, toast, t])
+  }, [deleteBotTarget, liveOn, liveAgents, liveSessions, sessions, selected, go, toast, t])
 
   const canDisconnectWorkAgentFn = useCallback((agent: Agent) => {
     if (!liveOn) return false
@@ -2334,6 +2373,8 @@ function ChatPageInner({ param, go }: PageProps) {
           retryLabel={t('common.retry')}
         >
         <Conversation key={selected.id} session={selected} agent={selAgent} allAgents={ordered} allDevices={activeDevices} sessions={sessions} projects={projects} projectBotIds={projectBotIds} base={baseMsgs} runs={runs} loading={loading} phone={phone}
+          scrollTarget={routeScrollTarget}
+          onConsumeScrollTarget={handleConsumeScrollTarget}
           initialPendingSend={draftPendingSend?.sid === selected.id ? { text: draftPendingSend.text, attachments: draftPendingSend.attachments, at: draftPendingSend.at, ...(draftPendingSend.inputId ? { inputId: draftPendingSend.inputId } : {}) } : undefined}
           pendingOpen={createdPending?.id === selected.id}
           abortSendAt={draftAbort?.sid === selected.id ? draftAbort.at : undefined}
@@ -3329,7 +3370,7 @@ function ChatPageInner({ param, go }: PageProps) {
   }
 
   return (
-    <div className={cx('page page-full chat', phone && 'chat-phone', bp === 'tablet' && 'chat-tablet')}>
+    <div ref={setChatContainerEl} className={cx('page page-full chat', phone && 'chat-phone', bp === 'tablet' && 'chat-tablet')}>
       {phone && inView && <WindowBarContent slot="navigation">
         <IconButton className="strip-action" size={18} icon={showNavigation ? ArrowLeft : Menu}
           label={t(showNavigation ? 'chat.back' : 'chat.list.label')} onClick={() => setShowNavigation((open) => !open)} />
@@ -6105,7 +6146,7 @@ function StateDot({ s }: { s: Session }) {
 const LAYOUT_KEY = 'aa.chat-layout.v1'
 const viewPref = () => parseSidebarViewPref(localStorage.getItem('aa.chat-list-view.v1'))
 const clampWidth = (value: number, min: number, max: number): number => Math.min(max, Math.max(min, value))
-const defaultInspectorWidth = (): number => (typeof window === 'undefined' ? 380 : Math.round(Math.min(400, Math.max(360, window.innerWidth * 0.3))))
+const defaultInspectorWidth = (): number => defaultInspectorWidthFor(typeof window === 'undefined' ? 1280 : window.innerWidth, { ratio: 0.3, min: 360, max: 440 })
 
 function applyDockMorphCss(paneW: number, enabled: boolean) {
   if (typeof document === 'undefined') return
@@ -6147,25 +6188,29 @@ function applyDockMorphCss(paneW: number, enabled: boolean) {
 }
 
 /** Session list + right inspector widths: 1:1 pointer-locked drag with continuous single-rail icon-dock morph & spring settle. */
-function usePaneWidths({ desktop, collapsed, onSetCollapsed }: { desktop: boolean; collapsed: boolean; onSetCollapsed: (next: boolean) => void }) {
+function usePaneWidths({ desktop, collapsed, onSetCollapsed, containerEl }: { desktop: boolean; collapsed: boolean; onSetCollapsed: (next: boolean) => void; containerEl: HTMLElement | null }) {
   const [listW, setListW] = useState<number>(() => {
     try { const v = JSON.parse(localStorage.getItem(LAYOUT_KEY) || '{}'); return typeof v.listW === 'number' ? clampWidth(v.listW, 200, 420) : 268 } catch { return 268 }
   })
   const [inspectorW, setInspectorW] = useState<number>(() => {
-    try { const v = JSON.parse(localStorage.getItem(LAYOUT_KEY) || '{}'); return typeof v.inspectorW === 'number' ? clampWidth(v.inspectorW, 300, 640) : defaultInspectorWidth() } catch { return defaultInspectorWidth() }
+    try { const v = JSON.parse(localStorage.getItem(LAYOUT_KEY) || '{}'); return sanitizePersistedInspectorWidth(v.inspectorW, defaultInspectorWidth()) } catch { return defaultInspectorWidth() }
   })
   const [isDocked, setIsDocked] = useState<boolean>(() => desktop && collapsed)
   const [isMorphing, setIsMorphing] = useState<boolean>(() => desktop && collapsed)
 
   const widths = useRef({ list: listW, inspector: inspectorW })
+  const effectiveInspectorRef = useRef<number>(inspectorW)
   const livePaneWRef = useRef<number>(desktop && collapsed ? CHAT_DOCK_W : listW)
   const draggingRef = useRef(false)
+  const inspectorDraggingRef = useRef(false)
   const desktopRef = useRef(desktop)
   const collapsedRef = useRef(collapsed)
+  const containerElRef = useRef<HTMLElement | null>(containerEl)
   const lastHandledCollapsedRef = useRef(collapsed)
   const onSetCollapsedRef = useRef(onSetCollapsed)
   desktopRef.current = desktop
   collapsedRef.current = collapsed
+  containerElRef.current = containerEl
   onSetCollapsedRef.current = onSetCollapsed
 
   const springRef = useRef<{ raf: number; target: number; vel: number; lastTs: number } | null>(null)
@@ -6177,15 +6222,40 @@ function usePaneWidths({ desktop, collapsed, onSetCollapsed }: { desktop: boolea
     }
   }, [])
 
+  const syncEffectiveInspectorW = useCallback((overridePaneW?: number, targetContainer?: HTMLElement | null) => {
+    if (inspectorDraggingRef.current) return
+    const liveW = typeof overridePaneW === 'number' ? overridePaneW : livePaneWRef.current
+    const fallbackRail = desktopRef.current ? mergedRailWidthFor(liveW) : 50
+    let bounds
+    if (typeof overridePaneW === 'number' && desktopRef.current && typeof window !== 'undefined' && window.innerWidth > 0) {
+      bounds = {
+        containerWidth: Math.max(0, window.innerWidth - fallbackRail),
+        leftPaneWidth: liveW,
+      }
+    } else {
+      bounds = measureInspectorContainerBounds({
+        containerEl: targetContainer ?? containerElRef.current,
+        containerSelector: '.page.chat',
+        leftPaneSelector: '.chat-list',
+        fallbackOuterRailW: fallbackRail,
+        fallbackLeftPaneW: liveW,
+      })
+    }
+    const effective = clampInspectorWidth(widths.current.inspector, bounds)
+    effectiveInspectorRef.current = effective
+    document.documentElement.style.setProperty('--cx-inspector-w', effective + 'px')
+  }, [])
+
   const paintLivePaneW = useCallback((w: number) => {
     livePaneWRef.current = w
     applyDockMorphCss(w, desktopRef.current)
+    syncEffectiveInspectorW(w)
     const p = desktopRef.current ? morphProgressForWidth(w) : 0
     const nextMorphing = p > 0.01
     const nextDocked = p > 0.5
     setIsMorphing((prev) => (prev === nextMorphing ? prev : nextMorphing))
     setIsDocked((prev) => (prev === nextDocked ? prev : nextDocked))
-  }, [])
+  }, [syncEffectiveInspectorW])
 
   const animatePaneTo = useCallback((targetW: number, initialVel = 0) => {
     stopSpring()
@@ -6215,8 +6285,27 @@ function usePaneWidths({ desktop, collapsed, onSetCollapsed }: { desktop: boolea
   useEffect(() => { widths.current = { list: listW, inspector: inspectorW } }, [listW, inspectorW])
 
   useEffect(() => {
-    document.documentElement.style.setProperty('--cx-inspector-w', inspectorW + 'px')
-  }, [inspectorW])
+    const sync = () => syncEffectiveInspectorW(undefined, containerEl)
+    sync()
+    window.addEventListener('resize', sync)
+    let ro: ResizeObserver | null = null
+    if (typeof ResizeObserver !== 'undefined' && containerEl) {
+      ro = new ResizeObserver(sync)
+      ro.observe(containerEl)
+      const listEl = containerEl.querySelector<HTMLElement>('.chat-list')
+      if (listEl) ro.observe(listEl)
+    }
+    return () => {
+      window.removeEventListener('resize', sync)
+      ro?.disconnect()
+    }
+  }, [inspectorW, containerEl, desktop, syncEffectiveInspectorW])
+
+  useEffect(() => () => {
+    if (draggingRef.current || inspectorDraggingRef.current) {
+      document.body.classList.remove('is-pane-resizing')
+    }
+  }, [])
 
   // Initial & breakpoint sync (reset dock CSS cleanly if leaving desktop breakpoint)
   useEffect(() => {
@@ -6355,30 +6444,49 @@ function usePaneWidths({ desktop, collapsed, onSetCollapsed }: { desktop: boolea
     if (e.button !== 0) return
     e.preventDefault()
     const handle = e.currentTarget
+    const container = handle.closest<HTMLElement>('.page.chat') ?? containerElRef.current
+    const panelEl = handle.parentElement?.querySelector<HTMLElement>('.cx-inspector:not(.orca-sidebar-expanded)')
+    const renderedW = panelEl?.getBoundingClientRect().width ?? 0
     const startX = e.clientX
-    const base = widths.current.inspector
+    const base = renderedW > 0 ? Math.round(renderedW) : effectiveInspectorRef.current
     let next = base
+    let moved = false
     let frame = 0
+    inspectorDraggingRef.current = true
     handle.setPointerCapture?.(e.pointerId)
     handle.classList.add('is-dragging')
     document.body.classList.add('is-pane-resizing')
     const apply = () => {
       frame = 0
       document.documentElement.style.setProperty('--cx-inspector-w', next + 'px')
-      widths.current.inspector = next
+      effectiveInspectorRef.current = next
     }
     const move = (ev: PointerEvent) => {
-      next = clampWidth(base + (startX - ev.clientX), 300, 640)
+      if (Math.abs(ev.clientX - startX) >= 1) moved = true
+      const liveW = livePaneWRef.current
+      const bounds = measureInspectorContainerBounds({
+        containerEl: container,
+        containerSelector: '.page.chat',
+        leftPaneSelector: '.chat-list',
+        fallbackOuterRailW: desktopRef.current ? mergedRailWidthFor(liveW) : 50,
+        fallbackLeftPaneW: liveW,
+      })
+      next = clampInspectorWidth(base + (startX - ev.clientX), bounds)
       if (frame === 0) frame = requestAnimationFrame(apply)
     }
     const end = () => {
       if (frame !== 0) { cancelAnimationFrame(frame); apply() }
+      inspectorDraggingRef.current = false
+      try { handle.releasePointerCapture?.(e.pointerId) } catch { /* ignore */ }
       handle.classList.remove('is-dragging')
       document.body.classList.remove('is-pane-resizing')
       window.removeEventListener('pointermove', move)
       window.removeEventListener('pointerup', end)
       window.removeEventListener('pointercancel', end)
-      setInspectorW(widths.current.inspector)
+      if (moved) {
+        widths.current.inspector = effectiveInspectorRef.current
+        setInspectorW(effectiveInspectorRef.current)
+      }
     }
     window.addEventListener('pointermove', move)
     window.addEventListener('pointerup', end)
@@ -6389,8 +6497,8 @@ function usePaneWidths({ desktop, collapsed, onSetCollapsed }: { desktop: boolea
 }
 
 /* ---------------- conversation ---------------- */
-function Conversation({ session, agent, allAgents, allDevices, sessions, projects, projectBotIds, base, runs, loading, phone, initialPendingSend, pendingOpen = false, abortSendAt, openInfoSeq = 0, canUnarchive = false, onUnarchive, onTitle, onNew, onNewProjectSession, onOpenProjectSettings, onEditBot, onOpenWorkSession, onOpenProjectSessions, onBackToProjectBot, onOpenDevicesModal, onCreateProject, onConfigureChiefModel, canOpenChiefQuickApi = false, readyChiefLocalAgents = [], activatingChiefKey = null, onUseLocalChief, onCwd, onRename, onSessionsChanged, onStopExternal, onResult, onForkMessage, onArchive, onResizeInspector, onStatusChange, onPhoneFilesChange, phoneOpenFilesSeq = 0, onPhoneOwnershipChange, phoneOpenOwnershipSeq = 0, phoneOpenOptionsSeq = 0, go }: {
-  session: Session; agent: Agent; allAgents: Agent[]; allDevices?: readonly Device[]; sessions: Session[]; projects: ProjectView[]; projectBotIds: ReadonlySet<string>; base: ChatMsg[]; runs: ReturnType<typeof useChatRuns>; loading: boolean; phone: boolean
+function Conversation({ session, agent, allAgents, allDevices, sessions, projects, projectBotIds, base, runs, loading, phone, scrollTarget = null, onConsumeScrollTarget, initialPendingSend, pendingOpen = false, abortSendAt, openInfoSeq = 0, canUnarchive = false, onUnarchive, onTitle, onNew, onNewProjectSession, onOpenProjectSettings, onEditBot, onOpenWorkSession, onOpenProjectSessions, onBackToProjectBot, onOpenDevicesModal, onCreateProject, onConfigureChiefModel, canOpenChiefQuickApi = false, readyChiefLocalAgents = [], activatingChiefKey = null, onUseLocalChief, onCwd, onRename, onSessionsChanged, onStopExternal, onResult, onForkMessage, onArchive, onResizeInspector, onStatusChange, onPhoneFilesChange, phoneOpenFilesSeq = 0, onPhoneOwnershipChange, phoneOpenOwnershipSeq = 0, phoneOpenOptionsSeq = 0, go }: {
+  session: Session; agent: Agent; allAgents: Agent[]; allDevices?: readonly Device[]; sessions: Session[]; projects: ProjectView[]; projectBotIds: ReadonlySet<string>; base: ChatMsg[]; runs: ReturnType<typeof useChatRuns>; loading: boolean; phone: boolean; scrollTarget?: ChatScrollTarget | null; onConsumeScrollTarget?: (token: string) => void
   onNew: () => void; onNewProjectSession: (project: ProjectView) => void; onOpenProjectSettings: (project: ProjectView) => void; onEditBot?: (tab?: BotSettingsTab) => void
   onOpenWorkSession?: (sessionId: string) => void
   onOpenProjectSessions?: (project: ProjectView) => void
@@ -7661,6 +7769,8 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
   }, [modalFileOpen, inspector.files.length])
   const [phoneFilesOpen, setPhoneFilesOpen] = useState(false)
   const [phoneFilesTab, setPhoneFilesTab] = useState<PhoneFilesDrawerTab>('files')
+  const [modalSubagentOpen, setModalSubagentOpen] = useState(false)
+  useEffect(() => { setModalSubagentOpen(false) }, [sid, hasWorkbenchSidebar])
   const lastPhoneOpenFilesSeqRef = useRef(phoneOpenFilesSeq)
   useEffect(() => {
     if (phoneOpenFilesSeq <= lastPhoneOpenFilesSeqRef.current) return
@@ -7695,6 +7805,12 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
       setPhoneFilesOpen(true)
     }
   }, [inspector.openDiff, phone])
+  const handleOpenChatSubagent = useCallback((id: string) => {
+    inspector.openSubagent(id)
+    if (phone || !hasWorkbenchSidebar) {
+      setModalSubagentOpen(true)
+    }
+  }, [inspector.openSubagent, phone, hasWorkbenchSidebar])
   useEffect(() => {
     const check = () => {
       const pendingDiff = consumePendingOpenSessionDiff(sid)
@@ -8015,11 +8131,15 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
           onOpenExecutors={() => setBotExecModalOpen(true)}
         />
       )}
+      <PageActiveProvider value={activePage && !inspector.expanded}>
       <Transcript nodes={viewNodes} turns={displayTurns} sessions={sessions} running={running} pendingSend={pendingForTranscript} pendingTurn={matchedTurn} chiefSession={isBotAgent} canResult={todos.length > 0} onResult={onResult} onForkMessage={onForkMessage} onReplyMessage={setReplyTo} go={go}
+        scrollMemoryKey={makeChatScrollMemoryKey(liveOn && hub ? stableHubKey(hub) : 'demo', sid)}
+        scrollTarget={scrollTarget}
+        onConsumeScrollTarget={onConsumeScrollTarget}
         projectEnv={projectTranscriptEnv}
         cwd={effectiveCwd}
         onOpenFile={handleOpenChatFile}
-        onOpenSubagent={inspector.openSubagent}
+        onOpenSubagent={handleOpenChatSubagent}
         onOpenDiff={handleOpenChatDiff}
         onOpenTerminal={inspector.openTerminal}
         onOpenUrl={hasBrowserSidebar ? inspector.openUrl : undefined}
@@ -8053,6 +8173,7 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
         ) : (
           <EmptyState icon={CornerDownRight} title={t('chat.empty.title2')} body={t('chat.empty.body2', { name: agent.name })} />
         )} />
+      </PageActiveProvider>
       {pending.length > 0 ? (
         <div className="chat-bottom-dock">
           {folded ? (
@@ -8198,6 +8319,26 @@ function Conversation({ session, agent, allAgents, allDevices, sessions, project
           )}
         </Overlay>
       )}
+      <Overlay
+        open={modalSubagentOpen && (phone || !hasWorkbenchSidebar)}
+        onClose={() => setModalSubagentOpen(false)}
+        title={t('insp.tab.subagents')}
+        wide
+      >
+        {modalSubagentOpen && (
+          <div className="orca-modal-preview" data-testid="chat-mobile-subagent-preview">
+            <SubagentsTab
+              store={inspector}
+              sessionId={sid}
+              cwd={effectiveCwd}
+              events={events ?? []}
+              go={go}
+              onOpenFile={(req) => { setModalSubagentOpen(false); handleOpenChatFile(req) }}
+              onOpenDiff={(path) => { setModalSubagentOpen(false); handleOpenChatDiff(path) }}
+            />
+          </div>
+        )}
+      </Overlay>
     </section>
     {inspector.wide && inspector.visible && !inspector.expanded && onResizeInspector && <div className="chat-resizer" role="separator" aria-orientation="vertical" aria-label={t('chat.resize.inspector')} onPointerDown={onResizeInspector} />}
     {inspector.drawerMode && inspector.visible && !phone && (

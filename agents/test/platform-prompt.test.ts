@@ -174,7 +174,7 @@ test('projectBotContract covers bound vs unbound docPath, routingHint, defaults,
     'device_list', 'device_call', 'fs.list', 'fs.read', 'fs.write',
     'agent_ask', 'agent_send', 'agent_stop', 'task_cancel', 'proposal_create', 'review_request', 'inbox_request', 'todo_add',
     'project_status_update', 'project_escalate', 'reminder', 'schedule', 'watcher', 'ask_user',
-    'browser_task', 'bash', 'reply_to="chief"', '全局记忆上抛铁律',
+    'delegate_only', '严禁自己下场干具体活', 'reply_to="chief"', '全局记忆上抛铁律',
     'E_AGENT_TODO_DONE', 'state=review', 'recommended_action="continue_session"', 'reuse_sessions',
   ]) {
     assert.ok(bound.includes(needle), `bound projectBotContract missing: ${needle}`)
@@ -598,8 +598,10 @@ test('v4 contracts cover task-typed deliverables, explicit review curation, huma
   assert.ok(pbotRepoMd.includes('repo_markdown') && pbotRepoMd.includes('.md'))
   assert.ok(pbotVaultOnly.includes('vault_only') && pbotVaultOnly.includes('项目代码目录只读'))
 
-  // 6) Project Bot restored general capabilities, global memory escalation, reply_to="chief", native-tool preference
-  assert.ok(pbotDefault.includes('bash') && pbotDefault.includes('browser_task') && pbotDefault.includes('web_search') && pbotDefault.includes('present'))
+  // 6) Project Bot default delegate_only boundary vs opt-in hands_on capabilities, global memory escalation, reply_to="chief"
+  assert.ok(pbotDefault.includes('delegate_only') && pbotDefault.includes('严禁自己下场干具体活') && pbotDefault.includes('present'))
+  const pbotHandsOn = mod.projectBotContract('/srv/vault', { name: 'Alpha', slug: 'alpha', docPath: 'projects/alpha', rootPath: '/repo', executionStance: 'hands_on' })
+  assert.ok(pbotHandsOn.includes('hands_on') && pbotHandsOn.includes('bash') && pbotHandsOn.includes('browser_task') && pbotHandsOn.includes('web_search') && pbotHandsOn.includes('present'))
   assert.ok(pbotDefault.includes('reminder') && pbotDefault.includes('schedule') && pbotDefault.includes('watcher'))
   assert.ok(pbotDefault.includes('reply_to="chief"'))
   assert.ok(pbotDefault.includes('全局记忆上抛铁律') && pbotDefault.includes('project_escalate') && pbotDefault.includes('memory.md'))

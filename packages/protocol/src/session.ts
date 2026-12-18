@@ -19,6 +19,8 @@ export const SessionMetaSchema = looseObject({
   deviceId: Id.nullable().optional(),
   title: z.string().max(500),
   cwd: z.string().max(4_096).optional(),
+  /** Resolved main repository root when `cwd` is a linked git worktree, so worktree sessions stay attributed to the project. */
+  gitCommonDir: z.string().max(4_096).optional(),
   /** No named project selected; runtime still uses the device default directory. */
   noProject: z.boolean().optional(),
   /** The engine's own session id, used to resume. */

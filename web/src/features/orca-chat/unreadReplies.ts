@@ -181,14 +181,15 @@ export function stepUnreadReplies(
   const newTailUser = last?.k === 'user' && last.from === 'you' && lastId !== prev.lastId
   const replies = collectCompletedAgentReplies(nodes, turns, running)
 
-  // First non-empty snapshot hydrates history without counting old replies as unread.
+  // First non-empty snapshot hydrates history without counting old replies as unread or
+  // misclassifying a historical trailing user prompt as a brand-new send (which would clobber restored scroll).
   if (!prev.initialized) {
     const seenIds = new Set<string>()
     for (const r of replies) seenIds.add(r.id)
     return {
       next: { initialized: true, firstId, lastId, seenIds },
       delta: 0,
-      newTailUser,
+      newTailUser: false,
     }
   }
 

@@ -74,6 +74,8 @@ export const ProjectSchema = looseObject({
   status: ProjectStatusSchema,
   deviceId: Id,
   rootPath: z.string().min(1).max(4_096),
+  /** Previous root paths preserved when the project moves/migrates, keeping historical sessions linked. */
+  legacyRootPaths: z.array(z.string().min(1).max(4_096)).max(32).optional(),
   docPath: z.string().max(400).nullable(),
   botAgentId: Id.nullable(),
   botDeviceId: Id.nullable(),
@@ -217,6 +219,13 @@ export const ProjectBoardSchema = looseObject({
     lastAt: EpochMs,
     pendingCount: z.number().int().min(0),
     projectPin: ProjectPinSchema,
+    taskId: Id.nullable().optional(),
+    startedBy: z.enum(['you', 'chief', 'device']).optional(),
+    permissionMode: ProjectPermissionSchema.optional(),
+    modeId: z.string().nullable().optional(),
+    turnCount: z.number().int().min(0).optional(),
+    rollingSummary: z.string().optional(),
+    filesTouched: z.array(z.string()).max(10).optional(),
   })),
   waitingApprovals: z.array(looseObject({
     sessionId: Id,

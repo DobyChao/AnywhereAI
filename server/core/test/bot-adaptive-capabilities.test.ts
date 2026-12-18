@@ -414,7 +414,7 @@ test('BotInjectionService & /api/v1/mcp adaptively filter overlapping tools for 
   await macDev.connect()
 
   try {
-    // 1. Chief on DSH built-in: keeps schedule, watcher, reminder; contract has [原生工具优先] & NO offline-fallback disclaimer
+    // 1. Chief on DSH built-in: keeps schedule, watcher, reminder; default delegate_only carries [管家调度边界与工具分工] + steward_anchor & NO offline-fallback disclaimer
     const dshBundleRes = await env.http('POST', '/api/v1/bots/chief/injection/prepare', { body: { turn: 1 } })
     assert.equal(dshBundleRes.status, 200, JSON.stringify(dshBundleRes.body))
     const dshBundle = dshBundleRes.body
@@ -423,8 +423,9 @@ test('BotInjectionService & /api/v1/mcp adaptively filter overlapping tools for 
     assert.ok(dshBundle.toolSurface.allowedTools.includes('reminder'))
     assert.equal(dshBundle.toolSurface.omittedAdaptiveTools, undefined)
     assert.equal(dshBundle.toolSurface.nativeCapabilities.nativeBrowser, true)
-    assert.ok(dshBundle.contract.text.includes('[原生工具优先]'))
-    assert.ok(dshBundle.contract.text.includes('浏览器操作'))
+    assert.ok(dshBundle.contract.text.includes('[管家调度边界与工具分工'))
+    assert.ok(dshBundle.contract.text.includes('禁止自己下场干具体活'))
+    assert.ok(dshBundle.contextDeltas.some((d: any) => d.kind === 'steward_anchor'))
     assert.ok(!/离线.*兜底|offline.*fallback/i.test(dshBundle.contract.text))
 
     // 2. Switch Chief to Claude Code CLI: keeps schedule/watcher/reminder, contract allows native tools on non-sensitive paths
@@ -448,7 +449,7 @@ test('BotInjectionService & /api/v1/mcp adaptively filter overlapping tools for 
     assert.equal(claudeBundle.toolSurface.nativeCapabilities.nativeExec, true)
     assert.equal(claudeBundle.toolSurface.nativeCapabilities.nativeWeb, true)
     assert.equal(claudeBundle.toolSurface.nativeCapabilities.nativeSchedule, false)
-    assert.ok(claudeBundle.contract.text.includes('[原生工具优先]'))
+    assert.ok(claudeBundle.contract.text.includes('[管家调度边界与工具分工'))
     assert.ok(claudeBundle.contract.text.includes('沙盒隔离边界'))
     assert.ok(!claudeBundle.contract.text.includes('已被平台禁用'), 'contract must NOT claim native shell/file tools are blanket-disabled')
 
@@ -514,11 +515,22 @@ test('BotInjectionService & /api/v1/mcp adaptively filter overlapping tools for 
     assert.equal(agyBundle.toolSurface.allowedTools.includes('review_request'), true)
     assert.equal(agyBundle.toolSurface.allowedTools.includes('device_call'), true)
     assert.equal(agyBundle.toolSurface.omittedAdaptiveTools, undefined)
-    assert.ok(agyBundle.contract.text.includes('[原生工具优先]'))
+    assert.ok(agyBundle.contract.text.includes('[管家调度边界与工具分工'))
+    assert.ok(!agyBundle.contract.text.includes('[原生工具优先]'), 'delegate_only Antigravity Chief must NOT receive [原生工具优先]')
     assert.ok(agyBundle.contract.text.includes('持久化定时/监控/提醒'))
     assert.ok(agyBundle.contract.text.includes('reminder / schedule / watcher'))
     assert.ok(agyBundle.contract.text.includes('严禁用执行器进程内自带的临时 schedule/cron 工具替代'))
     assert.ok(!/离线.*兜底|offline.*fallback/i.test(agyBundle.contract.text))
+
+    // 3b. Opting Chief into hands_on restores [原生工具优先] while keeping durable platform timers
+    const handsOnPatch = await env.http('PATCH', '/api/v1/bots/chief', { body: { executionStance: 'hands_on' } })
+    assert.equal(handsOnPatch.status, 200, JSON.stringify(handsOnPatch.body))
+    const agyHandsOnRes = await env.http('POST', '/api/v1/bots/chief/injection/prepare', { body: { turn: 5 } })
+    assert.equal(agyHandsOnRes.status, 200, JSON.stringify(agyHandsOnRes.body))
+    assert.ok(agyHandsOnRes.body.contract.text.includes('[原生工具优先]'))
+    assert.ok(agyHandsOnRes.body.contract.text.includes('持久化定时/监控/提醒'))
+    const backToDelegate = await env.http('PATCH', '/api/v1/bots/chief', { body: { executionStance: 'delegate_only' } })
+    assert.equal(backToDelegate.status, 200, JSON.stringify(backToDelegate.body))
 
     // Verify live /api/v1/mcp `tools/list` for Antigravity Chief matches `toolSurface.allowedTools` 1:1 (zero drift on ack!)
     const agyToken = await env.hub.ensureExecutorBotToken('chief', macPair.deviceId, 'antigravity')

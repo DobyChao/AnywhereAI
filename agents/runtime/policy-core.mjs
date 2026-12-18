@@ -662,12 +662,19 @@ export function isUserMcpToolName(name) {
 export function isChiefToolAllowed(name, opts = {}) {
   if (typeof name !== 'string' || name === '') return false
   if (isAdaptivelyExcludedMcpTool(name, opts)) return false
-  if (CHIEF_NATIVE_TOOLS.has(name)) return true
+  const isDelegateOnly = opts.executionStance === 'delegate_only'
+  if (isDelegateOnly) {
+    if (NATIVE_FILE_TOOLS.has(name) || name === 'present') return true
+  } else {
+    if (CHIEF_NATIVE_TOOLS.has(name)) return true
+  }
   if (DS_BOT_COLLAB_TOOLS.has(name)) return true
-  const browserCfg = opts.browserPlugin !== undefined
-    ? resolveBrowserPluginConfig({ AA_BROWSER_PLUGIN: opts.browserPlugin === null ? 'off' : String(opts.browserPlugin) })
-    : resolveBrowserPluginConfig()
-  if (browserCfg.allowedTools.has(name)) return true
+  if (!isDelegateOnly) {
+    const browserCfg = opts.browserPlugin !== undefined
+      ? resolveBrowserPluginConfig({ AA_BROWSER_PLUGIN: opts.browserPlugin === null ? 'off' : String(opts.browserPlugin) })
+      : resolveBrowserPluginConfig()
+    if (browserCfg.allowedTools.has(name)) return true
+  }
   if (CHIEF_MCP_TOOLS.has(name)) return true
   if (isUserMcpToolName(name)) {
     return typeof opts.isUserMcpTool === 'function' ? Boolean(opts.isUserMcpTool(name)) : true
@@ -1013,7 +1020,7 @@ export function syncContractSection(agent, contractText, label = 'anywhere: plat
 
 const chiefStates = new WeakMap()
 
-export function enforceChiefPolicy({ agent, rootTools, vault = null, contractText, isUserMcpTool, browserPlugin, nativeCapabilities, excludedMcpTools, omittedAdaptiveTools, isBuiltinWorkerTarget, isManagedProjectBotTarget, resolveProjectWritePolicy, now = Date.now } = {}) {
+export function enforceChiefPolicy({ agent, rootTools, vault = null, contractText, isUserMcpTool, browserPlugin, executionStance, nativeCapabilities, excludedMcpTools, omittedAdaptiveTools, isBuiltinWorkerTarget, isManagedProjectBotTarget, resolveProjectWritePolicy, now = Date.now } = {}) {
   if (!agent || !agent.ctx) {
     return { alreadyApplied: false, updated: false, allowedGlobal: [], deniedGlobal: [], guarded: false, promptOverridden: false, promptFiltered: false }
   }
@@ -1022,6 +1029,7 @@ export function enforceChiefPolicy({ agent, rootTools, vault = null, contractTex
   if (existing) {
     const nextUserMcp = typeof isUserMcpTool === 'function' ? isUserMcpTool : existing.isUserMcpTool
     const nextBrowser = browserPlugin !== undefined ? browserPlugin : existing.browserPlugin
+    const nextExecutionStance = executionStance !== undefined ? executionStance : existing.executionStance
     const nextNativeCaps = nativeCapabilities !== undefined ? nativeCapabilities : existing.nativeCapabilities
     const nextExcludedMcp = excludedMcpTools !== undefined ? excludedMcpTools : existing.excludedMcpTools
     const nextOmittedAdaptive = omittedAdaptiveTools !== undefined ? omittedAdaptiveTools : existing.omittedAdaptiveTools
@@ -1031,12 +1039,14 @@ export function enforceChiefPolicy({ agent, rootTools, vault = null, contractTex
     const mcpChanged =
       nextUserMcp !== existing.isUserMcpTool ||
       nextBrowser !== existing.browserPlugin ||
+      nextExecutionStance !== existing.executionStance ||
       nextNativeCaps !== existing.nativeCapabilities ||
       nextExcludedMcp !== existing.excludedMcpTools ||
       nextOmittedAdaptive !== existing.omittedAdaptiveTools
     if (normalizedVault) existing.vault = normalizedVault
     existing.isUserMcpTool = nextUserMcp
     existing.browserPlugin = nextBrowser
+    existing.executionStance = nextExecutionStance
     existing.nativeCapabilities = nextNativeCaps
     existing.excludedMcpTools = nextExcludedMcp
     existing.omittedAdaptiveTools = nextOmittedAdaptive
@@ -1054,6 +1064,7 @@ export function enforceChiefPolicy({ agent, rootTools, vault = null, contractTex
     vault: normalizedVault,
     isUserMcpTool: typeof isUserMcpTool === 'function' ? isUserMcpTool : undefined,
     browserPlugin,
+    executionStance,
     nativeCapabilities,
     excludedMcpTools,
     omittedAdaptiveTools,
@@ -1069,6 +1080,7 @@ export function enforceChiefPolicy({ agent, rootTools, vault = null, contractTex
   state.checkToolAllowed = (name) => isChiefToolAllowed(name, {
     isUserMcpTool: state.isUserMcpTool,
     browserPlugin: state.browserPlugin,
+    executionStance: state.executionStance,
     nativeCapabilities: state.nativeCapabilities,
     excludedMcpTools: state.excludedMcpTools,
     omittedAdaptiveTools: state.omittedAdaptiveTools,
@@ -1105,8 +1117,14 @@ export function enforceChiefPolicy({ agent, rootTools, vault = null, contractTex
           const resolved = resolveCandidatePath(t, baseDir)
           const hostCheck = checkSensitiveHostPath(resolved, { mode, vaultRoot: state.vault })
           if (!hostCheck.ok) return { kind: 'deny', reason: hostCheck.reason }
+          const relPosix = state.vault ? vaultRelativePosix(resolved, state.vault) : null
+          if (state.executionStance === 'delegate_only' && state.vault && relPosix === null) {
+            return {
+              kind: 'deny',
+              reason: `总管当前处于「仅调度不下场（delegate_only）」模式，禁止直接读取或修改非 Vault 代码目录（${t}）；请通过 project_dispatch / agent_send 派发给对应执行会话处理。`,
+            }
+          }
           if (mode === 'write') {
-            const relPosix = state.vault ? vaultRelativePosix(resolved, state.vault) : null
             if (relPosix !== null) {
               const scope = validateBotVaultWriteScope({ relPosix, role: 'chief' })
               if (!scope.ok) return { kind: 'deny', reason: scope.reason }
@@ -1287,8 +1305,14 @@ export function enforceSubordinateBotPolicy({
           const resolved = resolveCandidatePath(t, baseDir)
           const hostCheck = checkSensitiveHostPath(resolved, { mode, vaultRoot: state.vault })
           if (!hostCheck.ok) return { kind: 'deny', reason: hostCheck.reason }
+          const relPosix = state.vault ? vaultRelativePosix(resolved, state.vault) : null
+          if (state.executionStance === 'delegate_only' && state.vault && relPosix === null) {
+            return {
+              kind: 'deny',
+              reason: `总管当前处于「仅调度不下场（delegate_only）」模式，禁止直接读取或修改非 Vault 代码目录（${t}）；请通过 project_dispatch / agent_send 派发给对应执行会话处理。`,
+            }
+          }
           if (mode === 'write') {
-            const relPosix = state.vault ? vaultRelativePosix(resolved, state.vault) : null
             if (relPosix !== null) {
               const scope = validateBotVaultWriteScope({
                 relPosix,

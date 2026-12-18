@@ -112,6 +112,9 @@ function hydrateSessionWorkspace(
       : null,
     legacyBrowserTabs: legacyBrowser,
   })
+  if (store.tab === 'subagents' && store.subagentReq && allowedTabs.includes('subagents')) {
+    return openSingletonWorkspaceTab(base, sessionId, 'subagents').state
+  }
   if (store.tab === 'acceptance' && store.acceptanceReq && allowedTabs.includes('acceptance')) {
     return openSingletonWorkspaceTab(base, sessionId, 'acceptance').state
   }
@@ -651,13 +654,38 @@ export const Inspector = memo(function Inspector({
   const activeInspectorTab: InspectorTab = inspectorTabOf(activeWsTab)
 
   // Sync descriptive `store.tab` when user switches tabs so panelSessionStore restores the right category.
+  // Never overwrite `store.tab` while an unconsumed deep-link request (openSubagent / openFile / etc.) is pending.
   useEffect(() => {
     if (!store.visible) return
+    const hasPendingDeepLink =
+      (store.fileReq !== null && store.fileReq.id > lastFileReqRef.current)
+      || (store.diffReq !== null && store.diffReq.id > lastDiffReqRef.current)
+      || (store.pendingDir !== null && store.pendingDir.id > lastDirReqRef.current)
+      || (store.pendingUrl !== null && store.pendingUrl.id > lastUrlReqRef.current)
+      || store.terminalReq > lastTermReqRef.current
+      || (store.subagentReq !== null && store.subagentReq.id > lastSubReqRef.current)
+      || (store.acceptanceReq !== null && store.acceptanceReq.id > lastAccReqRef.current)
+      || (store.infoReq ?? 0) > lastInfoReqRef.current
+    if (hasPendingDeepLink) return
     const mapped = inspectorTabOf(activeWsTab)
     if (hasTab(mapped) && store.tab !== mapped) {
       store.setTab(mapped)
     }
-  }, [activeWsTab, store.visible, store.tab, store.setTab, hasTab])
+  }, [
+    activeWsTab,
+    store.visible,
+    store.tab,
+    store.setTab,
+    store.fileReq,
+    store.diffReq,
+    store.pendingDir,
+    store.pendingUrl,
+    store.terminalReq,
+    store.subagentReq,
+    store.acceptanceReq,
+    store.infoReq,
+    hasTab,
+  ])
 
   // Keep active tab pill scrolled into view when opening or switching tabs.
   useEffect(() => {
@@ -733,9 +761,13 @@ export const Inspector = memo(function Inspector({
     if (!req || req.id <= lastSubReqRef.current) return
     lastSubReqRef.current = req.id
     if (!allowSubagents) return
-    setLimitNotice(null)
-    setWsState((prev) => openSingletonWorkspaceTab(prev, sessionId, 'subagents').state)
-  }, [store.subagentReq, allowSubagents, sessionId])
+    setWsState((prev) => {
+      const res = openSingletonWorkspaceTab(prev, sessionId, 'subagents')
+      if (res.limitReached) setLimitNotice(t('wb.ws.tabLimit', { n: MAX_WORKSPACE_TABS }))
+      else setLimitNotice(null)
+      return res.state
+    })
+  }, [store.subagentReq, allowSubagents, sessionId, t])
 
   // Consume deep-link: openAcceptance from chat pills, header badges, or context bar.
   useEffect(() => {

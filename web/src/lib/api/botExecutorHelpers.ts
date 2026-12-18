@@ -8,6 +8,20 @@ export type BotExecutionMode = 'server' | 'local'
 export type BotExecutorKind = 'dsh-builtin' | 'local-cli' | 'acp' | 'external-mcp'
 export type BotExecutorEngine = 'dsh' | 'claude' | 'codex' | 'antigravity' | 'external' | 'other'
 export type BotPermissionMode = 'read' | 'write' | 'full'
+export type BotExecutionStance = 'delegate_only' | 'hands_on' | 'readonly_mcp' | 'vault_mcp_only'
+export type InteractiveBotStance = 'delegate_only' | 'hands_on'
+
+export function defaultInteractiveBotStance(kind: 'chief' | 'project' | 'custom' | string | undefined): InteractiveBotStance {
+  return kind === 'custom' ? 'hands_on' : 'delegate_only'
+}
+
+export function normalizeInteractiveBotStance(
+  raw: unknown,
+  fallback: InteractiveBotStance = 'delegate_only',
+): InteractiveBotStance {
+  if (raw === 'delegate_only' || raw === 'hands_on') return raw
+  return fallback
+}
 export type CapabilityStatus = 'full' | 'degraded' | 'rejected'
 export type CapabilityItemStatus = 'supported' | 'prompt_compensated' | 'degraded' | 'unsupported'
 export type CapabilityItemLevel = 'native' | 'prompt_compensated' | 'degraded' | 'unsupported'
@@ -170,6 +184,7 @@ export interface BotRegistryRecordView {
   inheritedFromChief?: boolean
   permissionMode?: BotPermissionMode
   permissionModeId?: string | null
+  executionStance?: BotExecutionStance
   reportsTo?: string | null
   projectId?: string | null
   executionMode: BotExecutionMode
@@ -200,6 +215,7 @@ export interface BotUpdatePatch {
   followChiefConfig?: boolean
   permissionMode?: BotPermissionMode
   permissionModeId?: string | null
+  executionStance?: BotExecutionStance
   reportsTo?: string | null
   status?: 'active' | 'disabled'
 }

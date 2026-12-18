@@ -71,6 +71,7 @@ export interface Agent {
   botStatus?: 'active' | 'disabled' | 'deleted'
   permissionMode?: 'read' | 'write' | 'full'
   permissionModeId?: string
+  executionStance?: 'delegate_only' | 'hands_on' | 'readonly_mcp' | 'vault_mcp_only'
   instructions?: string
   color?: string
   executionMode?: 'server' | 'local'

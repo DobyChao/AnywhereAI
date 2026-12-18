@@ -140,7 +140,8 @@ export function BrowserTab({
       const modal = [...document.querySelectorAll<HTMLElement>('[role="dialog"]')].some(el => {
         const s = getComputedStyle(el); return s.display !== 'none' && s.visibility !== 'hidden' && el.getBoundingClientRect().height > 0
       })
-      const visible = active && pageActive && !!state.url && !error && !document.hidden && !modal
+      const paneResizing = document.body.classList.contains('is-pane-resizing')
+      const visible = active && pageActive && !!state.url && !error && !document.hidden && !modal && !paneResizing
         && style.display !== 'none' && style.visibility !== 'hidden' && rect.width > 0 && rect.height > 0
       void bridge.layout({ id, visible, bounds: { x: rect.x, y: rect.y, width: rect.width, height: rect.height } }).catch(() => undefined)
     }

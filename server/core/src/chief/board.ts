@@ -8,6 +8,7 @@ import { createHash } from 'node:crypto'
 import { BUILTIN_MONITOR_AGENT_ID, BUILTIN_REPORTER_AGENT_ID, LIMITS, isBuiltinWorkerBotName } from '@anywhereai/protocol'
 import type { Db } from '../db/pool.ts'
 import { truncateText } from '../digest/summarize.ts'
+import { effectiveSessionIdentitySql, sessionNotChiefSql } from '../bots/session-identity.ts'
 
 /** L0 hot-pulse board cap: max unfolded hot/warm sessions injected per turn into Chief. */
 export const SUPER_AGENT_BOARD_MAX_SESSIONS = 8
@@ -77,7 +78,8 @@ export async function buildChiefBoard(db: Db, o: BoardOpts = {}): Promise<Board>
        FROM sessions s LEFT JOIN session_digest_head h ON h.session_id = s.id
        LEFT JOIN LATERAL (SELECT query_summary, reply_summary, outcome FROM session_digest_entry WHERE session_id = s.id ORDER BY turn DESC LIMIT 1) e ON true
       WHERE s.kind = 'normal' AND s.worker = false AND s.state <> 'archived'
-        AND NOT (s.agent_id = ANY($1::text[]))
+        AND NOT (${effectiveSessionIdentitySql('s')} = ANY($1::text[]))
+        AND ${sessionNotChiefSql('s')}
       ORDER BY s.last_at DESC, s.id LIMIT 300`,
     [[...builtinWorkerAgentIds]],
   )).rows
@@ -217,7 +219,10 @@ export async function buildChiefBoard(db: Db, o: BoardOpts = {}): Promise<Board>
       } else {
         for (const ch of children.slice(0, 3)) {
           const chTitle = ch.privacy === 'normal' ? (ch.title ? ` "${truncateText(ch.title, 24)}"` : '') : ` [${ch.privacy}]`
-          managedLines.push(`  - ${ch.id} · ${ch.agent_id} · ${ch.state}${chTitle}`)
+          const chCwd = ch.cwd ? ` · ${shortPath(ch.cwd)}` : ''
+          const chSumRaw = ch.privacy === 'normal' ? (ch.brief_summary?.trim() || ch.reply_summary?.trim() || '') : ''
+          const chSum = chSumRaw && ch.state !== 'running' ? ` · ${truncateText(chSumRaw, 48)}` : ''
+          managedLines.push(`  - ${ch.id} · ${ch.agent_id} · ${ch.state}${chTitle}${chCwd}${chSum}`)
         }
         if (children.length > 3) {
           managedLines.push(`  - +${String(children.length - 3)} more child sessions`)
@@ -324,7 +329,7 @@ export async function buildMonitorSessionContext(db: Db, opts: MonitorSessionCon
        LEFT JOIN session_digest_head h ON h.session_id = s.id
        LEFT JOIN LATERAL (SELECT query_summary, reply_summary FROM session_digest_entry WHERE session_id = s.id ORDER BY turn DESC LIMIT 1) e ON true
       WHERE s.kind = 'normal' AND s.worker = false AND s.state <> 'archived'
-        AND NOT (s.agent_id = ANY($1::text[]))
+        AND NOT (${effectiveSessionIdentitySql('s')} = ANY($1::text[]))
       ORDER BY s.last_at DESC, s.id
       LIMIT 150`,
     [[...excludedAgents]],

@@ -10,6 +10,8 @@
 import type { Db } from '../db/pool.ts'
 import { truncateText } from '../digest/summarize.ts'
 import { SUPER_AGENT_BRIEF_MAX_CHARS } from '../chief/board.ts'
+import { effectiveSessionIdentitySql, sessionNotChiefSql } from '../bots/session-identity.ts'
+import { normalizeProjectPath } from './paths.ts'
 
 export type MatchSource = 'files_touched' | 'files_read_hot' | 'turns' | 'summary' | 'title' | 'explicit'
 export type ReuseRecommendation = 'continue_session' | 'reuse_context_in_new'
@@ -18,6 +20,7 @@ export interface RelatedProjectSession {
   id: string
   agentId: string
   deviceId: string | null
+  projectId: string | null
   title: string
   cwd: string | null
   state: string
@@ -43,10 +46,17 @@ export interface RelatedProjectSession {
 }
 
 export interface SearchRelatedSessionsOptions {
-  projectId: string
+  /** Scope to one project; when omitted, searches across non-bot execution sessions (optionally narrowed by `cwd`/`deviceId`). */
+  projectId?: string | undefined
+  deviceId?: string | undefined
+  cwd?: string | undefined
+  state?: 'running' | 'waiting_user' | 'idle' | 'queued' | 'archived' | undefined
+  taskId?: string | undefined
+  since?: number | undefined
   query?: string | undefined
+  title?: string | undefined
   keywords?: readonly string[] | undefined
-  /** Explicitly requested session IDs whose exploration summaries should be hydrated (always scoped to `projectId`). */
+  /** Explicitly requested session IDs whose exploration summaries should be hydrated (scoped to `projectId` when provided). */
   sessionIds?: readonly string[] | undefined
   agent?: string | undefined
   preferredAgent?: string | undefined
@@ -74,96 +84,147 @@ const STOPWORDS = new Set([
 
 const CJK_RUN_RE = /[\u2e80-\u9fff\uf900-\ufaff\u3400-\u4dbf]+/g
 const ASCII_TOKEN_RE = /[a-zA-Z0-9][a-zA-Z0-9._/-]{1,63}/g
-const CJK_CONNECTOR_SPLIT_RE = /[的了在和与及把将被对给向从到用按以并或且但而再也都要会能可请先再然后]+/g
+/**
+ * Pure Chinese grammatical particles only — NEVER includes characters that appear inside common
+ * technical nouns such as `用`(用户/复用/调用), `会`(会话), `能`(性能/功能), `对`(对齐),
+ * `并`(并发/合并), `按`(按钮), `先`(优先), `可`(可用), `向`(方向), `到`(到达).
+ */
+const CJK_CONNECTOR_SPLIT_RE = /[的了在和与及把将被给从以或且但而也都要请然后]+/g
+
+const zhWordSegmenter: Intl.Segmenter | null = (() => {
+  try {
+    return new Intl.Segmenter('zh', { granularity: 'word' })
+  } catch {
+    return null
+  }
+})()
+
+function stripDevicePrefixLocal(raw: string | null | undefined): string | undefined {
+  if (!raw) return undefined
+  const trimmed = raw.trim()
+  if (!trimmed) return undefined
+  const idx = trimmed.indexOf(':')
+  return idx > 0 ? (trimmed.slice(idx + 1).trim() || trimmed) : trimmed
+}
 
 /**
  * Extract normalized search keywords (code symbols, file basenames/stems, path segments, and CJK domain terms)
- * from a free-text query or explicit keyword list.
+ * from a free-text query, optional title, or explicit keyword list.
+ *
+ * Uses tiered priority buckets so filenames/code symbols mentioned late in a long prompt are NEVER
+ * truncated by boilerplate at the beginning, and uses `Intl.Segmenter('zh')` + overlapping stride-1
+ * 2-grams for high-recall Chinese and CJK/ASCII mixed search.
  */
-export function extractSearchKeywords(input: { query?: string | undefined; keywords?: readonly string[] | undefined }): string[] {
-  const rawParts: string[] = []
-  if (Array.isArray(input.keywords)) {
-    for (const k of input.keywords) {
-      if (typeof k === 'string' && k.trim() !== '') rawParts.push(k.trim())
-    }
-  }
-  if (typeof input.query === 'string' && input.query.trim() !== '') {
-    rawParts.push(input.query.trim())
-  }
+export function extractSearchKeywords(input: {
+  query?: string | undefined
+  title?: string | undefined
+  keywords?: readonly string[] | undefined
+}): string[] {
+  const tier1: string[] = [] // explicit keywords + file paths / stems / code identifiers
+  const tier2: string[] = [] // title words + segmented CJK domain words
+  const tier3: string[] = [] // overlapping 2-gram anchors & broader fallback terms
   const seen = new Set<string>()
-  const out: string[] = []
-  const push = (tok: string): void => {
+
+  const pushTo = (bucket: string[], tok: string): void => {
     const clean = tok.trim().toLowerCase()
     if (clean.length < 2 || clean.length > 64) return
     if (STOPWORDS.has(clean)) return
     if (/^\d+$/.test(clean)) return
     if (!seen.has(clean)) {
       seen.add(clean)
-      out.push(clean)
+      bucket.push(clean)
     }
   }
 
-  for (const part of rawParts) {
-    // 1) Split on explicit delimiters first (preserves caller-provided short keywords)
-    for (const piece of part.split(/[\s,，、；;|()（）【】[\]<>「」"'`：:]+/)) {
+  const processCjkRun = (run: string, primaryBucket: string[]): void => {
+    const chunks = run.split(CJK_CONNECTOR_SPLIT_RE).filter((c) => c.length >= 2)
+    for (const ch of chunks) {
+      if (ch.length <= 4) {
+        pushTo(primaryBucket, ch)
+      }
+      if (zhWordSegmenter) {
+        for (const seg of zhWordSegmenter.segment(ch)) {
+          if (!seg.isWordLike) continue
+          const w = seg.segment.trim()
+          if (w.length >= 2) {
+            pushTo(primaryBucket, w)
+            if (w.length >= 4) {
+              for (let i = 0; i <= w.length - 2 && tier3.length < 40; i++) {
+                pushTo(tier3, w.slice(i, i + 2))
+              }
+            }
+          }
+        }
+      }
+      if (ch.length >= 4) {
+        for (let i = 0; i <= ch.length - 2 && tier3.length < 40; i++) {
+          pushTo(tier3, ch.slice(i, i + 2))
+        }
+      } else if (ch.length === 3) {
+        pushTo(tier3, ch.slice(0, 2))
+        pushTo(tier3, ch.slice(1, 3))
+      }
+    }
+  }
+
+  const processText = (text: string, asciiBucket: string[], cjkBucket: string[]): void => {
+    for (const piece of text.split(/[\s,，、；;|()（）【】[\]<>「」"'`：:]+/)) {
       const p = piece.trim()
       if (!p) continue
-      // ASCII paths / filenames / identifiers
       for (const m of p.matchAll(ASCII_TOKEN_RE)) {
         const raw = m[0]
         if (raw.includes('/')) {
           const segs = raw.split('/').filter(Boolean)
           const last = segs[segs.length - 1]
           if (last) {
-            push(last)
+            pushTo(asciiBucket, last)
             const stem = last.replace(/\.[a-z0-9]{1,5}$/i, '')
-            if (stem && stem !== last) push(stem)
+            if (stem && stem !== last) pushTo(asciiBucket, stem)
           }
           for (const seg of segs.slice(-3)) {
-            if (seg.length >= 3) push(seg)
+            if (seg.length >= 3) pushTo(asciiBucket, seg)
           }
         } else {
-          push(raw)
+          pushTo(asciiBucket, raw)
           if (raw.includes('.')) {
             const stem = raw.replace(/\.[a-z0-9]{1,5}$/i, '')
-            if (stem && stem !== raw) push(stem)
+            if (stem && stem !== raw) pushTo(asciiBucket, stem)
           }
           if (raw.includes('_') || raw.includes('-')) {
             for (const sub of raw.split(/[_-]+/)) {
-              if (sub.length >= 3) push(sub)
+              if (sub.length >= 3) pushTo(asciiBucket, sub)
             }
           }
         }
       }
-      // CJK runs -> split on common connectors into meaningful domain phrases + 2-char anchors for long phrases
       for (const m of p.matchAll(CJK_RUN_RE)) {
-        const run = m[0]
-        if (run.length <= 6) {
-          push(run)
-        }
-        const chunks = run.split(CJK_CONNECTOR_SPLIT_RE).filter((c) => c.length >= 2)
-        for (const ch of chunks) {
-          if (ch.length <= 6) {
-            push(ch)
-          } else {
-            // Long unsegmented Chinese clause: emit sliding 2-char domain windows (bounded)
-            for (let i = 0; i <= ch.length - 2 && out.length < 36; i += 2) {
-              push(ch.slice(i, i + 2))
-            }
-            if (ch.length >= 3) push(ch.slice(-2))
-          }
-        }
+        processCjkRun(m[0], cjkBucket)
       }
     }
   }
 
-  return out.slice(0, 24)
+  if (Array.isArray(input.keywords)) {
+    for (const k of input.keywords) {
+      if (typeof k === 'string' && k.trim() !== '') {
+        processText(k.trim(), tier1, tier1)
+      }
+    }
+  }
+  if (typeof input.title === 'string' && input.title.trim() !== '') {
+    processText(input.title.trim(), tier1, tier2)
+  }
+  if (typeof input.query === 'string' && input.query.trim() !== '') {
+    processText(input.query.trim(), tier1, tier2)
+  }
+
+  return [...tier1, ...tier2, ...tier3].slice(0, 28)
 }
 
 interface SessionCandidateRow {
   id: string
   agent_id: string
   device_id: string | null
+  project_id: string | null
   title: string
   cwd: string | null
   state: string
@@ -210,27 +271,48 @@ function fileMatchesKeyword(pathLower: string, kw: string): boolean {
 export async function searchProjectRelatedSessions(
   db: Db,
   opts: SearchRelatedSessionsOptions,
-): Promise<{ keywords: string[]; sessions: RelatedProjectSession[] }> {
+): Promise<{ keywords: string[]; sessions: RelatedProjectSession[]; totalMatched: number }> {
   const explicitIds = [...new Set((opts.sessionIds ?? []).map((x) => x.trim()).filter(Boolean))]
-  const keywords = extractSearchKeywords({ query: opts.query, keywords: opts.keywords })
-  const limit = Math.min(Math.max(1, opts.limit ?? 5), 20)
+  const keywords = extractSearchKeywords({ query: opts.query, title: opts.title, keywords: opts.keywords })
+  const limit = Math.min(Math.max(1, opts.limit ?? 5), 30)
+  const normPreferredAgent = stripDevicePrefixLocal(opts.preferredAgent)
+  const normFilterAgent = stripDevicePrefixLocal(opts.agent)
 
   if (explicitIds.length === 0 && keywords.length === 0) {
-    return { keywords: [], sessions: [] }
+    return { keywords: [], sessions: [], totalMatched: 0 }
   }
 
-  const w = [`s.project_id = $1`, `s.kind = 'normal'`, `s.worker = false`, `s.privacy = 'normal'`]
-  const args: unknown[] = [opts.projectId]
+  const w = [`s.kind = 'normal'`, `s.worker = false`, `s.privacy = 'normal'`, `s.bot_id IS NULL`, sessionNotChiefSql('s')]
+  const args: unknown[] = []
+  if (opts.projectId) {
+    args.push(opts.projectId)
+    w.push(`s.project_id = $${String(args.length)}`)
+  }
+  if (opts.deviceId) {
+    args.push(opts.deviceId)
+    w.push(`s.device_id = $${String(args.length)}`)
+  }
+  if (opts.taskId) {
+    args.push(opts.taskId)
+    w.push(`s.task_id = $${String(args.length)}`)
+  }
+  if (opts.since !== undefined) {
+    args.push(opts.since)
+    w.push(`COALESCE(h.last_turn_at, s.last_at) >= $${String(args.length)}`)
+  }
   if (explicitIds.length > 0) {
     args.push(explicitIds)
     w.push(`s.id = ANY($${String(args.length)}::text[])`)
   } else {
-    if (opts.active === true) w.push(`s.state IN ('running','waiting_user','queued')`)
+    if (opts.state) {
+      args.push(opts.state)
+      w.push(`s.state = $${String(args.length)}`)
+    } else if (opts.active === true) w.push(`s.state IN ('running','waiting_user','queued')`)
     else if (opts.active === false) w.push(`s.state = 'idle'`)
     else if (opts.includeArchived !== true) w.push(`s.state <> 'archived'`)
   }
-  if (opts.agent) {
-    args.push(opts.agent)
+  if (normFilterAgent) {
+    args.push(normFilterAgent)
     w.push(`s.agent_id = $${String(args.length)}`)
   }
   if (opts.excludeStartedByYou === true) {
@@ -242,13 +324,13 @@ export async function searchProjectRelatedSessions(
   }
   if (opts.excludeAgents && opts.excludeAgents.length > 0) {
     args.push([...opts.excludeAgents])
-    w.push(`NOT (s.agent_id = ANY($${String(args.length)}::text[]))`)
+    w.push(`NOT (${effectiveSessionIdentitySql('s')} = ANY($${String(args.length)}::text[]))`)
   }
 
-  const scanCap = explicitIds.length > 0 ? Math.max(explicitIds.length, 20) : 60
+  const scanCap = explicitIds.length > 0 ? Math.max(explicitIds.length, 20) : 120
   args.push(scanCap)
-  const candRows = (await db.query<SessionCandidateRow>(
-    `SELECT s.id, s.agent_id, s.device_id, s.title, s.cwd, s.state, s.writes, s.queued_count, s.task_id, s.privacy, s.started_by, s.turn_count, s.last_at,
+  let candRows = (await db.query<SessionCandidateRow>(
+    `SELECT s.id, s.agent_id, s.device_id, s.project_id, s.title, s.cwd, s.state, s.writes, s.queued_count, s.task_id, s.privacy, s.started_by, s.turn_count, s.last_at,
             h.digest_state, h.last_turn_at, h.brief_summary, h.rolling_summary
        FROM sessions s LEFT JOIN session_digest_head h ON h.session_id = s.id
       WHERE ${w.join(' AND ')}
@@ -257,7 +339,16 @@ export async function searchProjectRelatedSessions(
     args,
   )).rows
 
-  if (candRows.length === 0) return { keywords, sessions: [] }
+  if (opts.cwd && opts.cwd.trim() !== '') {
+    const targetNormCwd = normalizeProjectPath(opts.cwd)
+    candRows = candRows.filter((r) => {
+      if (!r.cwd) return false
+      const candNorm = normalizeProjectPath(r.cwd)
+      return candNorm === targetNormCwd || candNorm.startsWith(`${targetNormCwd}/`) || targetNormCwd.startsWith(`${candNorm}/`)
+    })
+  }
+
+  if (candRows.length === 0) return { keywords, sessions: [], totalMatched: 0 }
 
   const candIds = candRows.map((r) => r.id)
   const entryRows = (await db.query<EntrySnippetRow>(
@@ -268,7 +359,7 @@ export async function searchProjectRelatedSessions(
            FROM session_digest_entry
           WHERE session_id = ANY($1::text[])
        ) ranked
-      WHERE rn <= 12
+      WHERE rn <= 24
       ORDER BY session_id, turn DESC`,
     [candIds],
   )).rows
@@ -387,7 +478,7 @@ export async function searchProjectRelatedSessions(
     // Small preference for live (non-archived) sessions and sessions on the preferred agent
     const isLive = r.state !== 'archived'
     if (isLive) score += 1
-    if (opts.preferredAgent && r.agent_id === opts.preferredAgent && isLive) score += 1.5
+    if (normPreferredAgent && r.agent_id === normPreferredAgent && isLive) score += 1.5
 
     // Prioritize matched files first, then remaining touched/hot-read files
     const orderedFiles = [
@@ -441,8 +532,8 @@ export async function searchProjectRelatedSessions(
     const explorationSummary = `会话「${r.title || r.id}」(${r.id}, ${r.state}, ${r.agent_id})｜${fileSummaryPart}｜${conclusionPart}`
 
     // Recommend continuing the existing session ONLY when it is Bot-started (never `started_by === 'you'`, v4 B1),
-    // live, matches preferredAgent (if given), and has strong overlap.
-    const agentCompatible = !opts.preferredAgent || r.agent_id === opts.preferredAgent
+    // live, matches preferredAgent (with any `deviceId:` prefix stripped), and has strong overlap.
+    const agentCompatible = !normPreferredAgent || r.agent_id === normPreferredAgent
     const strongOverlap = matchedIn.has('files_touched') || matchedIn.has('files_read_hot') || matchedKws.size >= 2 || score >= 8
     const recommendedAction: ReuseRecommendation = r.started_by !== 'you' && isLive && agentCompatible && strongOverlap
       ? 'continue_session'
@@ -452,6 +543,7 @@ export async function searchProjectRelatedSessions(
       id: r.id,
       agentId: r.agent_id,
       deviceId: r.device_id,
+      projectId: r.project_id,
       title: r.title,
       cwd: r.cwd,
       state: r.state,
@@ -478,7 +570,7 @@ export async function searchProjectRelatedSessions(
   }
 
   results.sort((a, b) => b.relevanceScore - a.relevanceScore || b.lastAt - a.lastAt)
-  return { keywords, sessions: results.slice(0, limit) }
+  return { keywords, sessions: results.slice(0, limit), totalMatched: results.length }
 }
 
 /**

@@ -113,6 +113,7 @@ export default {
   "live.err.E_INTERRUPT_UNSUPPORTED": "当前智能体不支持运行中打断，请改用排队、旁路提问，或先停止当前轮再发",
   "live.err.E_STALE_BASE": "文档在此期间已被改动",
   "live.err.E_CONFLICT": "与更新的版本冲突",
+  "live.err.E_WARM_SESSION_EXISTS": "已有同任务/高重合的空闲会话可直接续话，请优先复用或填写新开原因",
   "live.err.E_APPROVAL_REQUIRED": "需要你确认",
   "live.err.E_CORE_LOCKED": "这份文档已锁定",
   "live.err.E_DOC_INVALID": "文档不合规",

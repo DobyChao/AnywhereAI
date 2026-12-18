@@ -35,6 +35,7 @@ import {
   classifyTool,
   DEFAULT_TOOL_OUTPUT_MAX_BYTES,
   isNativePermissionMode,
+  subagentCallOf,
   tierForNativeMode,
   type InputOrigin,
   type SessionEventDraft,
@@ -48,7 +49,7 @@ import { CLAUDE_MODES, discoverClaudeFilesystemCommands, mergeClaudeCommands, ty
 import { spawnSupervisedProcess, type SupervisedProcess } from '../runtime/supervisor.ts'
 import type { OwnershipHandle, ProviderOwnershipJournal } from '../runtime/ownership-journal.ts'
 import type { AdapterSession, AdapterSessionState, AnswerInput, CommandListResult, ExecuteCommandOptions, ExecuteCommandResult, ForkOptions, LaunchSpec, LiveCapabilitySnapshot, LocalAttachment, ModelInfo, OpenOptions, PermissionTier, RemoteSpawnTransport, SubagentListOutcome } from './types.ts'
-import { evaluateBotToolPermission, extractNonMcpNativeTools, resolveBotWorkingDir, type ResolvedBotRuntime } from '../bot-executor-isolation.ts'
+import { CLAUDE_STEWARD_DISALLOWED_TOOLS, evaluateBotToolPermission, extractNonMcpNativeTools, resolveBotWorkingDir, type ResolvedBotRuntime } from '../bot-executor-isolation.ts'
 import { stripLocalAttachments } from '../attachments.ts'
 import { clampChars } from '../link/sanitize.ts'
 import { extractToolCallDescription } from './background-helpers.ts'
@@ -804,6 +805,7 @@ export class ClaudeSdkSession implements AdapterSession {
   private readonly toolParents = new Map<string, string[]>()
   private readonly subagentCatalog = new Map<string, { taskId: string; name?: string; parentId: string; depth: number; status: 'running' | 'done' | 'failed' | 'stopped' }>()
   private readonly taskToChildId = new Map<string, string>()
+  private readonly linkedSubagentIds = new Set<string>()
   private readonly idWaiters: Array<(id: string | undefined) => void> = []
   private idleWaiters: Array<() => void> = []
   private queryHandle: ClaudeSdkQuery | undefined
@@ -949,6 +951,7 @@ export class ClaudeSdkSession implements AdapterSession {
     const effectiveModel = opts.model && opts.model !== 'default' ? opts.model : opts.botRuntime?.providerAuth?.model
     const effectiveSystem = opts.botRuntime ? opts.botRuntime.systemContract : opts.system
 
+    const isDelegateOnly = opts.botRuntime?.executionStance === 'delegate_only'
     const sdkOptions: ClaudeSdkOptions = {
       cwd: this.cwd,
       env,
@@ -956,6 +959,7 @@ export class ClaudeSdkSession implements AdapterSession {
       permissionMode: permMode,
       settingSources: opts.botRuntime ? [] : ['user', 'project', 'local'],
       ...(opts.botRuntime ? { strictMcpConfig: true, mcpServers: botMcpServers } : { skills: 'all' }),
+      ...(isDelegateOnly ? { disallowedTools: [...CLAUDE_STEWARD_DISALLOWED_TOOLS] } : {}),
       // Enables `bypassPermissions` as an available target for live `setPermissionMode()` switches
       // without activating it until `permissionMode` is explicitly `bypassPermissions`.
       allowDangerouslySkipPermissions: true,
@@ -1008,6 +1012,7 @@ export class ClaudeSdkSession implements AdapterSession {
         engine: 'claude',
         permissionMode: this.planMode ? 'read' : this.mode,
         permissionModeId: this.planMode ? 'plan' : this.modeId,
+        ...(this.botRuntime.executionStance ? { executionStance: this.botRuntime.executionStance } : {}),
       })
       if (decision.action === 'allow') {
         return { behavior: 'allow', updatedInput: input, toolUseID: ctx.toolUseID }
@@ -1141,10 +1146,91 @@ export class ClaudeSdkSession implements AdapterSession {
     this.emitter.emit({ kind: 'turn_started' })
   }
 
+  /** Collect active subagent callIds and every ancestor along their paths so bounded eviction never breaks nested routing. */
+  private protectedToolParentIds(): Set<string> {
+    const keep = new Set<string>()
+    for (const [childId, rec] of this.subagentCatalog) {
+      if (rec.status !== 'running' && !this.activeTaskIds.has(rec.taskId)) continue
+      keep.add(childId)
+      const ancestors = this.toolParents.get(childId)
+      if (ancestors) for (const a of ancestors) keep.add(a)
+    }
+    return keep
+  }
+
+  private recordToolParent(callId: string, path: readonly string[]): void {
+    this.toolParents.set(callId, [...path])
+    if (this.toolParents.size > 512) {
+      this.pruneToolParents(512)
+    }
+  }
+
+  private pruneToolParents(maxSize: number): void {
+    if (!this.running && this.activeTaskIds.size === 0) {
+      this.toolParents.clear()
+      return
+    }
+    if (this.toolParents.size <= maxSize) return
+    const keep = this.protectedToolParentIds()
+    for (const key of this.toolParents.keys()) {
+      if (this.toolParents.size <= maxSize) break
+      if (!keep.has(key)) this.toolParents.delete(key)
+    }
+  }
+
+  private settleSubagentTask(taskId: string, status: 'done' | 'failed' | 'stopped'): void {
+    const childId = this.taskToChildId.get(taskId) ?? (this.subagentCatalog.has(taskId) ? taskId : undefined)
+    if (childId !== undefined) {
+      const rec = this.subagentCatalog.get(childId)
+      if (rec !== undefined) rec.status = status
+    }
+    if (!this.running && this.activeTaskIds.size === 0) {
+      this.toolParents.clear()
+    }
+  }
+
+  private settleForegroundSubagents(status: 'done' | 'failed' | 'stopped'): void {
+    for (const rec of this.subagentCatalog.values()) {
+      if (rec.status === 'running' && !this.activeTaskIds.has(rec.taskId)) {
+        rec.status = status
+      }
+    }
+  }
+
+  private settleAllRunningSubagents(status: 'done' | 'failed' | 'stopped'): void {
+    for (const rec of this.subagentCatalog.values()) {
+      if (rec.status === 'running') rec.status = status
+    }
+    this.toolParents.clear()
+  }
+
+  /** Register a subagent in `subagentCatalog` and emit `session_linked` once (deduped across tool_call, parent_tool_use_id, and task_started). */
+  private ensureSubagentCatalogEntry(childId: string, parentPath: readonly string[], opts: { taskId?: string; name?: string } = {}): void {
+    const parentOwnerId = parentPath.length > 0 ? parentPath[parentPath.length - 1]! : this.sessionId
+    const existing = this.subagentCatalog.get(childId)
+    const taskId = opts.taskId ?? existing?.taskId ?? childId
+    const name = opts.name ?? existing?.name ?? this.toolCallDescriptions.get(childId)
+    this.taskToChildId.set(taskId, childId)
+    this.subagentCatalog.set(childId, {
+      taskId,
+      ...(name !== undefined ? { name } : {}),
+      parentId: existing?.parentId ?? parentOwnerId,
+      depth: existing?.depth ?? (parentPath.length + 1),
+      status: existing?.status ?? 'running',
+    })
+    if (!this.linkedSubagentIds.has(childId)) {
+      this.linkedSubagentIds.add(childId)
+      this.emitter.emit({ kind: 'session_linked', parent: parentOwnerId, child: childId, via: 'tool_call' }, parentPath)
+    }
+  }
+
   private onSdkMessage(msg: Record<string, unknown>): void {
     const type = typeof msg['type'] === 'string' ? msg['type'] : ''
     const parentId = typeof msg['parent_tool_use_id'] === 'string' && msg['parent_tool_use_id'] ? msg['parent_tool_use_id'] : undefined
     const path = this.pathOfParent(parentId)
+    if (parentId !== undefined && !this.excludedTaskIds.has(parentId) && !this.subagentCatalog.has(parentId)) {
+      this.ensureSubagentCatalogEntry(parentId, path.slice(0, -1))
+    }
 
     if (typeof msg['session_id'] === 'string' && msg['session_id'] && !this.engineId) {
       this.resolveEngineId(msg['session_id'])
@@ -1154,11 +1240,15 @@ export class ClaudeSdkSession implements AdapterSession {
       this.resumeLateSteerTurnIfNeeded(path)
       for (const body of this.stream.project(msg, path)) {
         if (body.kind === 'tool_call_started' && typeof body.callId === 'string') {
-          this.toolParents.set(body.callId, path)
+          this.recordToolParent(body.callId, path)
           const desc = extractToolCallDescription(body.input)
           if (desc) {
             if (this.toolCallDescriptions.size >= 256) this.toolCallDescriptions.delete(this.toolCallDescriptions.keys().next().value!)
             this.toolCallDescriptions.set(body.callId, desc)
+          }
+          const subCall = typeof body.tool === 'string' ? subagentCallOf(body.tool, body.input) : undefined
+          if (subCall?.action === 'spawn') {
+            this.ensureSubagentCatalogEntry(body.callId, path, { ...(desc ?? subCall.role ?? subCall.prompt ? { name: desc ?? subCall.role ?? subCall.prompt } : {}) })
           }
         } else if (body.kind === 'tool_call_input_delta' && typeof body.callId === 'string' && typeof body.delta === 'string') {
           const prevBuf = this.streamedToolInput.get(body.callId) ?? ''
@@ -1175,6 +1265,11 @@ export class ClaudeSdkSession implements AdapterSession {
                 if (this.toolCallDescriptions.size >= 256) this.toolCallDescriptions.delete(this.toolCallDescriptions.keys().next().value!)
                 this.toolCallDescriptions.set(body.callId, desc)
               }
+              const subRec = this.subagentCatalog.get(body.callId)
+              if (subRec && !subRec.name) {
+                const subFallback = desc ?? subagentCallOf('Agent', trimmed)?.role ?? subagentCallOf('Agent', trimmed)?.prompt
+                if (subFallback) subRec.name = subFallback
+              }
             }
           }
         } else if (body.kind === 'tool_call_input' && typeof body.callId === 'string') {
@@ -1183,6 +1278,11 @@ export class ClaudeSdkSession implements AdapterSession {
           if (desc) {
             if (this.toolCallDescriptions.size >= 256) this.toolCallDescriptions.delete(this.toolCallDescriptions.keys().next().value!)
             this.toolCallDescriptions.set(body.callId, desc)
+          }
+          const subRec = this.subagentCatalog.get(body.callId)
+          if (subRec && !subRec.name) {
+            const subFallback = desc ?? subagentCallOf('Agent', body.input)?.role ?? subagentCallOf('Agent', body.input)?.prompt
+            if (subFallback) subRec.name = subFallback
           }
         }
         this.emitter.emit(body, path)
@@ -1200,6 +1300,13 @@ export class ClaudeSdkSession implements AdapterSession {
         if (block['type'] !== 'tool_result' || typeof block['tool_use_id'] !== 'string') continue
         const callId = block['tool_use_id']
         this.streamedToolInput.delete(callId)
+        const subRec = this.subagentCatalog.get(callId)
+        if (subRec && subRec.status === 'running' && !this.activeTaskIds.has(subRec.taskId)) {
+          subRec.status = block['is_error'] === true ? 'failed' : 'done'
+        }
+        if (!subRec || (subRec.status !== 'running' && !this.activeTaskIds.has(subRec.taskId))) {
+          this.toolParents.delete(callId)
+        }
         const rawOut = extractToolResultText(block['content'])
         const bounded = rawOut !== undefined ? boundText(rawOut, DEFAULT_TOOL_OUTPUT_MAX_BYTES) : undefined
         this.emitter.emit({
@@ -1288,16 +1395,12 @@ export class ClaudeSdkSession implements AdapterSession {
         const description = (typeof msg['description'] === 'string' && msg['description'].trim() !== '' ? clampChars(msg['description'].trim(), 2_000) : undefined) ?? fallbackDesc
         const childId = classified.isSubagent ? (toolUseId ?? taskId) : undefined
         if (classified.isSubagent && childId !== undefined) {
-          const parentOwnerId = path.length > 0 ? path[path.length - 1]! : this.sessionId
-          this.taskToChildId.set(taskId, childId)
-          this.subagentCatalog.set(childId, {
+          this.ensureSubagentCatalogEntry(childId, path, {
             taskId,
             ...(description !== undefined ? { name: description } : {}),
-            parentId: parentOwnerId,
-            depth: path.length + 1,
-            status: 'running',
           })
-          this.emitter.emit({ kind: 'session_linked', parent: parentOwnerId, child: childId, via: 'tool_call' }, path)
+          const rec = this.subagentCatalog.get(childId)
+          if (rec) rec.status = 'running'
         }
         const isBg =
           msg['background'] === true
@@ -1379,6 +1482,7 @@ export class ClaudeSdkSession implements AdapterSession {
           if (rawStatus === 'completed' || rawStatus === 'failed' || rawStatus === 'stopped' || rawStatus === 'killed' || rawStatus === 'cancelled' || rawStatus === 'canceled') {
             if (this.activeTaskIds.delete(taskId)) {
               const finalStatus = rawStatus === 'completed' ? 'completed' : rawStatus === 'failed' ? 'failed' : 'stopped'
+              this.settleSubagentTask(taskId, finalStatus === 'completed' ? 'done' : finalStatus)
               this.emitter.emit({ kind: 'task_ended', taskId, status: finalStatus }, path)
             }
             continue
@@ -1405,6 +1509,7 @@ export class ClaudeSdkSession implements AdapterSession {
         for (const prevId of [...this.activeTaskIds]) {
           if (!seenLive.has(prevId)) {
             this.activeTaskIds.delete(prevId)
+            this.settleSubagentTask(prevId, 'done')
             this.emitter.emit({ kind: 'task_ended', taskId: prevId, status: 'completed' }, path)
           }
         }
@@ -1430,11 +1535,7 @@ export class ClaudeSdkSession implements AdapterSession {
         this.activeTaskIds.delete(taskId)
         this.fgTaskIds.delete(taskId)
         const finalStatus = rawSt === 'completed' || rawSt === 'done' ? 'completed' : rawSt === 'stopped' || rawSt === 'killed' || rawSt === 'cancelled' || rawSt === 'canceled' ? 'stopped' : 'failed'
-        const childId = this.taskToChildId.get(taskId)
-        if (childId !== undefined) {
-          const rec = this.subagentCatalog.get(childId)
-          if (rec !== undefined) rec.status = finalStatus === 'completed' ? 'done' : finalStatus
-        }
+        this.settleSubagentTask(taskId, finalStatus === 'completed' ? 'done' : finalStatus)
         this.emitter.emit({
           kind: 'task_ended',
           taskId,
@@ -1447,7 +1548,6 @@ export class ClaudeSdkSession implements AdapterSession {
 
     if (type === 'result') {
       this.stream.reset()
-      this.toolParents.clear()
       this.toolCallDescriptions.clear()
       this.streamedToolInput.clear()
       this.fgTaskIds.clear()
@@ -1468,12 +1568,19 @@ export class ClaudeSdkSession implements AdapterSession {
           || aborted
         )
       if (isPreemptedSteerResult) {
+        this.pruneToolParents(512)
         // Real Claude Code 2.1.x terminates the preempted turn with an intermediate `result`
         // (`stop_reason: null` during text streaming or `stop_reason: 'tool_use'` after a tool)
         // and immediately executes the coalesced steered message(s). Keep `running = true`
         // and suppress premature `turn_ended` until the steered continuation finishes.
         this.steeredPending = false
         return
+      }
+      this.settleForegroundSubagents(!isErr ? 'done' : aborted ? 'stopped' : 'failed')
+      if (this.activeTaskIds.size === 0) {
+        this.toolParents.clear()
+      } else {
+        this.pruneToolParents(512)
       }
       const hadSteeredPending = this.steeredPending
       this.steeredPending = false
@@ -1631,7 +1738,10 @@ export class ClaudeSdkSession implements AdapterSession {
     try {
       await fn.call(this.queryHandle, taskId)
       if (this.activeTaskIds.delete(taskId) || this.fgTaskIds.delete(taskId)) {
+        this.settleSubagentTask(taskId, 'stopped')
         this.emitter.emit({ kind: 'task_ended', taskId, status: 'stopped' })
+      } else {
+        this.settleSubagentTask(taskId, 'stopped')
       }
       return true
     } catch {
@@ -2098,6 +2208,7 @@ export class ClaudeSdkSession implements AdapterSession {
     this.fgTaskIds.clear()
     this.toolCallDescriptions.clear()
     this.streamedToolInput.clear()
+    this.settleAllRunningSubagents('stopped')
     if (wasRunning) {
       this.emitter.emit({ kind: 'turn_ended', outcome: { kind: 'aborted' } })
     }
@@ -2126,6 +2237,7 @@ export class ClaudeSdkSession implements AdapterSession {
     this.fgTaskIds.clear()
     this.toolCallDescriptions.clear()
     this.streamedToolInput.clear()
+    this.settleAllRunningSubagents(code === 0 ? 'done' : 'failed')
     if (this.running) {
       this.running = false
       this.emitter.emit({

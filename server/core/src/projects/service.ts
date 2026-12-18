@@ -51,6 +51,7 @@ interface ProjectDbRow {
   status: 'active' | 'paused' | 'archived'
   device_id: string
   root_path: string
+  legacy_root_paths?: unknown
   doc_path: string | null
   bot_agent_id: string | null
   bot_device_id: string | null
@@ -69,6 +70,23 @@ interface ProjectDbRow {
   updated_at: number
   archived_at: number | null
   device_name?: string | null
+}
+
+function normalizeLegacyRootPaths(raw: unknown, currentRootPath?: string): string[] {
+  if (!Array.isArray(raw)) return []
+  const out: string[] = []
+  const seen = new Set<string>()
+  const curNorm = currentRootPath ? (() => { try { return normalizeProjectPath(currentRootPath) } catch { return currentRootPath } })() : undefined
+  for (const item of raw) {
+    if (typeof item !== 'string' || item.trim() === '') continue
+    let norm: string
+    try { norm = normalizeProjectPath(item) } catch { continue }
+    if (norm === curNorm || seen.has(norm)) continue
+    seen.add(norm)
+    out.push(norm)
+    if (out.length >= 16) break
+  }
+  return out
 }
 
 function normalizeCodeWritePolicy(raw: unknown): ProjectCodeWritePolicy | undefined {
@@ -469,6 +487,9 @@ export class ProjectsService {
       botAgentId: row.bot_agent_id,
       botDeviceId: row.bot_device_id,
       botSessionId: row.bot_session_id,
+      ...(normalizeLegacyRootPaths(row.legacy_root_paths, row.root_path).length > 0
+        ? { legacyRootPaths: normalizeLegacyRootPaths(row.legacy_root_paths, row.root_path) }
+        : {}),
       defaultAgentId: row.default_agent_id,
       defaultPermission: row.default_permission,
       defaultModeId: row.default_mode_id ?? null,
@@ -855,6 +876,9 @@ export class ProjectsService {
       if (nextRoot !== cur.root_path) {
         rootPathChanged = true
         put('root_path', nextRoot)
+        const existingLegacy = normalizeLegacyRootPaths(cur.legacy_root_paths, nextRoot)
+        const nextLegacy = normalizeLegacyRootPaths([cur.root_path, ...existingLegacy], nextRoot)
+        put('legacy_root_paths', JSON.stringify(nextLegacy), '::jsonb')
       }
     }
     if (patch.status !== undefined) {
@@ -1564,8 +1588,8 @@ export class ProjectsService {
     const changedIds = await this.db.tx(async (c) => {
       // Lock projects FOR SHARE before locking sessions FOR UPDATE to maintain strict `projects -> sessions` lock order.
       const projectsOnDevice = (
-        await c.query<{ id: string; status: string; root_path: string }>(
-          `SELECT id, status, root_path FROM projects WHERE device_id = $1 AND status <> 'archived' ORDER BY id FOR SHARE`,
+        await c.query<{ id: string; status: string; root_path: string; legacy_root_paths: unknown }>(
+          `SELECT id, status, root_path, legacy_root_paths FROM projects WHERE device_id = $1 AND status <> 'archived' ORDER BY id FOR SHARE`,
           [proj.device_id],
         )
       ).rows
@@ -1594,8 +1618,8 @@ export class ProjectsService {
       for (const b of projBots) botAgentSet.add(b.bot_agent_id)
 
       const candidates = (
-        await c.query<{ id: string; agent_id: string; cwd: string | null; project_id: string | null }>(
-          `SELECT id, agent_id, cwd, project_id
+        await c.query<{ id: string; agent_id: string; bot_id: string | null; cwd: string | null; git_common_dir: string | null; project_id: string | null }>(
+          `SELECT id, agent_id, bot_id, cwd, git_common_dir, project_id
              FROM sessions
             WHERE device_id = $1
               AND kind = 'normal'
@@ -1611,9 +1635,9 @@ export class ProjectsService {
 
       const ids: string[] = []
       for (const s of candidates) {
-        if (botAgentSet.has(s.agent_id)) continue
+        if (s.bot_id || botAgentSet.has(s.agent_id)) continue
         if (!s.cwd) continue
-        const best = pickDeepestProject(projectsOnDevice, s.cwd)
+        const best = pickDeepestProject(projectsOnDevice, s.cwd, s.git_common_dir ? [s.git_common_dir] : undefined)
         if (best?.id === id && s.project_id !== id) {
           await c.query(`UPDATE sessions SET project_id = $2 WHERE id = $1`, [s.id, id])
           await c.query(`UPDATE session_digest_head SET project_id = $2 WHERE session_id = $1`, [s.id, id])
@@ -1655,7 +1679,7 @@ export class ProjectsService {
     const out = await this.db.tx(async (c) => {
       // Maintain strict `projects -> sessions` lock order to prevent AB-BA deadlocks with archiveInternal.
       let lockedProj: { id: string; status: string; device_id: string } | undefined
-      let lockedDeviceProjects: Array<{ id: string; root_path: string }> | undefined
+      let lockedDeviceProjects: Array<{ id: string; root_path: string; legacy_root_paths?: unknown }> | undefined
       if (input.projectId !== null) {
         lockedProj = (
           await c.query<{ id: string; status: string; device_id: string }>(
@@ -1673,8 +1697,8 @@ export class ProjectsService {
         ).rows[0]
         if (preSession?.device_id) {
           lockedDeviceProjects = (
-            await c.query<{ id: string; root_path: string }>(
-              `SELECT id, root_path FROM projects WHERE device_id = $1 AND status <> 'archived' ORDER BY id FOR SHARE`,
+            await c.query<{ id: string; root_path: string; legacy_root_paths: unknown }>(
+              `SELECT id, root_path, legacy_root_paths FROM projects WHERE device_id = $1 AND status <> 'archived' ORDER BY id FOR SHARE`,
               [preSession.device_id],
             )
           ).rows
@@ -1683,7 +1707,7 @@ export class ProjectsService {
 
       const cur = (
         await c.query<SessionRow>(
-          `SELECT id, agent_id, device_id, title, title_source, model, effort, cwd, engine_ref, state, started_by, writes, task_id,
+          `SELECT id, agent_id, device_id, title, title_source, model, effort, cwd, git_common_dir, engine_ref, state, started_by, writes, task_id,
                   queued_count, privacy, kind, parent_session_id, no_project, permission_mode, worker, turn_count, turn_active,
                   last_seq, reset_seq, last_source, pending_requests, queue, queue_revision, created_at, last_at, last_read_at, last_unread_at,
                   last_turn_reason, last_preview, plan_mode, mode_id, available_modes, commands, project_id, project_pin
@@ -1749,6 +1773,7 @@ export class ProjectsService {
               cur.kind,
               false,
               lockedDeviceProjects,
+              cur.git_common_dir ?? null,
             )
           : null
       } else {
@@ -1850,8 +1875,43 @@ export class ProjectsService {
       )
     ).rows
 
+    const normalSessIds = sessRows.filter((s) => s.privacy === 'normal').map((s) => s.id)
+    const filesBySession = new Map<string, string[]>()
+    if (normalSessIds.length > 0) {
+      const fRows = (await this.db.query<{ session_id: string; files_touched: { paths?: unknown; readHot?: unknown } | null }>(
+        `SELECT session_id, files_touched
+           FROM (
+             SELECT session_id, files_touched,
+                    row_number() OVER (PARTITION BY session_id ORDER BY turn DESC) AS rn
+               FROM session_digest_entry
+              WHERE session_id = ANY($1::text[])
+                AND files_touched IS NOT NULL
+           ) sub
+          WHERE rn <= 6
+          ORDER BY session_id, rn ASC`,
+        [normalSessIds],
+      )).rows
+      for (const r of fRows) {
+        const list = filesBySession.get(r.session_id) ?? []
+        const addPath = (p: unknown): void => {
+          if (typeof p !== 'string') return
+          const clean = p.trim()
+          if (!clean || list.includes(clean) || list.length >= 5) return
+          list.push(clean)
+        }
+        if (Array.isArray(r.files_touched?.paths)) {
+          for (const p of r.files_touched.paths) addPath(p)
+        }
+        if (Array.isArray(r.files_touched?.readHot)) {
+          for (const p of r.files_touched.readHot) addPath(p)
+        }
+        if (list.length > 0) filesBySession.set(r.session_id, list)
+      }
+    }
+
     const sessions = sessRows.map((s) => {
       const summary = s.privacy === 'normal' ? (s.brief_summary ?? s.rolling_summary) : null
+      const touched = s.privacy === 'normal' ? (filesBySession.get(s.id) ?? []) : []
       return {
         id: s.id,
         agentId: s.agent_id,
@@ -1862,7 +1922,13 @@ export class ProjectsService {
         lastAt: Number(s.last_at),
         pendingCount: Array.isArray(s.pending_requests) ? s.pending_requests.length : 0,
         projectPin: s.project_pin ?? 'auto',
+        taskId: s.task_id ?? null,
+        startedBy: s.started_by,
+        permissionMode: s.permission_mode ?? (s.writes ? 'full' : 'read'),
+        ...(s.mode_id ? { modeId: s.mode_id } : {}),
+        turnCount: Number(s.turn_count ?? 0),
         ...(summary ? { rollingSummary: truncateText(summary, 150) } : {}),
+        ...(touched.length > 0 ? { filesTouched: touched } : {}),
       }
     })
 

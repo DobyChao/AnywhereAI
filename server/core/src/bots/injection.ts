@@ -16,7 +16,7 @@
  * - Tool surface strictly mirrors `ToolRouter.listFor(principal)` and blocks external MCP for `monitor`/`reporter`.
  */
 import { createHash } from 'node:crypto'
-import { CHIEF_BOT_ID, CHIEF_BOT_NAME } from '@anywhereai/docs'
+import { CHIEF_BOT_ID, CHIEF_BOT_NAME, projectConfigDocPath } from '@anywhereai/docs'
 import {
   AGENT_TOOL_NAMES,
   BOT_MEMORY_ALL_TOOLS,
@@ -54,11 +54,18 @@ import {
   resolveBotEffectiveTools,
   resolveExecutorCapabilities,
 } from './capabilities.ts'
+import {
+  UNIFIED_CONTRACT_VERSION,
+  buildStewardPerTurnAnchor,
+  buildUnifiedRoleContract,
+  resolveEffectiveExecutionStance,
+  type ProjectContractMeta,
+} from './contract.ts'
 import { buildPostRebindHandoffSnapshot } from './handoff.ts'
 import { expectedMemoryToolsForKind } from './memory-mcp.ts'
 import type { BotRegistryService } from './registry.ts'
 
-export const UNIFIED_INJECTION_CONTRACT_VERSION = '2026-12-07.3'
+export const UNIFIED_INJECTION_CONTRACT_VERSION = UNIFIED_CONTRACT_VERSION
 
 const WEEKDAYS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六']
 const ALL_HUB_TOOL_SET = new Set<string>(AGENT_TOOL_NAMES)
@@ -90,35 +97,18 @@ function formatTimeContext(nowMs: number, timeZone: string): string {
   return `[当前时间] 用户本地时间 ${date}（${weekday}）${parts['hour']}:${parts['minute']}，时区 ${tz}。"今天""明天""周五""下周二"等相对日期都按这个时间换算；这条是系统上下文，不是用户的话。`
 }
 
-function formatAdaptiveNativeToolNote(
-  toolSurface: InjectionToolSurface,
-  diskless: boolean,
-): string {
-  const native = toolSurface.nativeCapabilities
-  const omitted = toolSurface.omittedAdaptiveTools ?? []
-  const allowedSet = new Set(toolSurface.allowedTools)
+function shortBoardPath(p: unknown): string {
+  if (typeof p !== 'string' || !p.trim()) return ''
+  const parts = p.trim().split(/[\\/]+/).filter(Boolean)
+  if (parts.length <= 2) return p.trim().replace(/^\/Users\/[^/]+|^\/home\/[^/]+|^[A-Za-z]:\\Users\\[^\\]+/, '~')
+  return '…/' + parts.slice(-2).join('/')
+}
 
-  const nativeItems: string[] = []
-  if (native?.nativeFs) nativeItems.push('本地文件读写')
-  if (native?.nativeExec) nativeItems.push('终端命令执行')
-  if (native?.nativeWeb) nativeItems.push('网页检索与抓取')
-  if (native?.nativeBrowser) nativeItems.push('浏览器操作')
-
-  const mcpItems: string[] = ['会话检视与派活', '收件箱卡片与待办']
-  if (diskless) mcpItems.push('Vault 记忆与文档（anywhere-memory）')
-  if (allowedSet.has('device_call') || allowedSet.has('device_list')) mcpItems.push('跨设备调用')
-  const keptAdaptive: string[] = []
-  if (allowedSet.has('reminder')) keptAdaptive.push('reminder')
-  if (allowedSet.has('schedule')) keptAdaptive.push('schedule')
-  if (allowedSet.has('watcher')) keptAdaptive.push('watcher')
-  if (keptAdaptive.length > 0) {
-    mcpItems.push(`持久化定时/监控/提醒（${keptAdaptive.join(' / ')}，入库可管、7×24 唤醒、重启不丢；严禁用执行器进程内自带的临时 schedule/cron 工具替代）`)
-  }
-
-  const nativePart = nativeItems.length > 0
-    ? `优先直接使用当前执行器原生工具：${nativeItems.join('、')}${omitted.length > 0 ? `（已自动省略重叠的平台 ${omitted.join(' / ')} 工具）` : ''}。`
-    : '当前执行器未声明可复用的原生通用工具，请按授权列表使用平台工具。'
-  return `[原生工具优先] ${nativePart}以下平台专有与持久化控制面能力请通过 anywhere${diskless ? ' / anywhere-memory' : ''} MCP 调用：${mcpItems.join('、')}。`
+function stripDevicePrefix(raw: unknown): string {
+  if (typeof raw !== 'string' || !raw.trim()) return ''
+  const s = raw.trim()
+  const idx = s.indexOf(':')
+  return idx > 0 ? s.slice(idx + 1).trim() || s : s
 }
 
 function boundText(text: string, maxChars: number, marker: string): string {
@@ -132,16 +122,42 @@ function boundText(text: string, maxChars: number, marker: string): string {
   return cut + marker
 }
 
-function formatScopedProjectBoard(board: Record<string, unknown>, maxChars: number): string {
+export function formatScopedProjectBoard(board: Record<string, unknown>, maxChars: number): string {
   const p = (board['project'] ?? {}) as Record<string, unknown>
   const docOverview = (board['docOverview'] ?? null) as Record<string, unknown> | null
+  const statusMeta = (p['statusMeta'] ?? {}) as Record<string, unknown>
   const lines: string[] = []
   const devName = typeof p['deviceName'] === 'string' && p['deviceName'] !== '' ? `${p['deviceName']} (${String(p['deviceId'] ?? '')})` : String(p['deviceId'] ?? '')
   lines.push(`[Project Board] ${String(p['name'] ?? '')} (id=${String(p['id'] ?? '')}, slug=${String(p['slug'] ?? '')}) · status=${String(p['status'] ?? 'active')} · device=${devName} [${board['deviceOnline'] === true ? 'online' : 'offline'}] · tier=${String(board['effectiveTier'] ?? 'read')} · autonomy=${String(p['autonomyMode'] ?? 'auto_low_risk')}`)
   const docPath = typeof docOverview?.['path'] === 'string' ? docOverview['path'] : (typeof p['docPath'] === 'string' ? p['docPath'] : null)
   lines.push(`root=${String(p['rootPath'] ?? '')} · doc=${docPath ?? '(unbound)'}`)
+  const defaultAgent = stripDevicePrefix(p['defaultAgentId']) || 'auto'
+  const defaultModel = typeof p['defaultModel'] === 'string' && p['defaultModel'] ? p['defaultModel'] : 'default'
+  const defaultEffort = typeof p['defaultEffort'] === 'string' && p['defaultEffort'] ? p['defaultEffort'] : 'default'
+  const defaultPerm = typeof p['defaultModeId'] === 'string' && p['defaultModeId']
+    ? `${String(p['defaultPermission'] ?? 'full')}(${p['defaultModeId']})`
+    : String(p['defaultPermission'] ?? 'full')
+  lines.push(`defaults: agent=${defaultAgent} · model=${defaultModel} · effort=${defaultEffort} · perm=${defaultPerm}`)
+  if (typeof p['routingHint'] === 'string' && p['routingHint'].trim() !== '') {
+    lines.push(`routingHint: ${p['routingHint'].trim().slice(0, 240)}`)
+  }
+  const devAgents = Array.isArray(board['deviceAgents']) ? (board['deviceAgents'] as Array<Record<string, unknown>>) : []
+  if (devAgents.length > 0) {
+    lines.push(`deviceAgents: ${devAgents.slice(0, 10).map((a) => `${String(a['id'] ?? '?')}(${String(a['state'] ?? '?')})`).join(', ')}`)
+  }
   if (typeof p['statusSummary'] === 'string' && p['statusSummary'].trim() !== '') {
     lines.push(`statusSummary: ${p['statusSummary'].trim()}`)
+  }
+  if (typeof statusMeta['focus'] === 'string' && statusMeta['focus'].trim() !== '') {
+    lines.push(`focus: ${statusMeta['focus'].trim().slice(0, 160)}`)
+  }
+  const blockers = Array.isArray(statusMeta['blockers']) ? (statusMeta['blockers'] as unknown[]).filter((x): x is string => typeof x === 'string' && x.trim() !== '') : []
+  if (blockers.length > 0) {
+    lines.push(`blockers: ${blockers.slice(0, 4).join('; ').slice(0, 220)}`)
+  }
+  const waitingApprovals = Array.isArray(board['waitingApprovals']) ? (board['waitingApprovals'] as Array<Record<string, unknown>>) : []
+  if (waitingApprovals.length > 0) {
+    lines.push(`waitingApprovals (${String(waitingApprovals.length)}): ${waitingApprovals.slice(0, 4).map((w) => `${String(w['sessionId'] ?? '?')}:${String(w['kind'] ?? 'approval')}`).join(', ')}`)
   }
   const pendingCards = Array.isArray(board['pendingAcceptances']) ? (board['pendingAcceptances'] as Array<Record<string, unknown>>) : []
   if (pendingCards.length > 0) {
@@ -155,10 +171,20 @@ function formatScopedProjectBoard(board: Record<string, unknown>, maxChars: numb
   }
   const sessions = Array.isArray(board['sessions']) ? (board['sessions'] as Array<Record<string, unknown>>) : []
   if (sessions.length > 0) {
-    lines.push(`sessions (${String(sessions.length)}):`)
-    for (const s of sessions.slice(0, 10)) {
+    const cap = 15
+    const headerSuffix = sessions.length > cap ? ` (showing ${String(cap)} of ${String(sessions.length)}; use session_list(query=..., include_archived=true) for more)` : ''
+    lines.push(`sessions (${String(sessions.length)})${headerSuffix}:`)
+    for (const s of sessions.slice(0, cap)) {
       const title = typeof s['title'] === 'string' && s['title'] !== '' ? s['title'] : String(s['id'] ?? '')
-      lines.push(`- ${String(s['id'] ?? '')} [${String(s['state'] ?? 'idle')}] ${String(s['agentId'] ?? '')} "${title}"`)
+      const pend = typeof s['pendingCount'] === 'number' && s['pendingCount'] > 0 ? `/${String(s['pendingCount'])}待审` : ''
+      const cwdTag = shortBoardPath(s['cwd']) ? ` cwd=${shortBoardPath(s['cwd'])}` : ''
+      const taskTag = typeof s['taskId'] === 'string' && s['taskId'] !== '' ? ` task=${s['taskId']}` : ''
+      const userTag = s['startedBy'] === 'you' ? ' origin=user' : ''
+      const filesArr = Array.isArray(s['filesTouched']) ? (s['filesTouched'] as unknown[]).filter((x): x is string => typeof x === 'string' && x !== '').slice(0, 3) : []
+      const filesTag = filesArr.length > 0 ? ` · files=${filesArr.map((f) => f.split('/').pop() ?? f).join(',')}` : ''
+      const rawSum = typeof s['rollingSummary'] === 'string' && s['rollingSummary'].trim() !== '' ? s['rollingSummary'].trim().replace(/\s+/g, ' ') : ''
+      const sumTag = rawSum ? ` · 摘要: ${rawSum.length > 80 ? `${rawSum.slice(0, 80)}…` : rawSum}` : ''
+      lines.push(`- ${String(s['id'] ?? '')} [${String(s['state'] ?? 'idle')}${pend}] ${String(s['agentId'] ?? '')} "${title}"${cwdTag}${taskTag}${userTag}${filesTag}${sumTag}`)
     }
   } else {
     lines.push('sessions: none')
@@ -294,53 +320,88 @@ export class BotInjectionService {
     }))
   }
 
+  private async loadProjectContractMeta(projectId: string | null | undefined): Promise<ProjectContractMeta | null> {
+    if (!projectId) return null
+    const row = (await this.db.query<{
+      id: string
+      name: string
+      slug: string
+      device_id: string
+      device_name: string | null
+      root_path: string
+      doc_path: string | null
+      default_agent_id: string | null
+      default_model: string | null
+      default_effort: string | null
+      default_permission: string | null
+      default_mode_id: string | null
+      routing_hint: string | null
+      autonomy_mode: string | null
+      code_write_policy: string | null
+    }>(
+      `SELECT p.id, p.name, p.slug, p.device_id, d.name AS device_name, p.root_path, p.doc_path,
+              p.default_agent_id, p.default_model, p.default_effort, p.default_permission, p.default_mode_id,
+              p.routing_hint, p.autonomy_mode, p.code_write_policy
+         FROM projects p
+         LEFT JOIN devices d ON d.id = p.device_id
+        WHERE p.id = $1
+        LIMIT 1`,
+      [projectId],
+    ).catch(() => ({ rows: [] }))).rows[0]
+    if (!row) return null
+    return {
+      id: row.id,
+      name: row.name,
+      slug: row.slug,
+      deviceId: row.device_id,
+      deviceName: row.device_name,
+      rootPath: row.root_path,
+      docPath: row.doc_path,
+      configDocPath: projectConfigDocPath(row.doc_path, row.slug),
+      defaultAgentId: row.default_agent_id,
+      defaultModel: row.default_model,
+      defaultEffort: row.default_effort,
+      defaultPermission: row.default_permission,
+      defaultModeId: row.default_mode_id,
+      routingHint: row.routing_hint,
+      autonomyMode: row.autonomy_mode,
+      codeWritePolicy: row.code_write_policy,
+    }
+  }
+
   private buildRoleContract(
     bot: BotRegistryRecord,
     toolSurface: InjectionToolSurface,
-    opts: { supervisorName: string | null; subordinates: Array<{ id: string; name: string; kind: BotKind }>; diskless: boolean },
+    opts: {
+      supervisorName: string | null
+      subordinates: Array<{ id: string; name: string; kind: BotKind }>
+      diskless: boolean
+      projectMeta?: ProjectContractMeta | null
+    },
   ): string {
-    const lines: string[] = [
-      `[Anywhere Unified Bot Contract ${UNIFIED_INJECTION_CONTRACT_VERSION}]`,
-      `bot_id=${bot.id} · kind=${bot.kind} · name=${bot.name} · mode=${bot.executionMode} · executor=${bot.executorKind}`,
-    ]
-    if (bot.role) lines.push(`role: ${bot.role}`)
-    if (bot.kind === 'chief') {
-      lines.push(`你是内置总管 ${CHIEF_BOT_NAME}（chief），负责协调项目、下级 Bot 与设备会话。专属长期记忆：${bot.memoryPath}。`)
-    } else if (bot.kind === 'monitor') {
-      lines.push(`你是只读信息源Bot（${bot.id}），严禁写入 Vault 文档或执行外部写操作。`)
-    } else if (bot.kind === 'reporter') {
-      lines.push(`你是简报Bot（${bot.id}），仅允许在 journal/ 与专属目录 ${bot.memoryPath} 写入，结束前必须调用 report_deliver。`)
-    } else if (bot.kind === 'project') {
-      lines.push(`你是托管项目管家（${bot.id}，project=${bot.projectId ?? 'unbound'}），汇报上级：${opts.supervisorName ?? CHIEF_BOT_NAME}。bots/org.md 为只读，仅总管与用户可修改。`)
-    } else {
-      lines.push(`你是专项 Bot（${bot.id}），不是总管；汇报上级：${opts.supervisorName ?? CHIEF_BOT_NAME}。bots/org.md 为只读，仅总管与用户可修改。`)
-    }
-    if (opts.subordinates.length > 0) {
-      lines.push(`直接下级：${opts.subordinates.map((s) => `${s.name}(${s.id}/${s.kind})`).join('、')}`)
-    }
-    lines.push(`记忆路径：${bot.memoryPath}${bot.profilePath ? ` · 名牌：${bot.profilePath}` : ''}`)
-    if (opts.diskless) {
-      const memTools = (toolSurface.expectedMemoryTools ?? []).join(', ')
-      lines.push(`无盘文档与记忆工具（anywhere-memory MCP ${toolSurface.memoryMcpEndpoint ?? toolSurface.memoryEndpoint}）：${memTools || 'memory_read, memory_write, doc_list, doc_read, doc_write'}；所有读写均经 AnywhereAI 校验管线与权限过滤。`)
-    }
-    lines.push(`授权 Hub MCP 工具（${String(toolSurface.allowedTools.length)} 个，接口 ${toolSurface.mcpEndpoint}）：${toolSurface.allowedTools.join(', ')}`)
-    lines.push(formatAdaptiveNativeToolNote(toolSurface, opts.diskless))
-    if (bot.executorKind === 'acp' || bot.executorKind === 'local-cli') {
-      lines.push('沙盒隔离边界：你当前运行在 AnywhereAI 隔离 Bot 环境中，可直接使用执行器原生工具处理正常项目与工作区任务，但禁止访问宿主机敏感凭据与系统配置路径（如 .ssh / .aws / .gnupg / .anywhereai / .claude / .codex / Shell 启动文件 / /etc/shadow 等）及未授权的个人 MCP 服务；平台控制面与记忆文档请调用上述 anywhere / anywhere-memory MCP 工具。')
-    }
-    if (bot.instructions && bot.instructions.trim() !== '') {
-      lines.push(`附加说明：${bot.instructions.trim().slice(0, 1500)}`)
-    }
-    return lines.join('\n')
+    return buildUnifiedRoleContract({
+      bot,
+      toolSurface,
+      supervisorName: opts.supervisorName,
+      subordinates: opts.subordinates,
+      diskless: opts.diskless,
+      projectMeta: opts.projectMeta ?? null,
+      compact: false,
+    })
   }
 
   private buildConventionsBlock(bot: BotRegistryRecord, toolSurface: InjectionToolSurface, diskless: boolean): string {
+    const stance = resolveEffectiveExecutionStance(bot)
     const rules: string[] = [
       '[Anywhere 统一行为约定]',
       '- `[NO_REPLY]` 静默约定：若本轮唤醒仅属内部回声/确认/无实质进展且无需向用户回复，完成内部记录后仅输出 `[NO_REPLY]` 结束本轮，切勿刷屏。',
       '- 发卡与待办铁律：有 `todo_add` 权限时，派发实质执行任务前先 `todo_add` 建待办再传 `todo_id` 调 `agent_send`；严禁直接将未完成待办改为 `- [x]` 或 `state=done`；仅在任务完工交付时调用 `review_request` 发验收卡（未完工禁提前发卡）；产出可交互 `.html` 原型/演示/报告时必须原样附在 `files`（或 Vault `docs`）直发收件箱供用户交互预览，严禁用静态截图代替可交互 HTML（HTML 须离线自包含，勿依赖外网 CDN 脚本）；已有未结卡必须传原 `card="acc_xxx"` 原地更新，严禁另开新卡；刚派单/处理中严禁向原卡发「收到/已派发/处理中」类纯进度回复（会误将原卡状态翻成「已回复」）。',
+      '- 会话复用铁律：派单前必先 `session_list(query=..., include_archived=true)` 检索历史；命中可续会话优先传 `session="ses_xxx"` 或省略 `session` 触发自动热复用；仅确认无合适会话时传 `session="new"`（同任务有空闲热会话须提供 `new_session_reason`），新开必继承历史探索摘要。',
       `- 记忆归属与读写：专属长期记忆位于 \`${bot.memoryPath}\`（共享背景在 \`memory\`）；${diskless ? `请直接调用 \`anywhere-memory\` MCP 工具（\`memory_read\` / \`memory_write\` / \`doc_list\` / \`doc_read\` / \`doc_write\`，接口 \`${toolSurface.memoryMcpEndpoint ?? toolSurface.memoryEndpoint}\`）读写记忆与受控文档。` : `可通过本地 Vault 或服务端接口 \`${toolSurface.memoryEndpoint}\` 读写。`}`,
     ]
+    if (stance === 'delegate_only') {
+      rules.push('- 管家不下场铁律：任何项目代码读码、调研、改码与命令执行必须派给执行会话，绝不自己用引擎原生工具或子代理直接代做。')
+    }
     if (bot.kind !== 'chief') {
       rules.push('- 组织关系约束：`bots/org.md` 仅总管 Anywhere 与人类用户可写，下级 Bot 严禁修改组织架构。')
     }
@@ -483,10 +544,12 @@ export class BotInjectionService {
       .map((b) => ({ id: b.id, name: b.name, kind: b.kind }))
 
     const diskless = !declared.localVaultMirror
+    const projectMeta = bot.kind === 'project' ? await this.loadProjectContractMeta(bot.projectId) : null
     const contractText = this.buildRoleContract(bot, toolSurface, {
       supervisorName: supervisor?.name ?? (bot.reportsTo === CHIEF_BOT_ID ? CHIEF_BOT_NAME : bot.reportsTo),
       subordinates,
       diskless,
+      projectMeta,
     })
     const contractHash = sha256(contractText)
     const reset = rawReq.clientState?.reset === true
@@ -525,6 +588,20 @@ export class BotInjectionService {
       const tzSettings = await this.hub.proactivity?.get().catch(() => undefined)
       const tz = tzSettings?.timezone || 'Asia/Shanghai'
       pushSection('time', 'anywhere-time', formatTimeContext(nowMs, tz), { alwaysInject: true })
+      const stance = resolveEffectiveExecutionStance(bot)
+      const anchor = buildStewardPerTurnAnchor({
+        botKind: bot.kind,
+        stance,
+        projectName: projectMeta?.name ?? null,
+        nativeToolDriftCount: rawReq.clientState?.nativeToolDriftCount,
+        recentNativeTools: rawReq.clientState?.recentNativeTools,
+      })
+      if (anchor) {
+        pushSection('steward_anchor', 'anywhere-steward-anchor', anchor, {
+          alwaysInject: true,
+          promptCompensated: executorKind !== 'dsh-builtin',
+        })
+      }
     }
 
     if (bot.kind === 'chief') {

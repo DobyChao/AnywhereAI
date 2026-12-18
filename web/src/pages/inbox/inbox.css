@@ -354,7 +354,7 @@
 
 /* Right review canvas (keeps exact global --surface sheet; scoped polish inside) */
 .inbox-stage {
-  flex: 1; min-width: 360px; overflow-x: hidden; overflow-y: auto; scrollbar-gutter: stable; overscroll-behavior: contain;
+  flex: 1; min-width: 320px; overflow-x: hidden; overflow-y: auto; scrollbar-gutter: stable; overscroll-behavior: contain;
   background: var(--surface); padding: 20px 32px 48px;
 }
 .inbox-stage:has(.ext-acc.is-sticky-dock),
@@ -379,7 +379,7 @@
   border-left-color: var(--line);
 }
 .inbox-split .cx-inspector:not(.orca-sidebar-expanded) {
-  flex-shrink: 1; min-width: 300px;
+  flex-shrink: 1; min-width: 240px;
 }
 .inbox-stage.is-hidden-by-inspector { display: none; }
 .inbox-split .cx-inspector.orca-sidebar-expanded,

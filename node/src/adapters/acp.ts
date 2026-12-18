@@ -16,7 +16,7 @@
 import { extractToolCallDescription } from './background-helpers.ts'
 import { execFile } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { closeSync, mkdtempSync, openSync, readSync, rmSync, statSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -26,6 +26,8 @@ import {
   compactDiffToHunks,
   DEFAULT_TOOL_OUTPUT_MAX_BYTES,
   deriveDiffs,
+  extractSubagentIdsFromOutput,
+  subagentCallOf,
   utf8ByteLength,
   type AgentCapabilities,
   type AgentModeDecl,
@@ -67,7 +69,7 @@ import {
 import { encodeAcpElicitationAnswers, parseAcpElicitationForm } from './acp-elicitation.ts'
 import { parseSpawnFailureLine, spawnSupervisedProcess, type SupervisedProcess } from '../runtime/supervisor.ts'
 import type { OwnershipHandle, ProviderOwnershipJournal } from '../runtime/ownership-journal.ts'
-import { finalizeImportedEvents, normalizeImportedCwd, sanitizeImportedEvent } from '../discovery/transcript-import.ts'
+import { finalizeImportedEvents, findAntigravityTranscriptFile, isSafePathSegment, normalizeImportedCwd, sanitizeImportedEvent } from '../discovery/transcript-import.ts'
 import type {
   AgentAdapter,
   OpenOptions,
@@ -90,6 +92,7 @@ import type {
   ExecuteCommandOptions,
   ExecuteCommandResult,
   LiveCapabilitySnapshot,
+  SubagentListOutcome,
 } from './types.ts'
 import { stripLocalAttachments } from '../attachments.ts'
 import { evaluateBotToolPermission, extractAcpMcpCallTarget, extractNonMcpNativeTools, probeLiveMcpServerTools, resolveBotSafeRuntimeDirs, resolveBotWorkingDir, type ResolvedBotRuntime } from '../bot-executor-isolation.ts'
@@ -130,6 +133,70 @@ const DEFAULT_IDLE_RECLAIM_MS = (() => {
   const parsed = Number.parseInt(process.env.AA_CLI_IDLE_RECLAIM_MS || '', 10)
   return Number.isFinite(parsed) && parsed >= 10_000 ? parsed : 5 * 60_000
 })()
+/** Default idle reclaim TTL for long-lived interactive managed Bots (`chief`/`project`/`custom`): 6 hours (0 disables). */
+const DEFAULT_BOT_ACP_IDLE_RECLAIM_MS = (() => {
+  const raw = (process.env.AA_BOT_ACP_IDLE_RECLAIM_MS ?? '').trim()
+  if (raw === '0') return 0
+  const parsed = Number.parseInt(raw, 10)
+  return Number.isFinite(parsed) && parsed >= 10_000 ? parsed : 6 * 3_600_000
+})()
+/** Grace window after an interactive Bot's ACP session closes before stopping the isolated ACP host process (15 min). */
+const DEFAULT_BOT_ACP_HOST_GRACE_MS = 15 * 60_000
+/** Maximum number of concurrently cached isolated per-Bot ACP host processes before priority-LRU eviction of idle hosts. */
+const DEFAULT_MAX_ISOLATED_BOT_HOSTS = (() => {
+  const parsed = Number.parseInt(process.env.AA_MAX_ISOLATED_BOT_HOSTS || '', 10)
+  return Number.isFinite(parsed) && parsed >= 4 ? parsed : 12
+})()
+
+/** True when `rt` represents a long-lived interactive managed Bot (`chief` / `project` / `custom` / `external`). */
+export function isLongLivedInteractiveBotRuntime(
+  rt?: Pick<ResolvedBotRuntime, 'botKind' | 'executionMode'> | null,
+): boolean {
+  if (!rt) return false
+  return rt.botKind !== 'monitor' && rt.botKind !== 'reporter'
+}
+
+/** Resolve session & host idle reclaim timers for an ACP host (long-lived interactive Bots avoid 5+5 min churn). */
+export function resolveAcpIdleReclaimTimeouts(opts: {
+  idleReclaimMs?: number | undefined
+  botIdleReclaimMs?: number | undefined
+  isolatedBotRuntime?: Pick<ResolvedBotRuntime, 'botKind' | 'executionMode'> | undefined
+}): { sessionIdleMs: number; hostIdleMs: number } {
+  if (isLongLivedInteractiveBotRuntime(opts.isolatedBotRuntime)) {
+    if (opts.idleReclaimMs === 0) return { sessionIdleMs: 0, hostIdleMs: 0 }
+    const sessionIdleMs = opts.botIdleReclaimMs ?? DEFAULT_BOT_ACP_IDLE_RECLAIM_MS
+    if (sessionIdleMs <= 0) return { sessionIdleMs: 0, hostIdleMs: 0 }
+    return {
+      sessionIdleMs,
+      hostIdleMs: Math.min(sessionIdleMs, DEFAULT_BOT_ACP_HOST_GRACE_MS),
+    }
+  }
+  const base = opts.idleReclaimMs ?? DEFAULT_IDLE_RECLAIM_MS
+  return { sessionIdleMs: base, hostIdleMs: base }
+}
+
+/** Pick the lowest-priority, least-recently-used idle Bot host key to evict when the isolated pool reaches capacity. */
+export function pickIdleBotHostEvictionKey(
+  entries: readonly { key: string; botKind?: ResolvedBotRuntime['botKind'] | undefined; lastActivityAt: number; idle: boolean }[],
+): string | undefined {
+  const tierOf = (kind: ResolvedBotRuntime['botKind'] | undefined): number => {
+    if (kind === 'monitor' || kind === 'reporter') return 0
+    if (kind === 'custom' || kind === 'external') return 1
+    if (kind === 'project') return 2
+    if (kind === 'chief') return 3
+    return 1
+  }
+  let best: (typeof entries)[number] | undefined
+  for (const e of entries) {
+    if (!e.idle) continue
+    if (!best) { best = e; continue }
+    const td = tierOf(e.botKind) - tierOf(best.botKind)
+    if (td < 0 || (td === 0 && e.lastActivityAt < best.lastActivityAt)) {
+      best = e
+    }
+  }
+  return best?.key
+}
 /** How long to wait for child `close`/`exit` + stderr drain after `stdout`/`stdin` closes before force-reaping. */
 const DEFAULT_EXIT_GRACE_MS = 1_500
 /** Short wait after `exit` for `close` so buffered stderr chunks finish draining even if a grandchild leaked an fd. */
@@ -399,6 +466,64 @@ interface HistoryCapture {
   events: SessionEventDraft[]
   hasOpenTurn: boolean
   pendingUserChunks: string[]
+  toolParents?: Map<string, string[]>
+  subagentSpawns?: Map<string, { path: string[]; label?: string; childId?: string }>
+  linkedSubagents?: Set<string>
+}
+
+interface AcpSubagentEntry {
+  taskId: string
+  name?: string
+  parentId: string
+  depth: number
+  status: 'running' | 'done' | 'failed' | 'stopped'
+}
+
+interface AcpPendingSubagentSpawn {
+  path: string[]
+  label?: string
+  tool: string
+  asyncLaunch: boolean
+  childId?: string
+}
+
+function isAsyncSubagentLauncherTool(tool: string): boolean {
+  const norm = tool.toLowerCase().replace(/[^a-z0-9]/g, '')
+  return norm === 'invokesubagent' || norm === 'spawnagent' || norm === 'spawnsubagent'
+}
+
+function extractAcpExplicitAgentPath(u: Record<string, unknown>): string[] | undefined {
+  const meta = isRec(u['_meta']) ? u['_meta'] : undefined
+  const raw = Array.isArray(u['agentPath']) ? u['agentPath'] : Array.isArray(meta?.['agentPath']) ? meta['agentPath'] : undefined
+  if (!raw || raw.length === 0) return undefined
+  const out = raw.filter((x): x is string => typeof x === 'string' && x.trim() !== '').slice(0, 8)
+  return out.length > 0 ? out : undefined
+}
+
+function extractAcpParentCallId(u: Record<string, unknown>): string | undefined {
+  const meta = isRec(u['_meta']) ? u['_meta'] : undefined
+  const cand =
+    u['parentToolCallId'] ?? u['parentToolUseId'] ?? u['parent_tool_use_id']
+    ?? meta?.['parentToolCallId'] ?? meta?.['parentToolUseId'] ?? meta?.['parent_tool_use_id']
+  return typeof cand === 'string' && cand.trim() !== '' ? cand.trim().slice(0, 200) : undefined
+}
+
+function extractAcpChildSessionId(u: Record<string, unknown>, outputText?: string): string | undefined {
+  const meta = isRec(u['_meta']) ? u['_meta'] : undefined
+  for (const cand of [
+    u['childSessionId'], u['child_session_id'], u['conversationId'], u['conversation_id'],
+    u['subagentId'], u['subagent_id'], u['agentId'], u['agent_id'],
+    meta?.['childSessionId'], meta?.['child_session_id'], meta?.['conversationId'], meta?.['conversation_id'],
+  ]) {
+    if (typeof cand === 'string' && cand.trim() !== '') return cand.trim().slice(0, 200)
+  }
+  const fromRawOut = u['rawOutput'] !== undefined ? extractSubagentIdsFromOutput(u['rawOutput']) : []
+  if (fromRawOut.length > 0) return fromRawOut[0]
+  if (outputText) {
+    const fromText = extractSubagentIdsFromOutput(outputText)
+    if (fromText.length > 0) return fromText[0]
+  }
+  return undefined
 }
 
 interface CachedHistoryCapture {
@@ -456,11 +581,21 @@ function sanitizeAcpToolStart(u: Record<string, unknown>, fallbackCallId: string
   const input = serializeAcpRawInput(raw)
   const locations = extractAcpLocations(u['locations'])
   const rawName = typeof u['name'] === 'string' ? u['name'].trim() : ''
+  const metaObj = isRec(u['_meta']) ? u['_meta'] : undefined
+  const metaToolName = (
+    (typeof metaObj?.['toolName'] === 'string' && metaObj['toolName'].trim())
+    || (typeof metaObj?.['tool_name'] === 'string' && metaObj['tool_name'].trim())
+    || (isRec(metaObj?.['claudeCode']) && typeof metaObj['claudeCode']['toolName'] === 'string' && metaObj['claudeCode']['toolName'].trim())
+    || ''
+  )
+  const effectiveName = rawName || metaToolName
   const rawTitle = typeof u['title'] === 'string' ? u['title'].trim() : ''
-  const lazyMcp = rawName ? extractAcpMcpCallTarget(rawName, raw) : undefined
+  const lazyMcp = effectiveName ? extractAcpMcpCallTarget(effectiveName, raw) : undefined
+  // Prefer the canonical tool name (`name` / `_meta.toolName`) over display `title` so tools like
+  // `invoke_subagent` or `Agent` are never masked by a human title (e.g. "Codebase Researcher").
   const rawTool = lazyMcp
     ? lazyMcp.tool
-    : (rawTitle || rawName || (typeof u['kind'] === 'string' && u['kind'].trim() ? u['kind'].trim() : 'tool'))
+    : (effectiveName || rawTitle || (typeof u['kind'] === 'string' && u['kind'].trim() ? u['kind'].trim() : 'tool'))
   const rawKind = typeof u['kind'] === 'string' ? toolKind(u['kind']) : undefined
   const canon = canonicalizeToolStart(
     rawTool,
@@ -590,12 +725,19 @@ function buildAntigravityContinuationPrompt(errorReason: string, hadTurnActivity
     : `[System retry notice] The previous model call failed immediately due to a transient upstream API error (${cleanReason}). Please proceed with the user's latest request above.`
 }
 
-function buildAntigravitySandboxRecoveryPrompt(deniedTools: string, opts?: { readOnlyBlocked?: boolean }): string {
+function buildAntigravitySandboxRecoveryPrompt(
+  deniedTools: string,
+  opts?: { readOnlyBlocked?: boolean; stewardBlocked?: boolean; botKind?: string },
+): string {
   const clean = clampChars(deniedTools.replace(/\s+/g, ' ').trim(), 240)
+  if (opts?.stewardBlocked) {
+    const dispatchVia = opts.botKind === 'chief' ? '`project_dispatch` / `agent_send`' : '`agent_send`'
+    return `[System steward boundary notice] Your previous native tool call (${clean}) was blocked because you are operating in \`delegate_only\` steward mode: you MUST NOT directly read repository code, run research/web searches, edit code, run shell commands, or spawn native subagents. Do NOT retry native tools. Instead, call \`anywhere\` MCP (\`session_list(query=..., include_archived=true)\` to find reusable history, then ${dispatchVia} to dispatch to an execution session) or \`anywhere-memory\` MCP for Vault memory/docs, or reply concisely in text.`
+  }
   if (opts?.readOnlyBlocked) {
     return `[System sandbox notice] Your previous tool call (${clean}) was blocked because this Bot is currently configured in read-only permission mode (file writes and shell commands are disabled), which halted the step before you could reply. Do NOT retry mutating or shell calls. Continue using read-only tools or authorized \`anywhere\` and \`anywhere-memory\` MCP tools, or reply concisely in text explaining the read-only limitation.`
   }
-  return `[System sandbox notice] Your previous tool call (${clean}) was blocked by AnywhereAI's Bot security boundary (sensitive host credential/config/system paths and unbound personal MCP servers are denied), which halted the step before you could reply. Do NOT retry the blocked call. Continue using your native tools on allowed non-sensitive paths or your authorized \`anywhere\` and \`anywhere-memory\` MCP tools, or reply concisely in text explaining the limitation.`
+  return `[System sandbox notice] Your previous tool call (${clean}) was blocked by AnywhereAI's Bot security boundary (sensitive host credential/config/system paths and unbound personal MCP servers are denied), which halted the step before you could reply. Do NOT retry the blocked call. Continue using authorized \`anywhere\` and \`anywhere-memory\` MCP tools (or allowed non-sensitive workspace tools), or reply concisely in text explaining the limitation.`
 }
 
 /** Per-turn fork & cursor anchor metadata recorded on an ACP session (live or via `session/load` replay). */
@@ -853,6 +995,8 @@ class AcpSession implements AdapterSession {
   botDeniedToolsInAttempt: string[] = []
   /** True when the latest Bot denial in this attempt was due to read-only permission mode (not sensitive host path). */
   botDeniedReadOnlyInAttempt = false
+  /** True when the latest Bot denial in this attempt was due to `delegate_only` steward boundary enforcement. */
+  botDeniedStewardInAttempt = false
   /** True once non-whitespace assistant text arrived after the latest Bot-sandbox tool denial in this attempt. */
   producedTextSinceBotDenial = false
   /** Suppress replayed `session/update` frames while `session/load` is re-attaching an existing session. */
@@ -870,6 +1014,33 @@ class AcpSession implements AdapterSession {
   readonly toolCallDescriptions = new Map<string, string>()
   /** Live background tasks declared authoritatively via ACP `task_started` / `task_updated` / `task_ended` updates. */
   readonly bgTasks = new Set<string>()
+  /** Parent agentPath recorded when each tool call starts, so nested subagent updates resolve their exact path. */
+  readonly toolParents = new Map<string, string[]>()
+  /** Read-only subagent catalog (tool spawns + ACP agent tasks) exposed via `listSubagents()`. */
+  readonly subagentCatalog = new Map<string, AcpSubagentEntry>()
+  /** Maps spawning toolCallId -> resolved childId (conversationId / childSessionId / callId). */
+  readonly subagentCallToChild = new Map<string, string>()
+  /** Maps ACP taskId -> childId in `subagentCatalog`. */
+  readonly taskToChildId = new Map<string, string>()
+  /** Child IDs that already emitted `session_linked` (deduplicates tool spawn vs explicit `task_started`). */
+  readonly linkedSubagentIds = new Set<string>()
+  /** Task IDs that already emitted `task_started` (prevents duplicate task rows). */
+  readonly emittedAgentTaskIds = new Set<string>()
+  /** Child ACP session IDs routed into this parent session under their subagent `agentPath`. */
+  readonly linkedChildSessions = new Map<string, { childId: string; path: string[] }>()
+  /** In-flight subagent spawn tool calls awaiting completion or child ID discovery. */
+  readonly pendingSubagentSpawns = new Map<string, AcpPendingSubagentSpawn>()
+  /** Local Antigravity child transcript tailers (stopped on child completion or session close). */
+  readonly subagentTailers = new Map<string, { stop: () => void; bump: () => void }>()
+  /** Persistent incremental byte/line cursors for local Antigravity child tailers so re-attach on `send_message` never replays duplicates. */
+  readonly subagentTailerCursors = new Map<string, {
+    filePath?: string
+    byteOffset: number
+    partialLine: string
+    lineCount: number
+    totalBytesRead: number
+    pendingCalls: Array<{ callId: string; toolName: string; argsObj: unknown }>
+  }>()
   model: string | undefined
   effort: string | undefined
   config: ConfigOption[] = []
@@ -902,6 +1073,132 @@ class AcpSession implements AdapterSession {
     this.emitter = new DraftEmitter(sessionId, Date.now, { bufferEarly: true })
     this.host = host
     this.ownerProc = ownerProc
+  }
+
+  recordToolParent(callId: string, path: readonly string[]): void {
+    if (this.toolParents.size >= 512) {
+      const oldest = this.toolParents.keys().next().value
+      if (oldest !== undefined) this.toolParents.delete(oldest)
+    }
+    this.toolParents.set(callId, [...path])
+  }
+
+  registerSubagent(
+    childId: string,
+    parentPath: readonly string[],
+    opts: {
+      taskId?: string
+      toolCallId?: string
+      label?: string
+      status?: 'running' | 'done' | 'failed' | 'stopped'
+      background?: boolean
+      emitTask?: boolean
+    } = {},
+  ): void {
+    const cleanId = childId.trim().slice(0, 200)
+    if (!cleanId) return
+    const parentOwnerId = parentPath.length > 0 ? parentPath[parentPath.length - 1]! : this.sessionId
+    const existing = this.subagentCatalog.get(cleanId)
+    const taskId = opts.taskId ?? existing?.taskId ?? cleanId
+    const nextLabel = (opts.label?.trim() || existing?.name)?.slice(0, 200)
+    const nextStatus = opts.status ?? existing?.status ?? 'running'
+    this.subagentCatalog.set(cleanId, {
+      taskId,
+      ...(nextLabel ? { name: nextLabel } : {}),
+      parentId: existing?.parentId ?? parentOwnerId,
+      depth: existing?.depth ?? (parentPath.length + 1),
+      status: nextStatus,
+    })
+    this.taskToChildId.set(taskId, cleanId)
+    if (opts.toolCallId) {
+      this.subagentCallToChild.set(opts.toolCallId, cleanId)
+    }
+    this.linkedChildSessions.set(cleanId, { childId: cleanId, path: [...parentPath, cleanId] })
+    if (!this.linkedSubagentIds.has(cleanId)) {
+      this.linkedSubagentIds.add(cleanId)
+      this.emitter.emit({ kind: 'session_linked', parent: parentOwnerId, child: cleanId, via: 'tool_call' }, parentPath)
+    }
+    if (opts.emitTask && !this.emittedAgentTaskIds.has(taskId)) {
+      this.emittedAgentTaskIds.add(taskId)
+      this.emitter.emit({
+        kind: 'task_started',
+        taskId,
+        taskType: 'agent',
+        ...(nextLabel ? { description: nextLabel } : {}),
+        ...(opts.toolCallId ? { toolCallId: opts.toolCallId } : {}),
+        childSessionId: cleanId,
+        ...(this.model ? { model: this.model } : {}),
+        ...(this.effort ? { effort: this.effort } : {}),
+        ...(this.cwd ? { cwd: this.cwd } : {}),
+        background: opts.background ?? false,
+        stoppable: false,
+      }, parentPath)
+    }
+  }
+
+  markSubagentStatus(
+    childOrTaskId: string,
+    status: 'running' | 'done' | 'failed' | 'stopped',
+    opts: { summary?: string; emitTaskEnd?: boolean; parentPath?: readonly string[]; stopTailer?: boolean } = {},
+  ): void {
+    const childId = this.subagentCatalog.has(childOrTaskId)
+      ? childOrTaskId
+      : this.taskToChildId.get(childOrTaskId) ?? this.subagentCallToChild.get(childOrTaskId)
+    if (!childId) return
+    const rec = this.subagentCatalog.get(childId)
+    if (!rec) return
+    rec.status = status
+    if (status !== 'running' && opts.stopTailer !== false) {
+      const tailer = this.subagentTailers.get(childId)
+      if (tailer) {
+        try { tailer.stop() } catch { /* ignore */ }
+      }
+    }
+    if (status === 'running') {
+      this.emittedAgentTaskIds.add(rec.taskId)
+    } else if (opts.emitTaskEnd && this.emittedAgentTaskIds.delete(rec.taskId)) {
+      const finalStatus = status === 'done' ? 'completed' : status
+      const p = opts.parentPath ?? (this.linkedChildSessions.get(childId)?.path.slice(0, -1) ?? [])
+      this.emitter.emit({
+        kind: 'task_ended',
+        taskId: rec.taskId,
+        status: finalStatus,
+        ...(opts.summary ? { summary: opts.summary.slice(0, 4_000) } : {}),
+      }, p)
+    } else if (!opts.emitTaskEnd) {
+      this.emittedAgentTaskIds.delete(rec.taskId)
+    }
+  }
+
+  /** Stop all active local subagent tailers and clear transient per-session subagent state. */
+  stopSubagentTailers(opts: { clearCursors?: boolean; settleRunning?: 'stopped' | 'failed' } = {}): void {
+    for (const t of [...this.subagentTailers.values()]) {
+      try { t.stop() } catch { /* ignore */ }
+    }
+    this.subagentTailers.clear()
+    this.toolParents.clear()
+    this.pendingSubagentSpawns.clear()
+    if (opts.clearCursors) this.subagentTailerCursors.clear()
+    if (opts.settleRunning) {
+      for (const rec of this.subagentCatalog.values()) {
+        if (rec.status === 'running') rec.status = opts.settleRunning
+      }
+    }
+  }
+
+  async listSubagents(): Promise<SubagentListOutcome> {
+    const parentsWithKids = new Set<string>()
+    for (const r of this.subagentCatalog.values()) parentsWithKids.add(r.parentId)
+    const rows = [...this.subagentCatalog.entries()].map(([id, r]) => ({
+      id,
+      ...(r.name !== undefined ? { name: r.name } : {}),
+      mode: 'one-shot' as const,
+      activity: (r.status === 'running' ? 'running' : 'inactive') as 'running' | 'inactive',
+      parentId: r.parentId,
+      depth: r.depth,
+      hasChildren: parentsWithKids.has(id),
+    }))
+    return { supported: rows.length > 0, subagents: rows }
   }
 
   resetActiveTurnMeta(): void {
@@ -1031,6 +1328,9 @@ class AcpSession implements AdapterSession {
     if (category === 'permission_mode_blocked') {
       this.botDeniedReadOnlyInAttempt = true
     }
+    if (category === 'steward_delegation_required') {
+      this.botDeniedStewardInAttempt = true
+    }
     this.producedTextSinceBotDenial = false
   }
 
@@ -1077,6 +1377,8 @@ class AcpSession implements AdapterSession {
     this.turnHadActivity = false
     this.resetActiveTurnMeta()
     this.botDeniedToolsInAttempt = []
+    this.botDeniedReadOnlyInAttempt = false
+    this.botDeniedStewardInAttempt = false
     this.producedTextSinceBotDenial = false
     const wireAtts = stripLocalAttachments(attachments)
     this.emitter.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged', ...(origin ? { origin } : {}), ...(wireAtts ? { attachments: wireAtts } : {}) })
@@ -1163,10 +1465,15 @@ class AcpSession implements AdapterSession {
           if (haltedByBotSandbox) {
             const deniedSummary = [...new Set(deniedInAttempt)].join(', ')
             const readOnlyBlocked = this.botDeniedReadOnlyInAttempt
+            const stewardBlocked = this.botDeniedStewardInAttempt || this.botRuntime?.executionStance === 'delegate_only'
             if (sandboxRecoveryIdx < MAX_ANTIGRAVITY_SANDBOX_RECOVERY_ATTEMPTS && !this.dead && !rpc.closed) {
               this.calls.clear()
               this.toolCallDescriptions.clear()
-              const contPrompt = buildAntigravitySandboxRecoveryPrompt(deniedSummary, { readOnlyBlocked })
+              const contPrompt = buildAntigravitySandboxRecoveryPrompt(deniedSummary, {
+                readOnlyBlocked,
+                stewardBlocked,
+                botKind: this.botRuntime?.botKind,
+              })
               runAttempt([{ type: 'text', text: contPrompt }], retryIdx, sandboxRecoveryIdx + 1)
               return
             }
@@ -1174,9 +1481,11 @@ class AcpSession implements AdapterSession {
               kind: 'notice',
               tone: 'warn',
               code: 'E_BOT_TOOL_BLOCKED',
-              text: readOnlyBlocked
-                ? `当前 Bot 处于「仅只读」权限模式，已拦截写入或命令工具调用（${deniedSummary}）；如需执行修改或命令，请在 Bot 配置中切换权限模式。`
-                : `Bot 安全边界已拦截不允许的工具调用（${deniedSummary}）：仅拦截宿主机敏感凭据/系统配置路径及未授权的个人 MCP 服务；其他正常原生工具与已授权的 anywhere / anywhere-memory MCP 工具均可使用。`,
+              text: stewardBlocked
+                ? `管家调度边界已拦截引擎原生执行工具调用（${deniedSummary}）：当前 Bot 处于「仅调度不下场（delegate_only）」模式，具体读码、调研、改码与命令执行须通过 anywhere MCP 派给执行会话。`
+                : readOnlyBlocked
+                  ? `当前 Bot 处于「仅只读」权限模式，已拦截写入或命令工具调用（${deniedSummary}）；如需执行修改或命令，请在 Bot 配置中切换权限模式。`
+                  : `Bot 安全边界已拦截不允许的工具调用（${deniedSummary}）：仅拦截宿主机敏感凭据/系统配置路径及未授权的个人 MCP 服务；其他正常原生工具与已授权的 anywhere / anywhere-memory MCP 工具均可使用。`,
             })
           }
           this.clearRetryTimer()
@@ -1185,6 +1494,7 @@ class AcpSession implements AdapterSession {
           this.toolCallDescriptions.clear()
           this.botDeniedToolsInAttempt = []
           this.botDeniedReadOnlyInAttempt = false
+          this.botDeniedStewardInAttempt = false
           this.producedTextSinceBotDenial = false
           this.flushPendingErrorBanner()
           const endedDraft = this.emitter.emit({
@@ -1673,6 +1983,7 @@ class AcpSession implements AdapterSession {
 
       return { ok: false, error: `Unknown ACP command: /${cmd}` }
     } finally {
+      this.host.touchActivity()
       if (!this.running && !this.dead) this.scheduleIdle()
     }
   }
@@ -1694,6 +2005,7 @@ class AcpSession implements AdapterSession {
     this.calls.clear()
     this.bgTasks.clear()
     this.toolCallDescriptions.clear()
+    this.stopSubagentTailers({ clearCursors: true, settleRunning: 'stopped' })
     this.host.sessions.delete(this)
     if (wasRunning) {
       this.emitter.emit({ kind: 'turn_ended', outcome: { kind: 'aborted' } })
@@ -1722,8 +2034,12 @@ export interface AcpAdapterOptions {
   directSpawn?: boolean
   /** Optional remote transport (e.g. SSH stdio relay) — spawns the ACP CLI on a remote host instead of locally. */
   remote?: RemoteSpawnTransport
-  /** Reclaim idle ACP host process after this many ms with zero open sessions (0 disables; default 10 min). */
+  /** Reclaim idle ACP host process after this many ms with zero open sessions (0 disables; default 5 min for ordinary/worker sessions). */
   idleReclaimMs?: number
+  /** Reclaim idle interactive Bot ACP session after this many ms (0 disables; default 6 hours via `AA_BOT_ACP_IDLE_RECLAIM_MS`). */
+  botIdleReclaimMs?: number
+  /** Max isolated per-Bot ACP host processes kept warm before priority-LRU eviction of idle hosts (default 12). */
+  maxIsolatedBotHosts?: number
   /** Grace window (ms) to wait for child exit/close + stderr drain after stdout/stdin EOF before force-reaping (default 1500 ms). */
   exitGraceMs?: number
   /** Default working directory for host launch / catalog probes. */
@@ -1787,6 +2103,7 @@ class AcpHost {
   detectedVersion: string | undefined
   serverVersion: string | undefined
   openingCount = 0
+  lastActivityAt = Date.now()
   readonly sessions = new Set<AcpSession>()
   readonly historyCaptures = new Map<string, HistoryCapture>()
   readonly historyCache = new Map<string, CachedHistoryCapture>()
@@ -2016,8 +2333,16 @@ class AcpHost {
       || this.commandProbeCaptures.size > 0
   }
 
+  touchActivity(): void {
+    this.lastActivityAt = Date.now()
+  }
+
+  botKind(): ResolvedBotRuntime['botKind'] | undefined {
+    return this.opts.isolatedBotRuntime?.botKind
+  }
+
   sessionIdleReclaimMs(): number {
-    return this.opts.idleReclaimMs ?? DEFAULT_IDLE_RECLAIM_MS
+    return resolveAcpIdleReclaimTimeouts(this.opts).sessionIdleMs
   }
 
   cancelIdleReclaim(): void {
@@ -2029,7 +2354,7 @@ class AcpHost {
 
   scheduleIdleReclaim(): void {
     this.cancelIdleReclaim()
-    const ms = this.opts.idleReclaimMs ?? DEFAULT_IDLE_RECLAIM_MS
+    const ms = resolveAcpIdleReclaimTimeouts(this.opts).hostIdleMs
     if (ms <= 0) return
     if (this.hasActiveWork()) return
     if (!this.proc) return
@@ -2044,6 +2369,7 @@ class AcpHost {
 
   ensure(): Promise<AcpJsonRpcPeer> {
     this.cancelIdleReclaim()
+    this.touchActivity()
     if (this.rpc !== undefined && !this.rpc.closed) return Promise.resolve(this.rpc)
     this.starting ??= this.start().finally(() => { this.starting = undefined })
     return this.starting
@@ -2521,6 +2847,7 @@ class AcpHost {
         s.calls.clear()
         s.bgTasks.clear()
         s.toolCallDescriptions.clear()
+        s.stopSubagentTailers({ clearCursors: true, settleRunning: info.code === 0 && !info.signal && !info.stderr ? 'stopped' : 'failed' })
         this.sessions.delete(s)
         if (wasRunning) {
           const turnReason = clampChars(
@@ -3632,15 +3959,326 @@ class AcpHost {
     cap.hasOpenTurn = true
   }
 
+  private resolveAcpUpdateRoute(
+    sid: string,
+    u: Record<string, unknown>,
+    directSession: AcpSession | undefined,
+  ): { session: AcpSession | undefined; path: string[] } {
+    let s = directSession
+    let basePath: string[] = []
+    if (s === undefined) {
+      for (const cand of this.sessions) {
+        const linked = cand.linkedChildSessions.get(sid)
+        if (linked) {
+          s = cand
+          basePath = linked.path
+          break
+        }
+      }
+    }
+    if (s === undefined) return { session: undefined, path: [] }
+
+    const explicitPath = extractAcpExplicitAgentPath(u)
+    if (explicitPath !== undefined) {
+      const topId = explicitPath[0]!
+      if (!s.subagentCatalog.has(topId)) {
+        s.registerSubagent(topId, [], { status: 'running', emitTask: false })
+      }
+      return { session: s, path: explicitPath }
+    }
+
+    const parentCallId = extractAcpParentCallId(u)
+    if (parentCallId !== undefined) {
+      const mappedChild = s.subagentCallToChild.get(parentCallId) ?? parentCallId
+      const parentPrefix = s.toolParents.get(parentCallId) ?? basePath
+      if (!s.subagentCatalog.has(mappedChild)) {
+        const pending = s.pendingSubagentSpawns.get(parentCallId)
+        s.registerSubagent(mappedChild, parentPrefix, {
+          toolCallId: parentCallId,
+          ...(pending?.label ? { label: pending.label } : {}),
+          status: 'running',
+          emitTask: true,
+        })
+      }
+      return { session: s, path: [...parentPrefix, mappedChild] }
+    }
+
+    return { session: s, path: basePath }
+  }
+
+  private startAntigravitySubagentTailer(s: AcpSession, convId: string, childPath: readonly string[]): void {
+    if (!this.isAntigravity() || this.opts.remote !== undefined || s.dead) return
+    if (childPath.length === 0 || childPath.length > 3) return
+    if (!isSafePathSegment(convId) || convId.length < 3) return
+    const existing = s.subagentTailers.get(convId)
+    if (existing) {
+      existing.bump()
+      return
+    }
+    if (s.subagentTailers.size >= 16) return
+
+    const home = (process.env['AA_ANTIGRAVITY_HOME']?.trim() || '') || this.resolveHomeDir()
+    const appDataDir = this.antigravityAppDataDir()
+    const parentPath = childPath.slice(0, -1)
+    const lanePath = [...childPath]
+    let cursor = s.subagentTailerCursors.get(convId)
+    if (!cursor) {
+      if (s.subagentTailerCursors.size >= 64) {
+        const oldest = s.subagentTailerCursors.keys().next().value
+        if (oldest !== undefined) s.subagentTailerCursors.delete(oldest)
+      }
+      cursor = { byteOffset: 0, partialLine: '', lineCount: 0, totalBytesRead: 0, pendingCalls: [] }
+      s.subagentTailerCursors.set(convId, cursor)
+    }
+    const state = cursor
+    let stopped = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let missingTicks = 0
+    let idleTicks = 0
+    let completedQuietTicks = 0
+    let sawFinalReply = false
+    let emittedEnded = false
+    const startedAt = Date.now()
+    const MAX_TAIL_LINES = 2_000
+    const MAX_TAIL_BYTES = 8 * 1024 * 1024 // 8 MiB hard read ceiling per child transcript
+    const MAX_CHUNK_BYTES = 256 * 1024
+    const MAX_TAIL_AGE_MS = 30 * 60_000
+
+    const stop = (): void => {
+      if (stopped) return
+      stopped = true
+      if (timer !== undefined) clearTimeout(timer)
+      timer = undefined
+      s.subagentTailers.delete(convId)
+    }
+
+    const finish = (status: 'done' | 'failed' = 'done'): void => {
+      if (!emittedEnded && !s.dead) {
+        emittedEnded = true
+        s.markSubagentStatus(convId, status, { emitTaskEnd: true, parentPath, stopTailer: false })
+      }
+      stop()
+    }
+
+    const schedule = (delayMs: number): void => {
+      if (stopped || s.dead) { stop(); return }
+      timer = setTimeout(poll, delayMs)
+      timer.unref?.()
+    }
+
+    const processLine = (rawLine: string): void => {
+      const trimmed = rawLine.trim()
+      if (!trimmed) return
+      let rec: unknown
+      try { rec = JSON.parse(trimmed) } catch { return }
+      if (!isRec(rec)) return
+
+      const lineIdx = state.lineCount++
+      const source = typeof rec['source'] === 'string' ? rec['source'] : ''
+      const type = typeof rec['type'] === 'string' ? rec['type'] : ''
+      const recStatus = typeof rec['status'] === 'string' ? rec['status'].toUpperCase() : ''
+
+      if (source === 'MODEL' && type === 'PLANNER_RESPONSE') {
+        const recModel = typeof rec['model'] === 'string' && rec['model'].trim() ? rec['model'].trim() : undefined
+        if (recModel) s.emitter.emit({ kind: 'model', model: recModel }, lanePath)
+        const thinking = typeof rec['thinking'] === 'string' && rec['thinking'].trim() ? rec['thinking'] : undefined
+        if (thinking) s.emitter.emit({ kind: 'reasoning', content: { kind: 'text', text: clampLongText(thinking) } }, lanePath)
+        const content = typeof rec['content'] === 'string' && rec['content'] ? rec['content'] : typeof rec['response'] === 'string' ? rec['response'] : ''
+        if (content) s.emitter.emit({ kind: 'text_delta', text: clampLongText(content) }, lanePath)
+
+        const toolCalls = Array.isArray(rec['tool_calls']) ? rec['tool_calls'].filter(isRec) : []
+        for (let j = 0; j < toolCalls.length; j++) {
+          const rawCall = toolCalls[j]!
+          const toolName = typeof rawCall['name'] === 'string' && rawCall['name'].trim() ? rawCall['name'].trim() : 'tool'
+          const callId = typeof rawCall['id'] === 'string' && rawCall['id'].trim() ? rawCall['id'].trim().slice(0, 200) : `agy-sub-${lineIdx}-${j}`
+          const argsObj = rawCall['args']
+          const canon = canonicalizeToolStart(toolName, argsObj)
+          const inputStr = serializeAcpRawInput(argsObj)
+          state.pendingCalls.push({ callId, toolName, argsObj })
+          s.recordToolParent(callId, lanePath)
+          s.emitter.emit({
+            kind: 'tool_call_started',
+            callId,
+            tool: toolName,
+            toolKind: canon.toolKind,
+            ...(canon.title ? { title: canon.title } : {}),
+            ...(inputStr !== undefined ? { input: inputStr } : {}),
+            ...(canon.locations && canon.locations.length > 0 ? { locations: canon.locations } : {}),
+          }, lanePath)
+        }
+        if (toolCalls.length > 0 || recStatus === 'RUNNING') {
+          sawFinalReply = false
+        } else if (content.trim().length > 0) {
+          sawFinalReply = true
+        }
+      } else if (source === 'MODEL' && type === 'GENERIC') {
+        sawFinalReply = false
+        if (state.pendingCalls.length > 0) {
+          const pending = state.pendingCalls.shift()!
+          const rawOut = typeof rec['content'] === 'string' ? rec['content'] : ''
+          const bounded = rawOut ? boundText(rawOut, DEFAULT_TOOL_OUTPUT_MAX_BYTES, { mode: 'head-tail' }).text : ''
+          const diffs = compactAndBoundAcpDiffs(deriveDiffs(pending.toolName, pending.argsObj).map((d) => ({ path: d.path.slice(0, 4_096), oldText: d.oldText, newText: d.newText })))
+          const result = recStatus === 'ERROR' ? 'failed' : 'ok'
+          s.emitter.emit({
+            kind: 'tool_call_ended',
+            callId: pending.callId,
+            result,
+            ...(bounded ? { content: [{ type: 'text', text: bounded }] } : {}),
+            ...(diffs.length > 0 ? { diff: diffs } : {}),
+          }, lanePath)
+          const nestedCall = subagentCallOf(pending.toolName, pending.argsObj)
+          if (nestedCall?.action === 'spawn' && result === 'ok' && lanePath.length < 3) {
+            const nestedId = nestedCall.receivers[0] ?? extractSubagentIdsFromOutput(rawOut)[0]
+            if (nestedId && isSafePathSegment(nestedId) && nestedId.length >= 3 && !lanePath.includes(nestedId)) {
+              s.registerSubagent(nestedId, lanePath, {
+                toolCallId: pending.callId,
+                label: nestedCall.role ?? nestedCall.prompt,
+                status: 'running',
+                background: true,
+                emitTask: true,
+              })
+              this.startAntigravitySubagentTailer(s, nestedId, [...lanePath, nestedId])
+            }
+          }
+        }
+      }
+    }
+
+    const poll = (): void => {
+      if (stopped || s.dead) { stop(); return }
+      if (Date.now() - startedAt > MAX_TAIL_AGE_MS) { finish('done'); return }
+
+      if (!state.filePath) {
+        state.filePath = findAntigravityTranscriptFile(home, convId, appDataDir)
+        if (!state.filePath) {
+          missingTicks++
+          if (missingTicks >= 40) { stop(); return } // ~24s grace for file creation
+          schedule(600)
+          return
+        }
+      }
+
+      let st: { size: number }
+      try {
+        st = statSync(state.filePath)
+      } catch {
+        missingTicks++
+        if (missingTicks >= 40) { stop(); return }
+        schedule(600)
+        return
+      }
+
+      if (st.size < state.byteOffset) {
+        // File was truncated or recreated: reset incremental offset cleanly.
+        state.byteOffset = 0
+        state.partialLine = ''
+        state.pendingCalls.length = 0
+      }
+
+      if (st.size === state.byteOffset) {
+        idleTicks++
+        if (sawFinalReply && state.pendingCalls.length === 0) {
+          completedQuietTicks++
+          if (completedQuietTicks >= 3) { finish('done'); return }
+        }
+        if (idleTicks >= 180) { finish('done'); return } // ~2 min quiet
+        schedule(700)
+        return
+      }
+
+      const remainingBudget = MAX_TAIL_BYTES - state.totalBytesRead
+      if (remainingBudget <= 0 || state.lineCount >= MAX_TAIL_LINES) {
+        finish('done')
+        return
+      }
+
+      const toRead = Math.min(st.size - state.byteOffset, MAX_CHUNK_BYTES, remainingBudget)
+      let chunkText = ''
+      let fd: number | undefined
+      try {
+        fd = openSync(state.filePath, 'r')
+        const buf = Buffer.allocUnsafe(toRead)
+        const bytesRead = readSync(fd, buf, 0, toRead, state.byteOffset)
+        if (bytesRead <= 0) {
+          schedule(700)
+          return
+        }
+        state.byteOffset += bytesRead
+        state.totalBytesRead += bytesRead
+        chunkText = buf.subarray(0, bytesRead).toString('utf8')
+      } catch {
+        schedule(700)
+        return
+      } finally {
+        if (fd !== undefined) {
+          try { closeSync(fd) } catch { /* ignore */ }
+        }
+      }
+
+      idleTicks = 0
+      completedQuietTicks = 0
+      const combined = state.partialLine + chunkText
+      const parts = combined.split('\n')
+      const trailing = parts.pop() ?? ''
+      for (const line of parts) {
+        if (state.lineCount >= MAX_TAIL_LINES) break
+        processLine(line)
+      }
+      const trimmedTail = trailing.trim()
+      if (trimmedTail.startsWith('{') && trimmedTail.endsWith('}') && state.lineCount < MAX_TAIL_LINES) {
+        try {
+          JSON.parse(trimmedTail)
+          processLine(trimmedTail)
+          state.partialLine = ''
+        } catch {
+          state.partialLine = trailing.length <= 262_144 ? trailing : ''
+        }
+      } else {
+        state.partialLine = trailing.length <= 262_144 ? trailing : ''
+      }
+
+      if (state.lineCount >= MAX_TAIL_LINES || state.totalBytesRead >= MAX_TAIL_BYTES) {
+        finish('done')
+        return
+      }
+      // If more bytes remain unread beyond MAX_CHUNK_BYTES, drain promptly on the next tick.
+      schedule(state.byteOffset < st.size ? 100 : 600)
+    }
+
+    s.subagentTailers.set(convId, {
+      stop,
+      bump: () => {
+        idleTicks = 0
+        completedQuietTicks = 0
+        sawFinalReply = false
+        emittedEnded = false
+        s.markSubagentStatus(convId, 'running')
+      },
+    })
+    schedule(250)
+  }
+
   private captureHistoryUpdate(cap: HistoryCapture, u: Record<string, unknown>): void {
     const rawTs = parseEpochMs(u['timestamp'] ?? u['createdAt'] ?? u['created_at'])
     const evAt = rawTs ?? cap.lastAt ?? Date.now()
     if (rawTs !== undefined) cap.lastAt = Math.max(cap.lastAt ?? 0, rawTs)
-    const push = (body: Record<string, unknown>): void => {
+    cap.toolParents ??= new Map()
+    cap.subagentSpawns ??= new Map()
+    cap.linkedSubagents ??= new Set()
+
+    const explicitPath = extractAcpExplicitAgentPath(u)
+    const parentCallId = extractAcpParentCallId(u)
+    const evPath: string[] = explicitPath
+      ? explicitPath
+      : parentCallId
+        ? [...(cap.toolParents.get(parentCallId) ?? []), cap.subagentSpawns.get(parentCallId)?.childId ?? parentCallId]
+        : []
+
+    const push = (body: Record<string, unknown>, pathOverride?: readonly string[]): void => {
       cap.events.push({
         ...body,
         sessionId: cap.sessionId,
-        agentPath: [],
+        agentPath: [...(pathOverride ?? evPath)],
         receivedAt: evAt,
         source: { streamId: cap.streamId, seq: cap.seq++, index: 0 },
       } as unknown as SessionEventDraft)
@@ -3658,8 +4296,8 @@ class AcpHost {
       case 'agent_message_chunk': {
         const txt = textOf(u['content'])
         if (!txt) return
-        if (!cap.hasOpenTurn) {
-          push({ kind: 'turn_started' })
+        if (evPath.length === 0 && !cap.hasOpenTurn) {
+          push({ kind: 'turn_started' }, [])
           cap.hasOpenTurn = true
         }
         push({ kind: 'text_delta', text: clampLongText(txt) })
@@ -3668,19 +4306,20 @@ class AcpHost {
       case 'agent_thought_chunk': {
         const txt = textOf(u['content'])
         if (!txt) return
-        if (!cap.hasOpenTurn) {
-          push({ kind: 'turn_started' })
+        if (evPath.length === 0 && !cap.hasOpenTurn) {
+          push({ kind: 'turn_started' }, [])
           cap.hasOpenTurn = true
         }
         push({ kind: 'reasoning', content: { kind: 'text', text: clampLongText(txt) } })
         break
       }
       case 'tool_call': {
-        if (!cap.hasOpenTurn) {
-          push({ kind: 'turn_started' })
+        if (evPath.length === 0 && !cap.hasOpenTurn) {
+          push({ kind: 'turn_started' }, [])
           cap.hasOpenTurn = true
         }
         const tc = sanitizeAcpToolStart(u, `tc-${cap.seq}`)
+        cap.toolParents.set(tc.callId, evPath)
         push({
           kind: 'tool_call_started',
           callId: tc.callId,
@@ -3692,19 +4331,131 @@ class AcpHost {
           ...(tc.server ? { server: tc.server } : {}),
           ...(tc.toolName ? { toolName: tc.toolName } : {}),
         })
-        // Some ACP servers (e.g. Antigravity `agy` session/load) deliver completed tool calls directly in `tool_call`
-        // without a follow-up `tool_call_update`: emit the paired `tool_call_ended` so imported tools aren't stuck running.
-        if (isTerminalAcpToolStatus(u['status'])) {
+        const subCall = subagentCallOf(tc.tool, tc.raw ?? tc.input)
+        const subLabel = subCall?.role ?? subCall?.prompt ?? (tc.title && tc.title !== tc.tool ? tc.title : undefined)
+        const terminal = isTerminalAcpToolStatus(u['status'])
+        let endedText: string | undefined
+        if (terminal) {
           const dialectNorm = this.opts.dialect?.normalizeToolOutput?.(u) ?? {}
-          push(buildAcpToolEnded(tc.callId, u, dialectNorm, tc.raw))
+          const ended = buildAcpToolEnded(tc.callId, u, dialectNorm, tc.raw)
+          push(ended)
+          const contentArr = Array.isArray(ended['content']) ? ended['content'] : []
+          endedText = contentArr.map((c) => (isRec(c) && typeof c['text'] === 'string' ? c['text'] : '')).join('\n')
+        }
+        if (subCall?.action === 'spawn') {
+          const resolvedChild = subCall.receivers[0] ?? extractAcpChildSessionId(u, endedText) ?? (isAsyncSubagentLauncherTool(tc.tool) && !terminal ? undefined : tc.callId)
+          cap.subagentSpawns.set(tc.callId, { path: evPath, ...(subLabel ? { label: subLabel } : {}), ...(resolvedChild ? { childId: resolvedChild } : {}) })
+          if (resolvedChild && !cap.linkedSubagents.has(resolvedChild)) {
+            cap.linkedSubagents.add(resolvedChild)
+            const parentOwnerId = evPath.length > 0 ? evPath[evPath.length - 1]! : cap.sessionId
+            push({ kind: 'session_linked', parent: parentOwnerId, child: resolvedChild, via: 'tool_call' })
+            push({
+              kind: 'task_started',
+              taskId: resolvedChild,
+              taskType: 'agent',
+              toolCallId: tc.callId,
+              childSessionId: resolvedChild,
+              ...(subLabel ? { description: subLabel.slice(0, 2_000) } : {}),
+              background: isAsyncSubagentLauncherTool(tc.tool),
+              stoppable: false,
+            })
+            if (terminal && !isAsyncSubagentLauncherTool(tc.tool)) {
+              push({ kind: 'task_ended', taskId: resolvedChild, status: acpToolResultOf(u['status']) === 'failed' ? 'failed' : 'completed' })
+            }
+          }
         }
         break
       }
       case 'tool_call_update': {
-        if (!isTerminalAcpToolStatus(u['status'])) return
         const id = clampId(u['toolCallId'], `tc-${cap.seq}`)
+        const serializedInput = serializeAcpRawInput(u['rawInput'])
+        if (serializedInput !== undefined) {
+          push({ kind: 'tool_call_input', callId: id, input: serializedInput })
+        }
+        if (!isTerminalAcpToolStatus(u['status'])) return
         const dialectNorm = this.opts.dialect?.normalizeToolOutput?.(u) ?? {}
-        push(buildAcpToolEnded(id, u, dialectNorm, u['rawInput']))
+        const ended = buildAcpToolEnded(id, u, dialectNorm, u['rawInput'])
+        push(ended)
+        const spawn = cap.subagentSpawns.get(id)
+        if (spawn) {
+          const contentArr = Array.isArray(ended['content']) ? ended['content'] : []
+          const endedText = contentArr.map((c) => (isRec(c) && typeof c['text'] === 'string' ? c['text'] : '')).join('\n')
+          const resolvedChild = spawn.childId ?? extractAcpChildSessionId(u, endedText) ?? id
+          spawn.childId = resolvedChild
+          if (!cap.linkedSubagents.has(resolvedChild)) {
+            cap.linkedSubagents.add(resolvedChild)
+            const parentOwnerId = spawn.path.length > 0 ? spawn.path[spawn.path.length - 1]! : cap.sessionId
+            push({ kind: 'session_linked', parent: parentOwnerId, child: resolvedChild, via: 'tool_call' }, spawn.path)
+            push({
+              kind: 'task_started',
+              taskId: resolvedChild,
+              taskType: 'agent',
+              toolCallId: id,
+              childSessionId: resolvedChild,
+              ...(spawn.label ? { description: spawn.label.slice(0, 2_000) } : {}),
+              background: false,
+              stoppable: false,
+            }, spawn.path)
+          }
+          push({
+            kind: 'task_ended',
+            taskId: resolvedChild,
+            status: acpToolResultOf(u['status']) === 'failed' ? 'failed' : 'completed',
+          }, spawn.path)
+        }
+        break
+      }
+      case 'task_started': {
+        const taskId = typeof u['taskId'] === 'string' ? u['taskId'] : typeof u['task_id'] === 'string' ? u['task_id'] : undefined
+        if (taskId) {
+          const toolCallId = typeof u['toolCallId'] === 'string' ? u['toolCallId'] : typeof u['tool_use_id'] === 'string' ? u['tool_use_id'] : undefined
+          const rawType = typeof u['taskType'] === 'string' ? u['taskType'] : typeof u['task_type'] === 'string' ? u['task_type'] : 'other'
+          const taskType = rawType === 'agent' || rawType === 'shell' || rawType === 'tool' || rawType === 'workflow' ? rawType : 'other'
+          const desc = typeof u['description'] === 'string' && u['description'].trim() !== '' ? u['description'].slice(0, 2_000) : undefined
+          const childSessionId = taskType === 'agent' ? (extractAcpChildSessionId(u) ?? toolCallId ?? taskId) : undefined
+          if (taskType === 'agent' && childSessionId && !cap.linkedSubagents.has(childSessionId)) {
+            cap.linkedSubagents.add(childSessionId)
+            const parentOwnerId = evPath.length > 0 ? evPath[evPath.length - 1]! : cap.sessionId
+            push({ kind: 'session_linked', parent: parentOwnerId, child: childSessionId, via: 'tool_call' })
+          }
+          push({
+            kind: 'task_started',
+            taskId,
+            taskType,
+            ...(desc ? { description: desc } : {}),
+            ...(toolCallId ? { toolCallId } : {}),
+            ...(childSessionId ? { childSessionId } : {}),
+            background: u['background'] !== false,
+            stoppable: false,
+          })
+        }
+        break
+      }
+      case 'task_updated': {
+        const taskId = typeof u['taskId'] === 'string' ? u['taskId'] : typeof u['task_id'] === 'string' ? u['task_id'] : undefined
+        if (taskId) {
+          const st = typeof u['status'] === 'string' ? u['status'].toLowerCase() : undefined
+          if (st === 'completed' || st === 'done' || st === 'failed' || st === 'error' || st === 'stopped' || st === 'killed' || st === 'cancelled' || st === 'canceled') {
+            const finalStatus = st === 'completed' || st === 'done' ? 'completed' : st === 'failed' || st === 'error' ? 'failed' : 'stopped'
+            push({ kind: 'task_ended', taskId, status: finalStatus })
+          } else {
+            const desc = typeof u['description'] === 'string' ? u['description'].slice(0, 2_000) : typeof u['summary'] === 'string' ? u['summary'].slice(0, 2_000) : undefined
+            push({
+              kind: 'task_updated',
+              taskId,
+              ...(st === 'running' || st === 'pending' || st === 'paused' ? { status: st } : {}),
+              ...(desc ? { description: desc } : {}),
+            })
+          }
+        }
+        break
+      }
+      case 'task_ended': {
+        const taskId = typeof u['taskId'] === 'string' ? u['taskId'] : typeof u['task_id'] === 'string' ? u['task_id'] : undefined
+        if (taskId) {
+          const st = u['status'] === 'failed' ? 'failed' : u['status'] === 'stopped' ? 'stopped' : 'completed'
+          push({ kind: 'task_ended', taskId, status: st, ...(typeof u['summary'] === 'string' ? { summary: u['summary'].slice(0, 4_000) } : {}) })
+        }
         break
       }
       case 'plan': {
@@ -3779,15 +4530,23 @@ class AcpHost {
       return
     }
 
-    let s: AcpSession | undefined
+    let direct: AcpSession | undefined
     for (const cand of this.sessions) {
       if (cand.acpId === sid && cand.suppressReplay) {
-        s = cand
+        direct = cand
         break
       }
     }
-    s ??= this.byAcpId(sid)
-    if (this.handleSessionMetaUpdate(s, sid, u)) return
+    direct ??= this.byAcpId(sid)
+    if (direct !== undefined && this.handleSessionMetaUpdate(direct, sid, u)) return
+    const route = this.resolveAcpUpdateRoute(sid, u, direct)
+    const s = route.session
+    const path = route.path
+    const isRoot = path.length === 0
+    if (direct === undefined && s === undefined) {
+      this.handleSessionMetaUpdate(undefined, sid, u)
+      return
+    }
     if (s === undefined) return
 
     // Suppress historical replay frames while `session/load` attaches an already-imported live session,
@@ -3809,6 +4568,7 @@ class AcpHost {
 
     switch (u['sessionUpdate']) {
       case 'user_message_chunk': {
+        if (!isRoot) break
         const msgId = extractAcpMessageId(u)
         if (msgId) {
           if (!s.turnUserMessageId) s.turnUserMessageId = msgId
@@ -3817,12 +4577,16 @@ class AcpHost {
         break
       }
       case 'agent_message_chunk': {
+        const txt = textOf(u['content'])
+        if (!isRoot) {
+          if (txt) s.emitter.emit({ kind: 'text_delta', text: txt }, path)
+          break
+        }
         const msgId = extractAcpMessageId(u)
         if (msgId) {
           s.turnAgentMessageId = msgId
           s.turnEntityIds.add(msgId)
         }
-        const txt = textOf(u['content'])
         if (txt) {
           const isCandidateAgyBanner =
             s.running
@@ -3848,12 +4612,16 @@ class AcpHost {
         break
       }
       case 'agent_thought_chunk': {
+        const txt = textOf(u['content'])
+        if (!isRoot) {
+          if (txt) s.emitter.emit({ kind: 'reasoning', content: { kind: 'text', text: txt } }, path)
+          break
+        }
         const msgId = extractAcpMessageId(u)
         if (msgId) {
           s.turnThoughtMessageId = msgId
           s.turnEntityIds.add(msgId)
         }
-        const txt = textOf(u['content'])
         if (txt) {
           s.flushPendingErrorBanner()
           s.turnHadActivity = true
@@ -3862,16 +4630,21 @@ class AcpHost {
         break
       }
       case 'tool_call': {
-        s.flushPendingErrorBanner()
-        s.turnTailText = ''
-        s.turnHadActivity = true
-        const tc = sanitizeAcpToolStart(u, `tc-${randomUUID().slice(0, 8)}`)
-        s.turnEntityIds.add(tc.callId)
-        if (!tc.server) {
-          const rawToolName = typeof u['name'] === 'string' && u['name'].trim() ? u['name'].trim() : tc.tool
-          this.recordObservedNativeTool(s, rawToolName)
+        if (isRoot) {
+          s.flushPendingErrorBanner()
+          s.turnTailText = ''
+          s.turnHadActivity = true
         }
-        s.calls.add(tc.callId)
+        const tc = sanitizeAcpToolStart(u, `tc-${randomUUID().slice(0, 8)}`)
+        if (isRoot) {
+          s.turnEntityIds.add(tc.callId)
+          if (!tc.server) {
+            const rawToolName = typeof u['name'] === 'string' && u['name'].trim() ? u['name'].trim() : tc.tool
+            this.recordObservedNativeTool(s, rawToolName)
+          }
+          s.calls.add(tc.callId)
+        }
+        s.recordToolParent(tc.callId, path)
         const desc = extractToolCallDescription(u['rawInput'] ?? tc.input)
         if (desc) {
           if (s.toolCallDescriptions.size >= 256) s.toolCallDescriptions.delete(s.toolCallDescriptions.keys().next().value!)
@@ -3887,27 +4660,99 @@ class AcpHost {
           ...(tc.locations ? { locations: tc.locations } : {}),
           ...(tc.server ? { server: tc.server } : {}),
           ...(tc.toolName ? { toolName: tc.toolName } : {}),
-        })
-        if (isTerminalAcpToolStatus(u['status'])) {
-          s.calls.delete(tc.callId)
+        }, path)
+
+        const subCall = subagentCallOf(tc.tool, tc.raw ?? tc.input)
+        const subLabel = subCall?.role ?? subCall?.prompt ?? (tc.title && tc.title !== tc.tool ? tc.title : undefined)
+        const terminal = isTerminalAcpToolStatus(u['status'])
+        let endedText: string | undefined
+        if (terminal) {
+          if (isRoot) s.calls.delete(tc.callId)
           const dialectNorm = this.opts.dialect?.normalizeToolOutput?.(u) ?? {}
-          s.emitter.emit(buildAcpToolEnded(tc.callId, u, dialectNorm, tc.raw) as never)
+          const ended = buildAcpToolEnded(tc.callId, u, dialectNorm, tc.raw)
+          s.emitter.emit(ended as never, path)
+          const contentArr = Array.isArray(ended['content']) ? ended['content'] : []
+          endedText = contentArr.map((c) => (isRec(c) && typeof c['text'] === 'string' ? c['text'] : '')).join('\n')
+        }
+
+        if (subCall?.action === 'spawn') {
+          const asyncLaunch = isAsyncSubagentLauncherTool(tc.tool)
+          const resolvedChild = subCall.receivers[0] ?? extractAcpChildSessionId(u, endedText)
+          if (resolvedChild) {
+            s.pendingSubagentSpawns.set(tc.callId, { path: [...path], ...(subLabel ? { label: subLabel } : {}), tool: tc.tool, asyncLaunch, childId: resolvedChild })
+            const failed = terminal && acpToolResultOf(u['status']) === 'failed'
+            s.registerSubagent(resolvedChild, path, {
+              toolCallId: tc.callId,
+              ...(subLabel ? { label: subLabel } : {}),
+              status: failed ? 'failed' : (terminal && !asyncLaunch ? 'done' : 'running'),
+              background: asyncLaunch,
+              emitTask: true,
+            })
+            if (terminal && !asyncLaunch) {
+              s.markSubagentStatus(resolvedChild, failed ? 'failed' : 'done', { emitTaskEnd: true, parentPath: path })
+            } else if (!failed) {
+              this.startAntigravitySubagentTailer(s, resolvedChild, [...path, resolvedChild])
+            }
+          } else if (asyncLaunch && !terminal) {
+            // Defer catalog registration until `tool_call_update` delivers the spawned `conversationId` / `childSessionId`.
+            s.pendingSubagentSpawns.set(tc.callId, { path: [...path], ...(subLabel ? { label: subLabel } : {}), tool: tc.tool, asyncLaunch: true })
+          } else if (!terminal || acpToolResultOf(u['status']) !== 'failed') {
+            s.pendingSubagentSpawns.set(tc.callId, { path: [...path], ...(subLabel ? { label: subLabel } : {}), tool: tc.tool, asyncLaunch: false, childId: tc.callId })
+            s.registerSubagent(tc.callId, path, {
+              toolCallId: tc.callId,
+              ...(subLabel ? { label: subLabel } : {}),
+              status: terminal ? 'done' : 'running',
+              background: false,
+              emitTask: true,
+            })
+            if (terminal) {
+              s.markSubagentStatus(tc.callId, 'done', { emitTaskEnd: true, parentPath: path })
+            }
+          }
+        } else if (subCall?.action === 'send') {
+          for (const recId of subCall.receivers) {
+            const linked = s.linkedChildSessions.get(recId)
+            if (linked) {
+              s.markSubagentStatus(recId, 'running')
+              this.startAntigravitySubagentTailer(s, recId, linked.path)
+            }
+          }
+        } else if (subCall?.action === 'close' && terminal && acpToolResultOf(u['status']) !== 'failed') {
+          for (const recId of subCall.receivers) {
+            s.markSubagentStatus(recId, 'stopped', { emitTaskEnd: true })
+          }
         }
         break
       }
       case 'tool_call_update': {
-        s.flushPendingErrorBanner()
-        s.turnTailText = ''
-        s.turnHadActivity = true
+        if (isRoot) {
+          s.flushPendingErrorBanner()
+          s.turnTailText = ''
+          s.turnHadActivity = true
+        }
         const id = clampId(u['toolCallId'], `tc-${randomUUID().slice(0, 8)}`)
+        const toolPath = path.length > 0 ? path : (s.toolParents.get(id) ?? [])
         const raw = u['rawInput']
         const serializedInput = serializeAcpRawInput(raw)
         if (serializedInput !== undefined) {
-          s.emitter.emit({ kind: 'tool_call_input', callId: id, input: serializedInput })
+          s.emitter.emit({ kind: 'tool_call_input', callId: id, input: serializedInput }, toolPath)
           const desc = extractToolCallDescription(raw)
           if (desc) {
             if (s.toolCallDescriptions.size >= 256) s.toolCallDescriptions.delete(s.toolCallDescriptions.keys().next().value!)
             s.toolCallDescriptions.set(id, desc)
+          }
+          const pendingSpawn = s.pendingSubagentSpawns.get(id)
+          if (pendingSpawn) {
+            const subFromInput = subagentCallOf(pendingSpawn.tool, raw)
+            const nextLabel = subFromInput?.role ?? subFromInput?.prompt ?? desc
+            if (nextLabel) {
+              pendingSpawn.label = nextLabel
+              const cid = pendingSpawn.childId ?? s.subagentCallToChild.get(id)
+              if (cid) {
+                const rec = s.subagentCatalog.get(cid)
+                if (rec && !rec.name) rec.name = nextLabel.slice(0, 200)
+              }
+            }
           }
         }
         const dialectNorm = this.opts.dialect?.normalizeToolOutput?.(u) ?? {}
@@ -3929,10 +4774,10 @@ class AcpHost {
         const mergedOutput = contentText || dialectNorm.text || ''
         const terminal = isTerminalAcpToolStatus(u['status'])
         if (mergedOutput && !terminal) {
-          s.emitter.emit({ kind: 'tool_call_progress', callId: id, output: boundText(mergedOutput, DEFAULT_TOOL_OUTPUT_MAX_BYTES).text })
+          s.emitter.emit({ kind: 'tool_call_progress', callId: id, output: boundText(mergedOutput, DEFAULT_TOOL_OUTPUT_MAX_BYTES).text }, toolPath)
         }
         if (terminal) {
-          s.calls.delete(id)
+          if (toolPath.length === 0) s.calls.delete(id)
           if (diffs.length === 0 && raw !== undefined && raw !== null) {
             const derived = deriveDiffs(String(u['title'] ?? u['kind'] ?? 'edit').slice(0, 200), raw)
             for (const d of derived) diffs.push({ path: d.path.slice(0, 4_096), oldText: d.oldText, newText: d.newText })
@@ -3947,7 +4792,56 @@ class AcpHost {
             ...(bounded !== undefined ? { content: [{ type: 'text', text: bounded }] } : {}),
             ...(compactedDiffs.length > 0 ? { diff: compactedDiffs } : {}),
             ...(dialectNorm.exitCode !== undefined ? { exitCode: dialectNorm.exitCode } : {}),
-          })
+          }, toolPath)
+
+          const pendingSpawn = s.pendingSubagentSpawns.get(id)
+          if (pendingSpawn) {
+            s.pendingSubagentSpawns.delete(id)
+            const discoveredChild = pendingSpawn.asyncLaunch
+              ? (extractAcpChildSessionId(u, mergedOutput) ?? pendingSpawn.childId)
+              : (pendingSpawn.childId ?? extractAcpChildSessionId(u, mergedOutput))
+            if (discoveredChild) {
+              const spawnPath = pendingSpawn.path
+              const keepRunningAsync = pendingSpawn.asyncLaunch && result === 'ok' && discoveredChild !== id
+              s.registerSubagent(discoveredChild, spawnPath, {
+                toolCallId: id,
+                ...(pendingSpawn.label ? { label: pendingSpawn.label } : {}),
+                status: result === 'failed' ? 'failed' : (keepRunningAsync ? 'running' : 'done'),
+                background: keepRunningAsync,
+                emitTask: true,
+              })
+              if (keepRunningAsync) {
+                this.startAntigravitySubagentTailer(s, discoveredChild, [...spawnPath, discoveredChild])
+              } else {
+                s.markSubagentStatus(discoveredChild, result === 'failed' ? 'failed' : 'done', {
+                  ...(bounded ? { summary: bounded } : {}),
+                  emitTaskEnd: true,
+                  parentPath: spawnPath,
+                })
+              }
+            } else if (!pendingSpawn.asyncLaunch) {
+              s.registerSubagent(id, pendingSpawn.path, {
+                toolCallId: id,
+                ...(pendingSpawn.label ? { label: pendingSpawn.label } : {}),
+                status: result === 'failed' ? 'failed' : 'done',
+                background: false,
+                emitTask: true,
+              })
+              s.markSubagentStatus(id, result === 'failed' ? 'failed' : 'done', {
+                ...(bounded ? { summary: bounded } : {}),
+                emitTaskEnd: true,
+                parentPath: pendingSpawn.path,
+              })
+            }
+          } else if (result === 'ok') {
+            const updateToolName = typeof u['name'] === 'string' ? u['name'] : typeof u['title'] === 'string' ? u['title'] : ''
+            const updateSub = updateToolName ? subagentCallOf(updateToolName, raw) : undefined
+            if (updateSub?.action === 'close') {
+              for (const recId of updateSub.receivers) {
+                s.markSubagentStatus(recId, 'stopped', { emitTaskEnd: true })
+              }
+            }
+          }
         }
         break
       }
@@ -3963,6 +4857,20 @@ class AcpHost {
           const desc = typeof u['description'] === 'string' && u['description'].trim() !== '' ? u['description'].slice(0, 2_000) : fallbackDesc
           const nativeType = typeof u['nativeType'] === 'string' ? u['nativeType'].slice(0, 100) : undefined
           const persistent = u['persistent'] === true
+          const childSessionId = taskType === 'agent'
+            ? (extractAcpChildSessionId(u) ?? (toolCallId ? s.subagentCallToChild.get(toolCallId) : undefined) ?? toolCallId ?? taskId)
+            : undefined
+          if (taskType === 'agent' && childSessionId) {
+            s.registerSubagent(childSessionId, path, {
+              taskId,
+              ...(toolCallId ? { toolCallId } : {}),
+              ...(desc ? { label: desc } : {}),
+              status: 'running',
+              background: isBg,
+              emitTask: false,
+            })
+          }
+          s.emittedAgentTaskIds.add(taskId)
           s.emitter.emit({
             kind: 'task_started',
             taskId,
@@ -3970,11 +4878,15 @@ class AcpHost {
             ...(nativeType ? { nativeType } : {}),
             ...(desc ? { description: desc } : {}),
             ...(toolCallId ? { toolCallId } : {}),
+            ...(childSessionId ? { childSessionId } : {}),
             background: isBg,
             ...(persistent ? { persistent: true } : {}),
             // ACP does not implement targeted `stopTask`; marking false ensures UI exposes the manual-end fallback directly.
             stoppable: false,
-          })
+          }, path)
+          if (taskType === 'agent' && childSessionId) {
+            this.startAntigravitySubagentTailer(s, childSessionId, [...path, childSessionId])
+          }
         }
         break
       }
@@ -3985,8 +4897,9 @@ class AcpHost {
           if (st === 'completed' || st === 'done' || st === 'failed' || st === 'error' || st === 'stopped' || st === 'killed' || st === 'cancelled' || st === 'canceled') {
             s.bgTasks.delete(taskId)
             const finalStatus = st === 'completed' || st === 'done' ? 'completed' : st === 'failed' || st === 'error' ? 'failed' : 'stopped'
+            s.markSubagentStatus(taskId, finalStatus === 'completed' ? 'done' : finalStatus)
             const endSummary = typeof u['summary'] === 'string' ? u['summary'].slice(0, 16_384) : typeof u['description'] === 'string' ? u['description'].slice(0, 16_384) : undefined
-            s.emitter.emit({ kind: 'task_ended', taskId, status: finalStatus, ...(endSummary ? { summary: endSummary } : {}) })
+            s.emitter.emit({ kind: 'task_ended', taskId, status: finalStatus, ...(endSummary ? { summary: endSummary } : {}) }, path)
           } else {
             if (u['background'] === true) s.bgTasks.add(taskId)
             const desc = typeof u['description'] === 'string' ? u['description'].slice(0, 2_000) : typeof u['summary'] === 'string' ? u['summary'].slice(0, 2_000) : undefined
@@ -3996,7 +4909,7 @@ class AcpHost {
               ...(st === 'running' || st === 'pending' || st === 'paused' ? { status: st } : {}),
               ...(u['background'] === true ? { background: true } : {}),
               ...(desc ? { description: desc } : {}),
-            })
+            }, path)
           }
         }
         break
@@ -4006,17 +4919,20 @@ class AcpHost {
         if (taskId) {
           s.bgTasks.delete(taskId)
           const st = u['status'] === 'failed' ? 'failed' : u['status'] === 'stopped' ? 'stopped' : 'completed'
-          s.emitter.emit({ kind: 'task_ended', taskId, status: st, ...(typeof u['summary'] === 'string' ? { summary: u['summary'].slice(0, 4_000) } : {}) })
+          s.markSubagentStatus(taskId, st === 'completed' ? 'done' : st)
+          s.emitter.emit({ kind: 'task_ended', taskId, status: st, ...(typeof u['summary'] === 'string' ? { summary: u['summary'].slice(0, 4_000) } : {}) }, path)
         }
         break
       }
       case 'cursor_update': {
-        s.handleCursorUpdate(u)
+        if (isRoot) s.handleCursorUpdate(u)
         break
       }
       case 'session_rewound': {
-        const cid = typeof u['cursorId'] === 'string' ? u['cursorId'] : typeof u['cursor_id'] === 'string' ? u['cursor_id'] : undefined
-        if (cid) s.handleSessionRewound(cid)
+        if (isRoot) {
+          const cid = typeof u['cursorId'] === 'string' ? u['cursorId'] : typeof u['cursor_id'] === 'string' ? u['cursor_id'] : undefined
+          if (cid) s.handleSessionRewound(cid)
+        }
         break
       }
       case 'plan': {
@@ -4025,7 +4941,7 @@ class AcpHost {
           text: String(e['content'] ?? '').slice(0, 2_000),
           status: e['status'] === 'completed' ? 'done' as const : e['status'] === 'in_progress' ? 'running' as const : 'pending' as const,
         }))
-        s.emitter.emit({ kind: 'plan', entries })
+        s.emitter.emit({ kind: 'plan', entries }, path)
         break
       }
       case 'usage_update': {
@@ -4166,6 +5082,7 @@ class AcpHost {
           engine: s.botRuntime.executorEngine,
           permissionMode: s.planMode ? 'read' : s.mode,
           permissionModeId: s.planMode ? 'plan' : (s.modeId ?? s.botRuntime.permissionModeId),
+          ...(s.botRuntime.executionStance ? { executionStance: s.botRuntime.executionStance } : {}),
           ...(permissionKindForBot ? { acpToolKind: permissionKindForBot } : {}),
         })
         if (decision.action === 'allow') {
@@ -4420,6 +5337,7 @@ class AcpHost {
     rpc?.close()
     for (const s of [...this.sessions]) {
       s.cancelIdle()
+      s.clearRetryTimer()
       const wasRunning = s.running
       s.dead = true
       s.running = false
@@ -4432,6 +5350,7 @@ class AcpHost {
       s.calls.clear()
       s.bgTasks.clear()
       s.toolCallDescriptions.clear()
+      s.stopSubagentTailers({ clearCursors: true, settleRunning: 'stopped' })
       if (wasRunning) {
         s.emitter.emit({ kind: 'turn_ended', outcome: { kind: 'aborted' } })
       }
@@ -4840,7 +5759,7 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
       if (opts.botRuntime) {
         const rt = opts.botRuntime
         const authKeyFrag = (rt.providerAuth?.apiKey ?? rt.providerAuth?.authToken ?? '').slice(-6) || (rt.acpAuthMode ?? 'host_oauth')
-        const hostKey = `${rt.botId}\u0000${rt.configDir}\u0000${rt.botToken.slice(-8)}\u0000${authKeyFrag}`
+        const hostKey = `${rt.botId}\u0000${rt.configDir}\u0000${rt.botToken.slice(-8)}\u0000${authKeyFrag}\u0000${rt.executionStance ?? ''}`
         let bh = botHosts.get(hostKey)
         if (!bh) {
           for (const [k, prevHost] of [...botHosts.entries()]) {
@@ -4849,16 +5768,21 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
               void prevHost.close().catch(() => undefined)
             }
           }
-          // Prune completely idle botHosts when pool grows beyond 4 isolated hosts.
-          if (botHosts.size >= 4) {
-            for (const [k, prevHost] of [...botHosts.entries()]) {
-              const sess = (prevHost as unknown as { sessions?: Map<string, unknown> }).sessions
-              if (sess && sess.size === 0) {
-                botHosts.delete(k)
-                void prevHost.close().catch(() => undefined)
-                if (botHosts.size < 4) break
-              }
-            }
+          // Priority-LRU prune of idle botHosts when pool reaches capacity (`monitor`/`reporter` first, oldest first).
+          const maxBotHosts = Math.max(1, options.maxIsolatedBotHosts ?? DEFAULT_MAX_ISOLATED_BOT_HOSTS)
+          while (botHosts.size >= maxBotHosts) {
+            const evictKey = pickIdleBotHostEvictionKey(
+              [...botHosts.entries()].map(([k, prevHost]) => ({
+                key: k,
+                botKind: prevHost.botKind(),
+                lastActivityAt: prevHost.lastActivityAt,
+                idle: !prevHost.hasActiveWork(),
+              })),
+            )
+            if (!evictKey) break
+            const prevHost = botHosts.get(evictKey)
+            botHosts.delete(evictKey)
+            if (prevHost) void prevHost.close().catch(() => undefined)
           }
           bh = new AcpHost(spec, {
             ...options,
@@ -4878,6 +5802,7 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
           bh.onCapabilitiesChanged(notifyAdapterCapChanged)
           botHosts.set(hostKey, bh)
         }
+        bh.touchActivity()
         activeHost = bh
       }
       const acpMcpServers: Array<{ type: 'http'; name: string; url: string; headers: Array<{ name: string; value: string }> }> = opts.botRuntime
@@ -5064,17 +5989,24 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
           // Apply the Bot's configured native permissionModeId (e.g. Antigravity 'turbo' / 'auto' / 'accept-edits' / 'default' / 'plan')
           // or coarse permissionMode ('full' default | 'write' | 'read') while keeping `session/request_permission`
           // security boundary enforcement active on every call.
+          // CRITICAL: For `delegate_only` stewards on Antigravity (or ACP dialects with a `'default'` ask-before-edit/exec wire mode),
+          // override `'turbo'`/`'auto'` down to `'default'` so native edits and shell commands ALWAYS pass through
+          // `session/request_permission` (where `evaluateBotToolPermission` auto-allows authorized MCPs and denies native exec/edits).
+          const isDelegateOnly = opts.botRuntime.executionStance === 'delegate_only'
           const botTier = opts.botRuntime.permissionMode ?? 'full'
-          const requestedBotModeId = opts.botRuntime.permissionModeId ?? opts.modeId
+          const rawRequestedBotModeId = opts.botRuntime.permissionModeId ?? opts.modeId
+          const requestedBotModeId = isDelegateOnly && activeHost.isAntigravity()
+            ? (rawRequestedBotModeId === 'plan' ? 'plan' : 'default')
+            : rawRequestedBotModeId
           if (requestedBotModeId) {
-            s.mode = botTier
+            s.mode = isDelegateOnly ? 'read' : botTier
             try {
               await activeHost.applyModeId(s, requestedBotModeId, { updateTier: true })
             } catch {
-              await activeHost.applyPermissionMode(s, botTier)
+              await activeHost.applyPermissionMode(s, isDelegateOnly ? 'read' : botTier)
             }
           } else {
-            await activeHost.applyPermissionMode(s, botTier)
+            await activeHost.applyPermissionMode(s, isDelegateOnly ? 'read' : botTier)
           }
         } else {
           // Apply requested modeId / planMode, else dialect permission mode (unless resume/load already populated modeId).

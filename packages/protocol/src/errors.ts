@@ -90,6 +90,7 @@ export const ERROR_REGISTRY = {
   E_EXTERNAL_WAKE_TIMEOUT: spec(504, true, 'own', 'External Bot Routine Webhook wakeup timed out or the Bot did not call back via Remote MCP before the deadline.'),
   E_HUMAN_STOPPED: spec(409, false, 'own', 'Task, todo, or session was manually stopped by the user; autonomous Bot re-dispatch is blocked until a new user-initiated turn unlocks it.'),
   E_SESSION_HUMAN_ACTIVE: spec(409, true, 'own', 'Session is currently held by an active human lease; autonomous Bot write dispatches must wait or queue until the human lease releases.'),
+  E_WARM_SESSION_EXISTS: spec(409, false, 'own', 'An idle reusable warm session already exists for this task/todo; continue it via session="ses_xxx" or provide an explicit new_session_reason to force a new session.'),
 } as const satisfies Record<string, ErrorSpec>
 
 export type ErrorCode = keyof typeof ERROR_REGISTRY

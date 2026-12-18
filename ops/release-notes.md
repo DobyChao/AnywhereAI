@@ -1,15 +1,17 @@
-## AnywhereAI v0.1.7
+## AnywhereAI v0.1.8
 
 Personal, self-hosted AI chief of staff for work and life — across macOS, Windows, Linux, Android, iOS, and 24/7 Linux servers.
 
 ---
 
-### What's New in v0.1.7 / 更新内容
+### What's New in v0.1.8 / 更新内容
 
-- **System Worker Bots & Isolated Executor Improvements (`0090` / `0091`)**: Built-in Monitor and Reporter bots now dynamically follow Chief's executor, model, and effort configuration by default while supporting isolated CLI/ACP worker overrides. Restored dedicated DSH runtimes when switching isolated bots back (`bot_dsh_bindings`), routed Antigravity model/effort changes cleanly with queued/deferred feedback, and hardened executor token lifecycle against rotation races.
-- **Receipt Markdown Preservation & ACP Form Elicitation**: Added defensive Markdown boundary repair (`markdown-bound.ts`, `receiptMarkdown.ts`) and turn-slot isolation so sub-session receipt bubbles preserve headings, lists, code fences, and emphasis cleanly; added ACP `elicitation/create` structured form parsing (`oneOf` / `items.anyOf` with `_other` fields).
-- **Workbench Markdown Image Preview & OAuth2 In-Place Reconnect**: Right-hand workbench Markdown files now render local and SSH remote images over authenticated `/files/raw` with LRU caching, retry, zoom lightbox, and refresh invalidation; added in-place OAuth2 source reconnection (`OAuthReconnectBox`), Feishu/Slack connector hardening, structured circuit-breaker diagnostics, and onboarding Back navigation.
-- **Desktop Updater System Proxy Support**: Routed Desktop in-app updater and Web hot-updater downloads through Electron `net.request` with safe manual 3xx redirect handling so GitHub Releases downloads work reliably behind system proxies.
+- **Cross-Executor Steward Boundaries, ACP Keepalive & Wake Reliability (`0092`)**: Decoupled `bot_id` from `agent_id` for ACP/cross-agent stewards, fixed ACP steward completion-receipt wakeup drops with hard enqueue guards and startup self-healing, and added persistent interactive ACP keepalive with priority LRU pooling. Unified `delegate_only` steward boundaries across DSH, Claude, Codex, and Antigravity with per-turn `steward_anchor` drift correction, runtime hard fences, CJK/mixed-language session routing reuse, `session="new"` soft guards, `git_common_dir` / `legacy_root_paths` session preservation, and Web execution-stance settings.
+- **Sub-Agent Tool Rendering & Read-Only Inspector Across All Agents**: Fixed end-to-end sub-agent tool display and read-only right-sidebar inspection across Antigravity/ACP, Claude Code, and Codex, including path-traversal hardening and incremental `source.seq` synchronization.
+- **Session Scroll Memory & Wider Resizable Inspector**: Remembered and restored per-session reading scroll positions independently across session switches; expanded the horizontal drag-resize range for the Chat and Inbox right-hand Inspector.
+- **Windows In-App Self-Update & Directory Browser Fixes**: Resolved four root causes behind silent exits when clicking restart after a Windows online update (case-duplicate env keys crashing PowerShell/.NET, premature exit before handoff handshake, child/embedded-PG lock release, and `cmd.exe` fallback with zero-traffic retry); fixed Windows project directory browser duplicate/junction entries and added a `This PC` drive-switching hierarchy.
+- **Permanent Delete, Project Agent Override & Observer Session Filter (#37)**: Added permanent delete for direct sessions and projects (preserving archive history, local code, and Vault docs); fixed overriding a project's default Agent when creating new sessions or proposals; filtered `claude-mem` and other background plugin observer sessions by default during external session import with a toggle and `-keyword` exclusion syntax.
+- **macOS Topbar & Update Convergence Polish**: Fixed macOS `hiddenInset` traffic-light overlap with top-left controls and fullscreen synchronization; fixed post-restart server update state convergence in one-click updates and tuned periodic/focus/wake update checks.
 
 ---
 

@@ -4,11 +4,13 @@
  *  flight) is recorded as `unknown` and is NEVER re-sent automatically (dev-standards §4.7) - the caller must verify and use a new clientMessageId.
  */
 import { randomUUID, createHash } from 'node:crypto'
-import { ProtocolError, QUEUE_LIMIT, FEATURES, LeaseTakenDetailsSchema, utf8ByteLength, LIMITS, isSuperAgentEligibleForMcp, isBuiltinMonitorBotName, isBuiltinReporterBotName, ENGINE_PERMISSION_CATALOGS, isNativePermissionMode, nativeModeForTier, permissionCatalogFor, tierForNativeMode, toolArgs, toolPaths, deliveryCapabilitiesOf, isUserQueueOrigin, type AgentDeliveryCapabilities, type AskMode, type BotExecutionMode, type BotPermissionMode, type BotRegistryRecord, type BotSwitchModeRequest, type BotSwitchModeResult, type DeliveryMode, type SessionMeta, type SessionQueueState, type DeliverParams, type DeliverResult, type NodeHello, type LiveSessionReport, type SessionStatusReport, type SessionEventDraft, type MethodName, type ParamsOf, type ResultOf, type Presence, type AgentCatalog, type AgentDecl, type ToolDecl, type JsonValue } from '@anywhereai/protocol'
+import { projectConfigDocPath } from '@anywhereai/docs'
+import { ProtocolError, QUEUE_LIMIT, FEATURES, LeaseTakenDetailsSchema, utf8ByteLength, LIMITS, isSuperAgentEligibleForMcp, isBuiltinMonitorBotName, isBuiltinReporterBotName, ENGINE_PERMISSION_CATALOGS, isNativePermissionMode, nativeModeForTier, permissionCatalogFor, tierForNativeMode, toolArgs, toolPaths, deliveryCapabilitiesOf, isUserQueueOrigin, type AgentDeliveryCapabilities, type AskMode, type BotExecutionMode, type BotExecutionStance, type BotPermissionMode, type BotRegistryRecord, type BotSwitchModeRequest, type BotSwitchModeResult, type DeliveryMode, type SessionMeta, type SessionQueueState, type DeliverParams, type DeliverResult, type NodeHello, type LiveSessionReport, type SessionStatusReport, type SessionEventDraft, type MethodName, type ParamsOf, type ResultOf, type Presence, type AgentCatalog, type AgentDecl, type ToolDecl, type JsonValue } from '@anywhereai/protocol'
 import { executeBotFallbackToDefault, executeBotModeSwitch, replayPendingRebindQueuesForDevice } from '../bots/switch.ts'
 import { loadActiveBuiltinBotPrompt } from '../bots/builtin-rules.ts'
 import { expectedMemoryToolsForKind } from '../bots/memory-mcp.ts'
 import { resolveBotEffectiveTools } from '../bots/capabilities.ts'
+import { buildUnifiedRoleContract, resolveEffectiveExecutionStance, type ProjectContractMeta } from '../bots/contract.ts'
 import { MessageLedger } from '../chief/ledger.ts'
 import { markCardReworkingForDispatch } from '../proposals/service.ts'
 import type { DigestService } from '../digest/service.ts'
@@ -516,10 +518,14 @@ export class Hub {
   externalBots: import('../bots/external.ts').ExternalBotService | undefined
   /** Per-session incremental injection hash cache for non-DSH executors (local CLI/ACP). */
   private readonly hubInjectionState = new Map<string, { contractHash?: string | undefined; sectionHashes: Record<string, string> }>()
+  /** Tracks consecutive non-MCP native tool invocations per Bot session so `delegate_only` stewards receive an automatic next-turn corrective nudge on drift. */
+  private readonly botNativeToolDrift = new Map<string, { count: number; tools: string[] }>()
   /** In-memory cache of active per-Bot isolated executor bearer tokens (`claude`/`codex`/`antigravity`), revoked on switch or delete. */
   private readonly executorBotTokens = new Map<string, { token: string; tokenId: string; deviceId: string; engine: 'claude' | 'codex' | 'antigravity' }>()
   /** Tracks which isolated Bot sessions (`local-cli`/`acp`) have already had `botRuntime` hydrated on the device's current live link. */
   private readonly hydratedBotSessionLinks = new Map<string, { link: DeviceLink; botId: string; deviceId: string; agentId: string }>()
+  /** Sliding-window counter for transient Bot executor delivery errors (`E_AGENT_UNAVAILABLE` / `E_OUTCOME_UNKNOWN`) before tripping circuit breaker. */
+  private readonly transientBotFailureCounts = new Map<string, { count: number; firstAt: number; lastAt: number }>()
   /** Optional hook set by boot to kick the wake dispatcher when a Bot recovers from circuit_open or switches host. */
   onBotExecutorRecovered: ((botId: string) => void) | undefined
   /** User-configured custom prompt rules for built-in background bots (monitor / reporter). */
@@ -585,8 +591,27 @@ export class Hub {
         for (const e of c.events) d.fanout.publish(c.sessionId, { type: 'event', event: e })
         // Detect mid-run auth expiration or process crash/disconnect on non-DSH Bot executors and trip circuit breaker!
         if (this.botRegistry && c.meta.worker !== true && c.meta.kind !== 'ask-fork') {
+          const isManagedBotSession = Boolean(c.meta.botId)
           for (const e of c.events) {
             if (Array.isArray(e.agentPath) && e.agentPath.length > 0) continue
+            if (isManagedBotSession && e.kind === 'notice' && (e.code === 'E_ACP_RESUME_FALLBACK' || e.code === 'E_CODEX_RESUME_FALLBACK')) {
+              this.clearSessionInjectionState(c.sessionId)
+            }
+            if (isManagedBotSession && e.kind === 'turn_started') {
+              this.botNativeToolDrift.delete(c.sessionId)
+            }
+            if (isManagedBotSession && e.kind === 'tool_call_started') {
+              const rawName = String(e.rawTool ?? e.tool ?? '').trim()
+              const lowerName = rawName.toLowerCase()
+              const isMcp = Boolean(e.mcpServer) || lowerName.startsWith('mcp__') || lowerName.startsWith('mcp_') || lowerName === 'call_mcp_tool'
+              const isMeta = lowerName === 'ask_user' || lowerName === 'ask_question' || lowerName === 'askuserquestion' || lowerName === 'read_own_chat' || lowerName === 'update_steps'
+              if (rawName && !isMcp && !isMeta) {
+                const cur = this.botNativeToolDrift.get(c.sessionId) ?? { count: 0, tools: [] }
+                cur.count += 1
+                if (cur.tools.length < 12 && !cur.tools.includes(rawName)) cur.tools.push(rawName)
+                this.botNativeToolDrift.set(c.sessionId, cur)
+              }
+            }
             if (e.kind === 'turn_ended' && e.outcome.kind === 'failed') {
               const fc = e.outcome.failure
               const reason = e.outcome.reason || `turn failed (${fc})`
@@ -735,12 +760,20 @@ export class Hub {
       void replayPendingRebindQueuesForDevice(this, deviceId).catch((err: unknown) => {
         this.log.warn({ deviceId, err: err instanceof Error ? err.message : String(err) }, 'pending rebind queue replay failed')
       })
+      void this.recoverOfflineCircuitBreakersForDevice(deviceId).catch((err: unknown) => {
+        this.log.warn({ deviceId, err: err instanceof Error ? err.message : String(err) }, 'offline circuit breaker auto-recovery failed')
+      })
     }
   }
   private fireReconnect(deviceId: string): void {
     if (this.shuttingDown) return
     if (this.pendingSessionConfigs.size > 0) {
       this.schedulePendingConfigFlushForDevice(deviceId)
+    }
+    if (this.botRegistry) {
+      void this.recoverOfflineCircuitBreakersForDevice(deviceId).catch((err: unknown) => {
+        this.log.warn({ deviceId, err: err instanceof Error ? err.message : String(err) }, 'offline circuit breaker auto-recovery on reconnect failed')
+      })
     }
     for (const l of this.reconnectListeners) { try { l(deviceId) } catch (e) { this.log.error({ err: (e as Error).message }, 'reconnect listener failed') } }
   }
@@ -1458,6 +1491,7 @@ export class Hub {
       let pendingInjectionState: { contractHash: string; sectionHashes: Record<string, string> } | undefined
       if (s.bot_id && s.executor_kind && s.executor_kind !== 'dsh-builtin' && this.botInjection) {
         const prevInj = this.hubInjectionState.get(sessionId) ?? { sectionHashes: {} }
+        const drift = this.botNativeToolDrift.get(sessionId)
         const bundle = await this.botInjection.prepare(
           s.bot_id,
           {
@@ -1468,10 +1502,12 @@ export class Hub {
             clientState: {
               ...(prevInj.contractHash ? { contractHash: prevInj.contractHash } : {}),
               sectionHashes: prevInj.sectionHashes,
+              ...(drift && drift.count > 0 ? { nativeToolDriftCount: drift.count, recentNativeTools: drift.tools } : {}),
             },
           },
           { kind: 'admin' },
         )
+        if (drift && drift.count >= 2) this.botNativeToolDrift.delete(sessionId)
         preparedReceiptId = bundle.receiptId
         const nextHashes: Record<string, string> = { ...prevInj.sectionHashes }
         for (const delta of bundle.contextDeltas) nextHashes[delta.kind] = delta.hash
@@ -1606,6 +1642,9 @@ export class Hub {
         postTasks.push(restoreConsumedUserTurnReports(this.db, consumedReportIds, this.nowMs()).catch(() => undefined))
       }
       await Promise.all(postTasks)
+      if (status === 'landed' && s.bot_id) {
+        this.transientBotFailureCounts.delete(s.bot_id)
+      }
       // Run after `store.setQueue` so the final SSE `meta` broadcast reflects both updated queue count and human lease state.
       if (status === 'landed' && input.origin?.kind === 'user') {
         await this.onHumanMessageDelivered(s, {
@@ -1628,19 +1667,28 @@ export class Hub {
         && (s.executor_kind === 'local-cli' || s.executor_kind === 'acp')
         && e instanceof ProtocolError
         && e.code !== 'E_BOT_CIRCUIT_OPEN'
-        && (
-          e.code === 'E_DEVICE_OFFLINE'
-          || e.code === 'E_OUTCOME_UNKNOWN'
-          || e.code === 'E_AGENT_UNAVAILABLE'
-          || e.code === 'E_UNAUTHENTICATED'
-          || e.code === 'E_CAPABILITY_UNSUPPORTED'
-        )
       ) {
         const detailStr = e.details ? JSON.stringify(e.details) : ''
         const causeCode = e.code === 'E_CAPABILITY_UNSUPPORTED' && detailStr.includes('executor_not_authenticated')
           ? 'E_UNAUTHENTICATED'
           : e.code
-        await this.tripBotCircuitBreakerForRuntimeFailure(s.bot_id, sessionId, causeCode, e.message).catch(() => undefined)
+        // Hard security / auth / capability errors MUST trip the circuit breaker immediately (zero-tolerance fail-closed).
+        if (causeCode === 'E_UNAUTHENTICATED' || causeCode === 'E_CAPABILITY_UNSUPPORTED') {
+          await this.tripBotCircuitBreakerForRuntimeFailure(s.bot_id, sessionId, causeCode, e.message).catch(() => undefined)
+        } else if (causeCode === 'E_AGENT_UNAVAILABLE' || causeCode === 'E_OUTCOME_UNKNOWN') {
+          // Transient cold-start / spawn errors require 3 consecutive failures within 5 min before tripping circuit_open
+          // so a single ACP cold-start hiccup does not freeze all future wakes.
+          const count = this.recordTransientBotFailure(s.bot_id)
+          if (count >= 3) {
+            await this.tripBotCircuitBreakerForRuntimeFailure(s.bot_id, sessionId, causeCode, e.message).catch(() => undefined)
+          } else {
+            this.log.warn(
+              { botId: s.bot_id, sessionId, causeCode, transientCount: count, threshold: 3, err: e.message },
+              'transient Bot executor delivery failure; holding circuit breaker closed pending retry',
+            )
+          }
+        }
+        // Pre-turn `E_DEVICE_OFFLINE` intentionally does NOT trip circuit_open: WakeDispatcher defers and replays on reconnect.
       }
       throw e
     }
@@ -5409,6 +5457,63 @@ export class Hub {
     this.hubInjectionState.delete(sessionId)
   }
 
+  private recordTransientBotFailure(botId: string): number {
+    const now = this.nowMs()
+    const windowMs = 5 * 60_000
+    const prev = this.transientBotFailureCounts.get(botId)
+    if (!prev || now - prev.firstAt > windowMs) {
+      this.transientBotFailureCounts.set(botId, { count: 1, firstAt: now, lastAt: now })
+      return 1
+    }
+    const next = { count: prev.count + 1, firstAt: prev.firstAt, lastAt: now }
+    this.transientBotFailureCounts.set(botId, next)
+    return next.count
+  }
+
+  /**
+   * Auto-recover Bots whose circuit breaker was opened SOLELY by a host device disconnect (`E_DEVICE_OFFLINE`)
+   * once that host device reconnects cleanly with the target executor declared ready.
+   * Never clears auth, capability, MCP probe, or isolation breakers.
+   */
+  async recoverOfflineCircuitBreakersForDevice(deviceId: string): Promise<number> {
+    if (!this.botRegistry || this.shuttingDown || !this.isOnline(deviceId)) return 0
+    const dev = await this.auth.getDevice(deviceId).catch(() => undefined)
+    if (!dev || dev.revoked_at !== null) return 0
+    const hello = dev.node_hello as NodeHello | null | undefined
+    const agents = hello?.agents ?? []
+    const bots = await this.botRegistry.listBots({ includeDeleted: false }).catch(() => [])
+    let recovered = 0
+    for (const bot of bots) {
+      if (bot.hostDeviceId !== deviceId) continue
+      if (bot.runtimeHealth !== 'circuit_open' && bot.circuitBreaker?.open !== true) continue
+      const isOfflineCause = bot.circuitBreaker?.causeCode === 'E_DEVICE_OFFLINE'
+        || (!bot.circuitBreaker?.causeCode && typeof bot.circuitBreaker?.reason === 'string' && bot.circuitBreaker.reason.startsWith('E_DEVICE_OFFLINE:'))
+      if (!isOfflineCause) continue
+      const targetAgentId = bot.hostAgentId ?? bot.id
+      const decl = agents.find((a) => a.id === targetAgentId)
+      const hasIsolatedAuth = Boolean(bot.executorAuth?.configured)
+      const ready = decl !== undefined && (decl.state === 'ready' || (hasIsolatedAuth && decl.state !== 'unavailable'))
+      if (!ready) continue
+      await this.botRegistry.clearCircuitBreaker(bot.id)
+      this.transientBotFailureCounts.delete(bot.id)
+      recovered++
+      if (bot.primarySessionId) {
+        await this.store.append(null, bot.primarySessionId, [{
+          sessionId: bot.primarySessionId,
+          agentPath: [],
+          kind: 'notice',
+          tone: 'info',
+          code: 'E_BOT_EXECUTOR_RECOVERED',
+          text: '主机设备已重新上线，执行器连接已自动恢复，排队中的待办/回执唤醒将自动继续。',
+          receivedAt: this.nowMs(),
+        }]).catch(() => undefined)
+      }
+      this.log.info({ botId: bot.id, deviceId, targetAgentId }, 'auto-recovered E_DEVICE_OFFLINE bot circuit breaker after host reconnect')
+      this.onBotExecutorRecovered?.(bot.id)
+    }
+    return recovered
+  }
+
   /** Trip a non-DSH Bot's circuit breaker idempotently on mid-run disconnect, process crash, or auth expiration. */
   private async tripBotCircuitBreakerForRuntimeFailure(
     botId: string,
@@ -5422,9 +5527,11 @@ export class Hub {
     if (bot.executorKind !== 'local-cli' && bot.executorKind !== 'acp') return
     if (bot.runtimeHealth === 'circuit_open' || bot.circuitBreaker?.open === true) return
 
+    this.transientBotFailureCounts.delete(botId)
     const fullReason = `${causeCode}: ${reason}`.slice(0, 900)
     await this.botRegistry.tripCircuitBreaker(botId, {
       code: 'E_BOT_CIRCUIT_OPEN',
+      causeCode,
       reason: fullReason,
     })
     if (sessionId) {
@@ -5690,36 +5797,69 @@ export class Hub {
       persistedDeclared: bot.declaredCapabilities,
       botKind: bot.kind,
     }).tools
-    let systemContract: string
-    if (bot.kind === 'monitor') {
-      const customRule = await loadActiveBuiltinBotPrompt(this.db, 'monitor').catch(() => '')
-      systemContract = [
-        `你是 AnywhereAI 信息源整理后台 Bot "${bot.name}" (bot_id=${bot.id}, kind=monitor)，运行在只读隔离执行器 (${engine}) 中。`,
-        `职责：按信息源窗口提取有价值的待办、笔记补丁或任务候选；严禁向用户提问或执行本地命令。`,
-        `[MCP 优先与只读边界] 必须通过 anywhere-memory MCP (doc_list/doc_read/memory_read) 读取文档库上下文，必须通过 anywhere MCP (source_window_get/candidate_write/notify_anywhere 等) 读取窗口并提交候选；严禁修改本地或文档库文件，严禁调用终端命令。`,
-        customRule ? `用户附加规则：\n${customRule.slice(0, 1500)}` : '',
-      ].filter(Boolean).join('\n')
-    } else if (bot.kind === 'reporter') {
-      const customRule = await loadActiveBuiltinBotPrompt(this.db, 'reporter').catch(() => '')
-      systemContract = [
-        `你是 AnywhereAI 定期简报与日报后台 Bot "${bot.name}" (bot_id=${bot.id}, kind=reporter)，运行在隔离执行器 (${engine}) 中。`,
-        `职责：汇总每日/每周/每月对话进展与待办，通过受控文档接口沉淀日记/周报/月报并完成交付；严禁向用户提问或执行本地命令。`,
-        `[MCP 文档读写边界] 必须通过 anywhere-memory MCP (doc_list/doc_read/doc_write/memory_read/memory_write) 读取上下文并将报告写入受控目录（journal/** 与自身记忆目录），写完后必须调用 anywhere MCP 的 report_deliver 结束任务；严禁写入本地临时路径代替文档库，严禁调用终端命令。`,
-        customRule ? `用户附加规则：\n${customRule.slice(0, 1500)}` : '',
-      ].filter(Boolean).join('\n')
-    } else {
-      systemContract = [
-        `你是 AnywhereAI 受控 Bot "${bot.name}" (bot_id=${bot.id}, kind=${bot.kind})，当前运行在隔离执行器 (${engine}) 中。`,
-        bot.role ? `职责：${bot.role}` : '',
-        bot.instructions ? `附加说明：${bot.instructions.slice(0, 1500)}` : '',
-        `[原生工具优先] 优先使用当前执行器原生能力完成文件读写、命令执行、联网检索等操作；跨设备/跨会话协作、工单派发与验收通过 anywhere MCP 完成，长期记忆与受控文档通过 anywhere-memory MCP (memory_read/memory_write/doc_list/doc_read/doc_write) 完成。`,
-        `协作铁律：派发实质执行任务前先 todo_add 再传 todo_id 调 agent_send；严禁直接把待办标为完成（必须完工后调用 review_request 发验收卡，未完工禁提前发卡）；已有未结卡必须传原 card="acc_xxx" 原地更新、严禁另开新卡；刚派单/处理中严禁向原卡发「收到/已派发/处理中」纯进度回复（会误翻成「已回复」）；无实质内容需回复用户时仅输出 [NO_REPLY]。`,
-      ].filter(Boolean).join('\n')
+    const executionStance = resolveEffectiveExecutionStance(bot)
+    let projectMeta: ProjectContractMeta | null = null
+    if (bot.kind === 'project' && bot.projectId) {
+      const pRow = (await this.db.query<{
+        id: string; name: string; slug: string; device_id: string; device_name: string | null; root_path: string; doc_path: string | null
+        default_agent_id: string | null; default_model: string | null; default_effort: string | null; default_permission: string | null
+        default_mode_id: string | null; routing_hint: string | null; autonomy_mode: string | null; code_write_policy: string | null
+      }>(
+        `SELECT p.id, p.name, p.slug, p.device_id, d.name AS device_name, p.root_path, p.doc_path,
+                p.default_agent_id, p.default_model, p.default_effort, p.default_permission, p.default_mode_id,
+                p.routing_hint, p.autonomy_mode, p.code_write_policy
+           FROM projects p
+           LEFT JOIN devices d ON d.id = p.device_id
+          WHERE p.id = $1 LIMIT 1`,
+        [bot.projectId],
+      ).catch(() => ({ rows: [] }))).rows[0]
+      if (pRow) {
+        projectMeta = {
+          id: pRow.id,
+          name: pRow.name,
+          slug: pRow.slug,
+          deviceId: pRow.device_id,
+          deviceName: pRow.device_name,
+          rootPath: pRow.root_path,
+          docPath: pRow.doc_path,
+          configDocPath: projectConfigDocPath(pRow.doc_path, pRow.slug),
+          defaultAgentId: pRow.default_agent_id,
+          defaultModel: pRow.default_model,
+          defaultEffort: pRow.default_effort,
+          defaultPermission: pRow.default_permission,
+          defaultModeId: pRow.default_mode_id,
+          routingHint: pRow.routing_hint,
+          autonomyMode: pRow.autonomy_mode,
+          codeWritePolicy: pRow.code_write_policy,
+        }
+      }
     }
+    const customBuiltinRule = bot.kind === 'monitor' || bot.kind === 'reporter'
+      ? await loadActiveBuiltinBotPrompt(this.db, bot.kind).catch(() => '')
+      : undefined
+    const systemContract = buildUnifiedRoleContract({
+      bot: { ...bot, executorEngine: engine, executionStance },
+      toolSurface: {
+        allowedTools: expectedTools,
+        expectedMemoryTools,
+        mcpEndpoint: '/api/v1/mcp',
+        memoryMcpEndpoint: `/api/v1/bots/${encodeURIComponent(bot.id)}/mcp`,
+        memoryEndpoint: `/api/v1/bots/${encodeURIComponent(bot.id)}/memory`,
+      },
+      diskless: true,
+      projectMeta,
+      customBuiltinRule,
+      compact: true,
+    })
+
+    const codeWritePolicy = projectMeta?.codeWritePolicy === 'vault_only' || projectMeta?.codeWritePolicy === 'repo_markdown' || projectMeta?.codeWritePolicy === 'project_code'
+      ? projectMeta.codeWritePolicy
+      : undefined
 
     return {
       botId: bot.id,
       botKind: bot.kind,
+      executionMode: bot.executionMode,
       executorEngine: engine,
       botToken,
       mcpPath: '/api/v1/mcp',
@@ -5734,6 +5874,8 @@ export class Hub {
         const modeId = bot.permissionModeId ?? nativeModeForTier(engine, bot.permissionMode ?? 'full')
         return modeId ? { permissionModeId: modeId } : {}
       })(),
+      executionStance,
+      ...(codeWritePolicy ? { codeWritePolicy } : {}),
       systemContract,
       ...(providerAuth && Object.keys(providerAuth).length > 0 ? { providerAuth } : {}),
     }
@@ -5767,6 +5909,7 @@ export class Hub {
       effort?: string | null | undefined
       permissionMode?: BotPermissionMode | undefined
       permissionModeId?: string | null | undefined
+      executionStance?: BotExecutionStance | undefined
       status?: string | undefined
     },
   ): Promise<DeferredSessionConfig | undefined> {
@@ -5788,8 +5931,11 @@ export class Hub {
       await this.store.patchTitle(primarySessionId, bot.name.slice(0, 80)).catch(() => undefined)
     }
 
-    if (patch.name !== undefined || patch.role !== undefined || patch.instructions !== undefined) {
+    if (patch.name !== undefined || patch.role !== undefined || patch.instructions !== undefined || patch.executionStance !== undefined) {
       if (primarySessionId) this.clearSessionInjectionState(primarySessionId)
+      if (patch.executionStance !== undefined && (bot.executorKind === 'local-cli' || bot.executorKind === 'acp')) {
+        this.clearHydratedBotSessionsForBot(bot.id)
+      }
     }
 
     if (patch.name !== undefined || patch.role !== undefined) {

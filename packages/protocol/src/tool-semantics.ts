@@ -137,7 +137,7 @@ const NAME: Array<[RegExp, ToolCategory]> = [
   [/^(?:websearch|web_search|webSearch|search_web)$/i, 'web_search'],
   [/^(?:todowrite|todo_write|update_plan|todo_list|todolist|task_update|taskcreate|taskupdate|tasklist|write_todos)$/i, 'todo'],
   [/^(?:exitplanmode|exit_plan_mode|enterplanmode|enter_plan_mode|proposed_plan)$/i, 'plan'],
-  [/^(?:task|agent|subagent\.spawn|subagent_spawn|subagent_wait|subagent_prompt|invoke_subagent|spawn|spawn_agent|spawnAgent|collab\.\w+|delegate|delegate_task|agent_ask|agent_dispatch)$/i, 'subagent'],
+  [/^(?:task|agent|task_agent|subagent|sub_agent|subagent\.\w+|subagent_\w+|invoke_subagent|run_subagent|call_subagent|browser_subagent|manage_subagents|define_subagent|spawn|spawn_agent|spawnAgent|spawn_subagent|send_input|wait_agent|close_agent|resume_agent|collab\.\w+|delegate|delegate_task|agent_ask|agent_dispatch)$/i, 'subagent'],
   [/^(?:askuserquestion|ask_user_question|request_user_input|user_input|user_questions)$/i, 'question'],
 ]
 
@@ -188,6 +188,48 @@ export function classifyTool(name: string, input?: unknown, opts: ClassifyOption
   if (mcp) category = 'mcp'
   else {
     for (const [re, c] of NAME) if (re.test(name)) { category = c; break }
+    if (category === 'other') {
+      const lower = name.toLowerCase()
+      if (lower === 'send_message') {
+        const hasImKey = args !== undefined && (
+          'channel' in args || 'channel_id' in args || 'channelId' in args || 'chat' in args ||
+          'chat_id' in args || 'chatId' in args || 'to' in args || 'to_user' in args || 'toUser' in args ||
+          'to_email' in args || 'email' in args || 'subject' in args || 'phone' in args ||
+          'phone_number' in args || 'phoneNumber' in args || 'webhook' in args || 'room' in args ||
+          'room_id' in args || 'roomId' in args || 'open_id' in args || 'openId' in args ||
+          'receive_id' in args || 'receiveId' in args || 'user_id' in args || 'userId' in args ||
+          'group_id' in args || 'groupId' in args || 'guild_id' in args || 'guildId' in args ||
+          'peer' in args || 'jid' in args || 'slack_channel' in args || 'slack_ts' in args || 'thread_ts' in args
+        )
+        const recipientVal = str(args?.Recipient ?? args?.recipient)
+        const recipientLooksLikeIm = recipientVal !== undefined && (
+          recipientVal.includes('@') || /^(?:oc_|ou_|on_|#|\+\d{5,})/.test(recipientVal)
+        )
+        const hasSubagentKey = args !== undefined && (
+          ('Recipient' in args && !recipientLooksLikeIm) ||
+          ('recipient' in args && !recipientLooksLikeIm) ||
+          'conversationId' in args || 'conversation_id' in args ||
+          'agent_id' in args || 'agentId' in args ||
+          'thread_id' in args || 'threadId' in args ||
+          'subagent_id' in args || 'subagentId' in args ||
+          'receiver_thread_id' in args || 'receiverThreadId' in args
+        )
+        if (!hasImKey && hasSubagentKey) category = 'subagent'
+      } else if (lower === 'wait' && args !== undefined) {
+        const hasListArg = [
+          'ids', 'receivers', 'receiver_ids', 'receiverIds', 'agents', 'agent_ids', 'agentIds',
+          'subagents', 'subagent_ids', 'subagentIds', 'thread_ids', 'threadIds',
+          'conversationIds', 'ConversationIds', 'conversation_ids',
+        ].some((k) => Array.isArray(args[k]))
+        const hasSingleArg = [
+          'agent_id', 'agentId', 'subagent_id', 'subagentId', 'receiver_id', 'receiverId',
+          'thread_id', 'threadId', 'conversationId', 'conversation_id',
+        ].some((k) => str(args[k]) !== undefined)
+        if (hasListArg || hasSingleArg) {
+          category = 'subagent'
+        }
+      }
+    }
     if (category === 'other' && opts.hintKind !== undefined) {
       const byHint: Record<CoarseToolKind, ToolCategory> = { read: 'read', edit: 'edit', run: 'shell', search: 'search', web: 'web_fetch', other: 'other' }
       category = byHint[opts.hintKind]
@@ -225,7 +267,12 @@ export function classifyTool(name: string, input?: unknown, opts: ClassifyOption
       return target !== undefined ? { ...base, target } : base
     }
     case 'subagent': {
-      const target = first(args, 'description', 'prompt', 'task', 'message', 'subagent_type', 'Role', 'Prompt', 'Description', 'Task')
+      const target = first(
+        args,
+        'description', 'Description', 'Role', 'role', 'agent_role', 'agentRole',
+        'subagent_type', 'subagentType', 'TaskName', 'task_name', 'name', 'title',
+        'TypeName', 'typeName', 'prompt', 'Prompt', 'task', 'Task', 'message', 'Message',
+      )
       return target !== undefined ? { ...base, target: target.slice(0, 200) } : base
     }
     case 'mcp':
@@ -683,14 +730,41 @@ export function countGroupActions(sems: ReadonlyArray<ToolSemantic>): Array<{ ac
   return order.map((action) => ({ action, count: map.get(action)!.count, files: map.get(action)!.files.size }))
 }
 
-// ── sub-agent calls (Codex collab.* / Claude Task) ─────────────────────────────────────────────────────────────────────
+// ── sub-agent calls (Codex collab.* / Claude Agent|Task / Antigravity invoke_subagent) ────────────────────────────────
 export type SubagentAction = 'spawn' | 'wait' | 'send' | 'close' | 'list' | 'other'
 export interface SubagentCall {
   action: SubagentAction
   /** What was delegated (spawn/send prompt), trimmed. */
   prompt?: string
-  /** Child ids this call names (Codex thread ids). */
+  /** Role / subagent type label when provided by the caller (e.g. Role / subagent_type / TypeName). */
+  role?: string
+  /** Child ids this call names (Codex thread ids, Antigravity conversationIds, Claude agentIds). */
   receivers: string[]
+}
+
+const SUBAGENT_RECEIVER_ARRAY_KEYS = [
+  'receivers', 'ids', 'agent_ids', 'agentIds', 'thread_ids', 'threadIds',
+  'ConversationIds', 'conversationIds', 'subagent_ids', 'subagentIds',
+  'receiver_thread_ids', 'receiverThreadIds', 'new_thread_ids', 'newThreadIds', 'children',
+] as const
+
+const SUBAGENT_RECEIVER_SINGLE_KEYS = [
+  'child', 'child_id', 'childId', 'childSessionId', 'child_session_id',
+  'Recipient', 'recipient', 'conversationId', 'conversation_id',
+  'agent_id', 'agentId', 'thread_id', 'threadId',
+  'subagent_id', 'subagentId', 'receiver_thread_id', 'receiverThreadId',
+  'new_thread_id', 'newThreadId', 'target_id', 'targetId', 'id',
+] as const
+
+const NON_SUBAGENT_IDS = new Set(['true', 'false', 'null', 'undefined', 'running', 'completed', 'pending', 'failed', 'error', 'done', 'stopped', 'idle', 'active'])
+
+function pushUniqueId(out: string[], raw: unknown, cap = 32): void {
+  if (out.length >= cap) return
+  const s = str(raw)
+  if (s === undefined || s.length < 3 || s.length > 160) return
+  if (s === '.' || s === '..' || s.includes('..') || s.includes('/') || s.includes('\\') || /[\x00-\x1f\x7f\s]/.test(s)) return
+  if (NON_SUBAGENT_IDS.has(s.toLowerCase())) return
+  if (!out.includes(s)) out.push(s)
 }
 
 /** Read a sub-agent tool call. `undefined` when the tool is not a sub-agent call. */
@@ -698,13 +772,128 @@ export function subagentCallOf(name: string, input?: unknown): SubagentCall | un
   const sem = classifyTool(name, input)
   if (sem.category !== 'subagent') return undefined
   const args = toolArgs(input)
-  const raw = name.toLowerCase().replace(/^collab\./, '').replace(/[_-]/g, '')
-  const action: SubagentAction = name === 'subagent.spawn' || raw === 'spawnagent' || raw === 'spawn' || raw === 'task' || raw === 'agent' || raw === 'delegatetask' ? 'spawn'
-    : raw.startsWith('wait') ? 'wait' : raw.startsWith('send') || raw === 'followup' ? 'send' : raw.startsWith('close') || raw.startsWith('stop') ? 'close' : raw.startsWith('list') ? 'list' : 'other'
-  const rec = args?.receivers
-  const receivers = Array.isArray(rec) ? rec.filter((x): x is string => typeof x === 'string') : []
-  const prompt = str(args?.prompt) ?? str(args?.message) ?? str(args?.description)
-  return { action, receivers, ...(prompt !== undefined ? { prompt: prompt.slice(0, 500) } : {}) }
+  const norm = name.toLowerCase().replace(/[^a-z0-9]/g, '')
+  const raw = name.toLowerCase().replace(/^(?:collab|subagent)[._-]?/, '').replace(/[_.-]/g, '')
+  let action: SubagentAction = 'other'
+  if (norm === 'managesubagents') {
+    const subAction = String(args?.Action ?? args?.action ?? '').toLowerCase()
+    if (/^(?:kill|stop|close)/.test(subAction)) action = 'close'
+    else if (subAction === 'list') action = 'list'
+    else action = 'other'
+  } else if (
+    norm === 'task' || norm === 'agent' || norm === 'taskagent' || norm === 'subagent' ||
+    norm === 'spawn' || norm === 'spawnagent' || norm === 'spawnsubagent' || norm === 'subagentspawn' ||
+    norm === 'invokesubagent' || norm === 'runsubagent' || norm === 'callsubagent' || norm === 'browsersubagent' ||
+    norm === 'delegate' || norm === 'delegatetask' || norm === 'agentask' || norm === 'agentdispatch' ||
+    norm === 'resumeagent' || norm === 'collabspawnagent' || norm === 'collabspawn' || norm === 'collabresumeagent' ||
+    raw.startsWith('spawn') || raw.startsWith('invoke') || raw.startsWith('delegate') || raw.startsWith('resume')
+  ) {
+    action = 'spawn'
+  } else if (norm === 'wait' || norm === 'waitagent' || norm === 'subagentwait' || raw.startsWith('wait')) {
+    action = 'wait'
+  } else if (
+    norm === 'sendinput' || norm === 'sendmessage' || norm === 'subagentprompt' || norm === 'subagentsend' ||
+    raw.startsWith('send') || raw === 'followup' || raw === 'prompt'
+  ) {
+    action = 'send'
+  } else if (norm === 'closeagent' || norm === 'subagentclose' || raw.startsWith('close') || raw.startsWith('stop') || raw.startsWith('kill')) {
+    action = 'close'
+  } else if (norm === 'subagentlist' || norm === 'listsubagents' || raw.startsWith('list')) {
+    action = 'list'
+  }
+
+  const receivers: string[] = []
+  if (args) {
+    for (const k of SUBAGENT_RECEIVER_ARRAY_KEYS) {
+      const v = args[k]
+      if (Array.isArray(v)) for (const x of v) pushUniqueId(receivers, x)
+    }
+    for (const k of SUBAGENT_RECEIVER_SINGLE_KEYS) {
+      pushUniqueId(receivers, args[k])
+    }
+  }
+  const prompt = first(args, 'prompt', 'Prompt', 'message', 'Message', 'input', 'Input', 'description', 'Description', 'task', 'Task', 'TaskSummary')
+  const role = first(args, 'Role', 'role', 'agent_role', 'agentRole', 'subagent_type', 'subagentType', 'nickname', 'agent_nickname', 'TypeName', 'typeName', 'TaskName', 'task_name', 'name')
+  return {
+    action,
+    receivers,
+    ...(prompt !== undefined ? { prompt: prompt.slice(0, 500) } : {}),
+    ...(role !== undefined ? { role: role.slice(0, 120) } : {}),
+  }
+}
+
+const OUTPUT_ID_SINGLE_KEYS = new Set([
+  'conversationId', 'conversation_id', 'childSessionId', 'child_session_id',
+  'subagentId', 'subagent_id', 'agentId', 'agent_id', 'threadId', 'thread_id',
+  'receiver_thread_id', 'receiverThreadId', 'new_thread_id', 'newThreadId',
+  'child', 'child_id', 'childId',
+])
+
+const OUTPUT_ID_ARRAY_KEYS = new Set([
+  'conversationIds', 'ConversationIds', 'agentIds', 'agent_ids', 'threadIds', 'thread_ids',
+  'receiver_thread_ids', 'receiverThreadIds', 'new_thread_ids', 'newThreadIds', 'receivers',
+])
+
+const OUTPUT_ID_TEXT_RE = /\b(?:conversationId|conversation_id|childSessionId|child_session_id|subagentId|subagent_id|agentId|agent_id|threadId|thread_id)\b\s*[:=]\s*["'`]?([A-Za-z0-9][A-Za-z0-9._:-]{4,127})["'`]?/gi
+const OUTPUT_ID_TAG_RE = /<(?:agent_id|conversation_id|child_session_id|subagent_id|thread_id)>([A-Za-z0-9][A-Za-z0-9._:-]{4,127})<\/(?:agent_id|conversation_id|child_session_id|subagent_id|thread_id)>/gi
+
+const GENERIC_STATUS_WRAPPERS = new Set([
+  'result', 'data', 'response', 'payload', 'meta', 'state', 'status', 'info',
+  'task', 'session', 'agent', 'subagent', 'output', 'summary', 'details',
+  'item', 'tool', 'call', 'ok', 'success', 'message', 'error', 'body', 'value',
+])
+
+/**
+ * Extract child sub-agent / conversation / thread IDs from a tool output payload
+ * (structured JSON object, JSON string, or text with labeled IDs like `conversationId: ...` / `agentId: ...`).
+ */
+export function extractSubagentIdsFromOutput(output: unknown): string[] {
+  const out: string[] = []
+  const topLevelStatusKeys: string[] = []
+  const walk = (v: unknown, depth: number): void => {
+    if (depth > 3 || out.length >= 32 || v === null || v === undefined) return
+    if (Array.isArray(v)) {
+      for (const item of v) walk(item, depth + 1)
+      return
+    }
+    if (!isObj(v)) return
+    for (const [k, val] of Object.entries(v)) {
+      if (OUTPUT_ID_SINGLE_KEYS.has(k)) {
+        pushUniqueId(out, val)
+      } else if (OUTPUT_ID_ARRAY_KEYS.has(k) && Array.isArray(val)) {
+        for (const x of val) pushUniqueId(out, x)
+      } else if ((k === 'agents_states' || k === 'statuses' || k === 'agents') && isObj(val)) {
+        for (const id of Object.keys(val)) pushUniqueId(out, id)
+      } else if (isObj(val) || Array.isArray(val)) {
+        // Recognise Codex agents_states directly at top level: { "<threadId>": { status: ... } },
+        // while never mistaking generic wrapper keys like `result`/`data`/`response` for subagent IDs.
+        if (depth === 0 && isObj(val) && 'status' in val && typeof val.status === 'string' && !GENERIC_STATUS_WRAPPERS.has(k.toLowerCase())) {
+          pushUniqueId(topLevelStatusKeys, k)
+        }
+        walk(val, depth + 1)
+      }
+    }
+  }
+
+  if (typeof output === 'string') {
+    const trimmed = output.trim()
+    if (trimmed === '') return out
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      try {
+        walk(JSON.parse(trimmed), 0)
+      } catch {
+        // fall through to regex extraction
+      }
+    }
+    for (const m of trimmed.matchAll(OUTPUT_ID_TEXT_RE)) pushUniqueId(out, m[1])
+    for (const m of trimmed.matchAll(OUTPUT_ID_TAG_RE)) pushUniqueId(out, m[1])
+    if (out.length === 0) for (const id of topLevelStatusKeys) pushUniqueId(out, id)
+    return out
+  }
+
+  walk(output, 0)
+  if (out.length === 0) for (const id of topLevelStatusKeys) pushUniqueId(out, id)
+  return out
 }
 
 export type SubagentRunStatus = 'running' | 'done' | 'failed' | 'stopped'

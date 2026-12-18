@@ -8,7 +8,7 @@
  */
 import { existsSync, readdirSync, readFileSync, statSync, type Dirent } from 'node:fs'
 import { createRequire } from 'node:module'
-import { basename, dirname, join } from 'node:path'
+import { basename, dirname, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   BackgroundTaskTracker,
@@ -18,9 +18,11 @@ import {
   compactDiffToHunks,
   DEFAULT_TOOL_OUTPUT_MAX_BYTES,
   deriveDiffs,
+  extractSubagentIdsFromOutput,
   LIMITS,
   sanitizePgText,
   sanitizePgValue,
+  subagentCallOf,
   utf8ByteLength,
   type SessionEventDraft,
 } from '@anywhereai/protocol'
@@ -727,12 +729,19 @@ export function lookupAntigravitySessionMeta(
   sourceStore?: string,
   now = Date.now(),
 ): AntigravitySummaryMeta | undefined {
-  if (!homeDir || !engineRef || engineRef.includes('/') || engineRef.includes('\\') || engineRef.includes('\0')) return undefined
-  const stores = sourceStore === 'antigravity-cli'
-    ? ['antigravity-cli', 'antigravity']
-    : ['antigravity', 'antigravity-cli']
+  if (!homeDir || !isSafePathSegment(engineRef)) return undefined
+  const stores: string[] = []
+  const pushStore = (s: string | undefined): void => {
+    if (!s || !isSafePathSegment(s)) return
+    if (!stores.includes(s)) stores.push(s)
+  }
+  pushStore(sourceStore)
+  pushStore('antigravity')
+  pushStore('antigravity-cli')
   for (const appData of stores) {
-    const hit = lookupAntigravitySummaryMeta(join(homeDir, '.gemini', appData), engineRef, now)
+    const storePath = join(homeDir, '.gemini', appData)
+    if (!isContainedPath(join(homeDir, '.gemini'), storePath)) continue
+    const hit = lookupAntigravitySummaryMeta(storePath, engineRef, now)
     if (hit && (hit.cwd || hit.title || hit.externalState)) return hit
   }
   return undefined
@@ -906,7 +915,38 @@ function cachedTranscriptImport(
   let st: ReturnType<typeof statSync>
   try { st = statSync(file) } catch { return run(file, opts) }
   if (!st.isFile()) return run(file, opts)
-  const stamp = `${String(st.size)}:${String(st.mtimeMs)}:${String(st.ino)}:${String(st.ctimeMs)}`
+  let extraStamp = ''
+  if (kind === 'claude' && isSafePathSegment(opts.engineRef)) {
+    const baseDir = dirname(file)
+    const subDir = join(baseDir, opts.engineRef, 'subagents')
+    if (isContainedPath(baseDir, subDir)) {
+      try {
+        const subSt = statSync(subDir)
+        if (subSt.isDirectory()) {
+          let maxMtime = subSt.mtimeMs
+          let totalSize = 0
+          let fileCount = 0
+          try {
+            const entries = readdirSync(subDir)
+            for (const name of entries) {
+              if (!name.endsWith('.jsonl')) continue
+              fileCount++
+              if (fileCount > 32) break
+              try {
+                const fst = statSync(join(subDir, name))
+                if (fst.isFile()) {
+                  if (fst.mtimeMs > maxMtime) maxMtime = fst.mtimeMs
+                  totalSize += fst.size
+                }
+              } catch { /* ignore transient file */ }
+            }
+          } catch { /* ignore unreadable subDir */ }
+          extraStamp = `:sub:${String(subSt.mtimeMs)}:${String(fileCount)}:${String(maxMtime)}:${String(totalSize)}`
+        }
+      } catch { /* no subagents dir */ }
+    }
+  }
+  const stamp = `${String(st.size)}:${String(st.mtimeMs)}:${String(st.ino)}:${String(st.ctimeMs)}${extraStamp}`
   const key = [kind, file, opts.sessionId, opts.engineRef, opts.externalState ?? '', String(opts.fileMtimeMs ?? ''), String(opts.now ?? '')].join('\u0000')
   const nowMs = Date.now()
   let entry = transcriptImportCache.get(key)
@@ -944,7 +984,7 @@ function cachedTranscriptImport(
 
 /** Locate a Claude Code JSONL transcript file under `<claudeRoot>/projects`. */
 export function findClaudeTranscriptFile(claudeRoot: string, engineRef: string): string | undefined {
-  if (!claudeRoot || !engineRef || engineRef.includes('/') || engineRef.includes('\\') || engineRef.includes('\0')) return undefined
+  if (!claudeRoot || !isSafePathSegment(engineRef)) return undefined
   return cachedTranscriptPath(`claude\u0000${claudeRoot}\u0000${engineRef}`, () => findClaudeTranscriptFileUncached(claudeRoot, engineRef))
 }
 
@@ -1053,6 +1093,205 @@ export function importClaudeTranscript(file: string, opts: TranscriptImportOptio
   return cachedTranscriptImport('claude', file, opts, importClaudeTranscriptUncached)
 }
 
+const MAX_SUBAGENT_IMPORT_CHILDREN = 12
+const MAX_SUBAGENT_IMPORT_EVENTS = 200
+const MAX_SUBAGENT_FILE_BYTES = 2 * 1024 * 1024 // 2 MiB ceiling per child transcript file
+const MAX_SUBAGENT_TOTAL_READ_BYTES = 8 * 1024 * 1024 // 8 MiB ceiling across all child & grandchild files
+const MAX_SUBAGENT_PER_ROOT_EMIT_BYTES = 180_000 // keeps any single attached seq group well below 550 KB page cap
+const MAX_SUBAGENT_TOTAL_EMIT_BYTES = 400_000
+const MAX_SUBAGENT_TEXT_BYTES = 16_384
+const MAX_SUBAGENT_TOOL_TEXT_BYTES = 8_192
+
+export function isSafePathSegment(id: string): boolean {
+  if (!id || id.length > 160) return false
+  if (id === '.' || id === '..') return false
+  if (id.includes('..') || id.includes('/') || id.includes('\\') || id.includes(':') || /[\x00-\x1f\x7f]/.test(id)) return false
+  return true
+}
+
+function isContainedPath(baseDir: string, candidate: string): boolean {
+  const base = resolve(baseDir)
+  const target = resolve(candidate)
+  return target.startsWith(base.endsWith(sep) ? base : `${base}${sep}`)
+}
+
+function isSafeChildRef(id: string): boolean {
+  return id.length >= 3 && isSafePathSegment(id)
+}
+
+interface SubagentImportBudget {
+  filesRemaining: number
+  readBytesRemaining: number
+  totalEmitBytesRemaining: number
+}
+
+interface SubagentRootCap {
+  eventsRemaining: number
+  emitBytesRemaining: number
+}
+
+function createSubagentBudget(): SubagentImportBudget {
+  return {
+    filesRemaining: MAX_SUBAGENT_IMPORT_CHILDREN,
+    readBytesRemaining: MAX_SUBAGENT_TOTAL_READ_BYTES,
+    totalEmitBytesRemaining: MAX_SUBAGENT_TOTAL_EMIT_BYTES,
+  }
+}
+
+function createSubagentRootCap(): SubagentRootCap {
+  return {
+    eventsRemaining: MAX_SUBAGENT_IMPORT_EVENTS,
+    emitBytesRemaining: MAX_SUBAGENT_PER_ROOT_EMIT_BYTES,
+  }
+}
+
+function readBoundedChildLines(file: string, budget: SubagentImportBudget): string[] {
+  if (budget.filesRemaining <= 0 || budget.readBytesRemaining <= 0) return []
+  const cap = Math.min(MAX_SUBAGENT_FILE_BYTES, budget.readBytesRemaining)
+  const { text, truncated } = readPossiblyZstText(file, cap)
+  budget.filesRemaining--
+  budget.readBytesRemaining = Math.max(0, budget.readBytesRemaining - Math.max(1, utf8ByteLength(text)))
+  const lines = text.split(/\r?\n/)
+  if (truncated) lines.shift()
+  return lines
+}
+
+function emitBoundedChildEvent(
+  emitAt: (body: Record<string, unknown>, at: number | undefined, path: readonly string[], attachPrev?: boolean) => void,
+  body: Record<string, unknown>,
+  at: number | undefined,
+  childPath: readonly string[],
+  budget: SubagentImportBudget,
+  rootCap: SubagentRootCap,
+): boolean {
+  if (rootCap.eventsRemaining <= 0 || rootCap.emitBytesRemaining <= 0 || budget.totalEmitBytesRemaining <= 0) return false
+  const estBytes = utf8ByteLength(JSON.stringify(body)) + 128
+  if (estBytes > rootCap.emitBytesRemaining || estBytes > budget.totalEmitBytesRemaining) return false
+  rootCap.eventsRemaining--
+  rootCap.emitBytesRemaining -= estBytes
+  budget.totalEmitBytesRemaining -= estBytes
+  emitAt(body, at, childPath, true)
+  return true
+}
+
+function findClaudeSubagentFile(parentFile: string, engineRef: string, agentId: string): string | undefined {
+  if (!isSafeChildRef(agentId)) return undefined
+  const parentDir = dirname(parentFile)
+  const parentResolved = resolve(parentFile)
+  const cleanId = agentId.startsWith('agent-') ? agentId.slice('agent-'.length) : agentId
+  if (!isSafePathSegment(cleanId)) return undefined
+  const candidates: string[] = []
+  if (isSafePathSegment(engineRef)) {
+    candidates.push(
+      join(parentDir, engineRef, 'subagents', `agent-${cleanId}.jsonl`),
+      join(parentDir, engineRef, 'subagents', `${agentId}.jsonl`),
+    )
+  }
+  candidates.push(
+    join(parentDir, 'subagents', `agent-${cleanId}.jsonl`),
+    join(parentDir, `agent-${cleanId}.jsonl`),
+  )
+  for (const c of candidates) {
+    if (!isContainedPath(parentDir, c)) continue
+    if (resolve(c) === parentResolved) continue
+    if (existsSync(c)) return c
+  }
+  return undefined
+}
+
+function appendClaudeSubagentTranscript(
+  childFile: string,
+  childPath: readonly string[],
+  budget: SubagentImportBudget,
+  rootCap: SubagentRootCap,
+  emitAt: (body: Record<string, unknown>, at: number | undefined, path: readonly string[], attachPrev?: boolean) => void,
+): number {
+  const lines = readBoundedChildLines(childFile, budget)
+  if (lines.length === 0) return 0
+  const childPendingTools = new Map<string, { toolName: string; inputObj: unknown }>()
+  let count = 0
+  let childModel: string | undefined
+  for (const rawLine of lines) {
+    if (rootCap.eventsRemaining <= 0 || rootCap.emitBytesRemaining <= 0 || budget.totalEmitBytesRemaining <= 0) break
+    const trimmed = rawLine.trim()
+    if (!trimmed) continue
+    let rec: unknown
+    try { rec = JSON.parse(trimmed) } catch { continue }
+    if (!isObj(rec)) continue
+    if (rec['isMeta'] === true || rec['isSynthetic'] === true || rec['isCompactSummary'] === true) continue
+    const type = str(rec['type'])
+    const at = toMs(rec['timestamp'])
+    if (type === 'assistant') {
+      const msg = isObj(rec['message']) ? rec['message'] : rec
+      const msgModel = str(msg['model'])
+      if (msgModel && msgModel !== childModel) {
+        childModel = msgModel
+        if (emitBoundedChildEvent(emitAt, { kind: 'model', model: msgModel }, at, childPath, budget, rootCap)) count++
+      }
+      const content = msg['content']
+      if (typeof content === 'string' && content) {
+        const text = boundText(content, MAX_SUBAGENT_TEXT_BYTES, { mode: 'head-tail' }).text
+        if (emitBoundedChildEvent(emitAt, { kind: 'text_delta', text }, at, childPath, budget, rootCap)) count++
+      } else if (Array.isArray(content)) {
+        for (const block of content) {
+          if (rootCap.eventsRemaining <= 0 || rootCap.emitBytesRemaining <= 0 || budget.totalEmitBytesRemaining <= 0) break
+          if (!isObj(block)) continue
+          const bType = str(block['type'])
+          if (bType === 'thinking' && typeof block['thinking'] === 'string' && block['thinking']) {
+            const text = boundText(block['thinking'], MAX_SUBAGENT_TEXT_BYTES, { mode: 'head-tail' }).text
+            if (emitBoundedChildEvent(emitAt, { kind: 'reasoning', content: { kind: 'text', text } }, at, childPath, budget, rootCap)) count++
+          } else if (bType === 'text' && typeof block['text'] === 'string' && block['text']) {
+            const text = boundText(block['text'], MAX_SUBAGENT_TEXT_BYTES, { mode: 'head-tail' }).text
+            if (emitBoundedChildEvent(emitAt, { kind: 'text_delta', text }, at, childPath, budget, rootCap)) count++
+          } else if (bType === 'tool_use') {
+            const callId = String(block['id'] ?? `sub-tu-${count}`)
+            const toolName = String(block['name'] ?? 'tool')
+            const inputObj = block['input']
+            childPendingTools.set(callId, { toolName, inputObj })
+            const canon = canonicalizeToolStart(toolName, inputObj)
+            const inputStr = inputObj !== undefined && inputObj !== null ? JSON.stringify(inputObj) : undefined
+            if (emitBoundedChildEvent(emitAt, {
+              kind: 'tool_call_started',
+              callId,
+              tool: toolName,
+              toolKind: canon.toolKind,
+              ...(canon.title ? { title: canon.title } : {}),
+              ...(inputStr ? { input: boundText(inputStr, MAX_SUBAGENT_TOOL_TEXT_BYTES).text } : {}),
+              ...(canon.locations && canon.locations.length > 0 ? { locations: canon.locations } : {}),
+            }, at, childPath, budget, rootCap)) count++
+          }
+        }
+      }
+    } else if (type === 'user') {
+      const msg = isObj(rec['message']) ? rec['message'] : rec
+      const content = msg['content']
+      if (!Array.isArray(content)) continue
+      for (const item of content) {
+        if (rootCap.eventsRemaining <= 0 || rootCap.emitBytesRemaining <= 0 || budget.totalEmitBytesRemaining <= 0) break
+        if (!isObj(item) || item['type'] !== 'tool_result') continue
+        const callId = String(item['tool_use_id'] ?? `sub-tr-${count}`)
+        const rawOut = typeof item['content'] === 'string'
+          ? item['content']
+          : Array.isArray(item['content'])
+            ? textOfContent(item['content'])
+            : JSON.stringify(item['content'] ?? '')
+        const bounded = rawOut ? boundText(rawOut, MAX_SUBAGENT_TOOL_TEXT_BYTES, { mode: 'head-tail' }).text : ''
+        const pendingTool = childPendingTools.get(callId)
+        childPendingTools.delete(callId)
+        const diffs = item['is_error'] !== true && pendingTool ? deriveDiffs(pendingTool.toolName, pendingTool.inputObj) : []
+        if (emitBoundedChildEvent(emitAt, {
+          kind: 'tool_call_ended',
+          callId,
+          result: item['is_error'] === true ? 'failed' : 'ok',
+          ...(bounded ? { content: [{ type: 'text', text: bounded }] } : {}),
+          ...(diffs.length > 0 ? { diff: diffs } : {}),
+        }, at, childPath, budget, rootCap)) count++
+      }
+    }
+  }
+  return count
+}
+
 function importClaudeTranscriptUncached(file: string, opts: TranscriptImportOptions): ImportedHistoryBatch {
   const { lines, fileTruncated } = readBoundedLines(file)
   const streamId = `import:${opts.engineRef}`
@@ -1071,17 +1310,25 @@ function importClaudeTranscriptUncached(file: string, opts: TranscriptImportOpti
   const toolCallDescriptions = new Map<string, string>()
   /** Tool call name + parsed input keyed by tool_use_id so `tool_call_ended` can attach accurate `deriveDiffs()`. */
   const pendingToolInputs = new Map<string, { toolName: string; inputObj: unknown }>()
+  /** Subagent spawn tool_use_id -> label/linked state for history replay. */
+  const subagentSpawns = new Map<string, { label?: string; linked: boolean; taskId?: string; importedChild?: boolean }>()
+  const linkedSubagentIds = new Set<string>()
+  const importedChildFiles = new Set<string>([resolve(file)])
+  const subagentBudget = createSubagentBudget()
   const events: SessionEventDraft[] = []
 
-  const emit = (body: Record<string, unknown>, at?: number): void => {
-    events.push({
+  const emitAt = (body: Record<string, unknown>, at: number | undefined, agentPath: readonly string[] = [], attachPrev = false): void => {
+    const draft = {
       ...body,
       sessionId: opts.sessionId,
-      agentPath: [],
+      agentPath: [...agentPath],
       receivedAt: at ?? lastAt ?? Date.now(),
       source: { streamId, seq: seq++, index: 0 },
-    } as unknown as SessionEventDraft)
+    } as unknown as SessionEventDraft
+    if (attachPrev) attachToPrevSeqEvents.add(draft)
+    events.push(draft)
   }
+  const emit = (body: Record<string, unknown>, at?: number): void => emitAt(body, at, [], false)
 
   for (const rawLine of lines) {
     const trimmed = rawLine.trim()
@@ -1134,6 +1381,15 @@ function importClaudeTranscriptUncached(file: string, opts: TranscriptImportOpti
         const isBg = rec['background'] === true || rec['is_backgrounded'] === true || rawType === 'monitor' || taskType === 'workflow'
         const persistent = rec['persistent'] === true
         const desc = str(rec['description']) ?? fallbackDesc
+        const childSessionId = taskType === 'agent' ? (toolUseId ?? taskId) : undefined
+        if (childSessionId && !linkedSubagentIds.has(childSessionId)) {
+          linkedSubagentIds.add(childSessionId)
+          emitAt({ kind: 'session_linked', parent: opts.sessionId, child: childSessionId, via: 'tool_call' }, at, [], true)
+        }
+        if (toolUseId && taskType === 'agent') {
+          const prev = subagentSpawns.get(toolUseId)
+          subagentSpawns.set(toolUseId, { ...(prev?.label ?? desc ? { label: desc ?? prev?.label } : {}), linked: true, taskId, importedChild: prev?.importedChild })
+        }
         const ev = {
           kind: 'task_started',
           taskId,
@@ -1141,6 +1397,7 @@ function importClaudeTranscriptUncached(file: string, opts: TranscriptImportOpti
           ...(rawType ? { nativeType: rawType.slice(0, 100) } : {}),
           ...(desc ? { description: desc.slice(0, 2_000) } : {}),
           ...(toolUseId ? { toolCallId: toolUseId } : {}),
+          ...(childSessionId ? { childSessionId } : {}),
           background: isBg,
           ...(persistent ? { persistent: true } : {}),
         }
@@ -1277,6 +1534,20 @@ function importClaudeTranscriptUncached(file: string, opts: TranscriptImportOpti
         const diffs = tr['is_error'] !== true && pendingTool
           ? deriveDiffs(pendingTool.toolName, pendingTool.inputObj)
           : []
+        const spawnInfo = subagentSpawns.get(callId)
+        if (spawnInfo && !linkedSubagentIds.has(callId)) {
+          linkedSubagentIds.add(callId)
+          emitAt({ kind: 'session_linked', parent: opts.sessionId, child: callId, via: 'tool_call' }, at, [], true)
+          emitAt({
+            kind: 'task_started',
+            taskId: spawnInfo.taskId ?? callId,
+            taskType: 'agent',
+            toolCallId: callId,
+            childSessionId: callId,
+            ...(spawnInfo.label ? { description: spawnInfo.label.slice(0, 2_000) } : {}),
+            background: false,
+          }, at, [], true)
+        }
         emit({
           kind: 'tool_call_ended',
           callId,
@@ -1284,6 +1555,31 @@ function importClaudeTranscriptUncached(file: string, opts: TranscriptImportOpti
           ...(bounded ? { content: [{ type: 'text', text: bounded }] } : {}),
           ...(diffs.length > 0 ? { diff: diffs } : {}),
         }, at)
+        if (spawnInfo && !spawnInfo.importedChild && subagentBudget.filesRemaining > 0) {
+          const toolUseResult = isObj(rec['toolUseResult']) ? rec['toolUseResult'] : undefined
+          const candidateAgentIds = [
+            str(toolUseResult?.['agentId']),
+            str(toolUseResult?.['agent_id']),
+            ...extractSubagentIdsFromOutput(rawOut),
+          ].filter((x): x is string => x !== undefined)
+          for (const candId of candidateAgentIds) {
+            const childFile = findClaudeSubagentFile(file, opts.engineRef, candId)
+            const childResolved = childFile ? resolve(childFile) : undefined
+            if (childFile && childResolved && !importedChildFiles.has(childResolved)) {
+              importedChildFiles.add(childResolved)
+              spawnInfo.importedChild = true
+              appendClaudeSubagentTranscript(childFile, [callId], subagentBudget, createSubagentRootCap(), emitAt)
+              break
+            }
+          }
+        }
+        if (spawnInfo && !spawnInfo.taskId) {
+          emitAt({
+            kind: 'task_ended',
+            taskId: callId,
+            status: tr['is_error'] === true ? 'failed' : 'completed',
+          }, at, [], true)
+        }
         turnLifecycle = 'working'
         yieldedMonitoring = false
       }
@@ -1354,6 +1650,11 @@ function importClaudeTranscriptUncached(file: string, opts: TranscriptImportOpti
             const desc = extractToolCallDescription(inputObj)
             if (desc) toolCallDescriptions.set(callId, desc)
             const canon = canonicalizeToolStart(toolName, inputObj)
+            const subCall = subagentCallOf(toolName, inputObj)
+            if (subCall?.action === 'spawn') {
+              const label = desc ?? subCall.role ?? subCall.prompt
+              subagentSpawns.set(callId, { ...(label ? { label } : {}), linked: false })
+            }
             const inputStr = inputObj !== undefined && inputObj !== null ? JSON.stringify(inputObj) : undefined
             emit({
               kind: 'tool_call_started',
@@ -1448,6 +1749,147 @@ export function importCodexRollout(file: string, opts: TranscriptImportOptions):
   return cachedTranscriptImport('codex', file, opts, importCodexRolloutUncached)
 }
 
+function findCodexChildRolloutFile(parentFile: string, childThreadId: string): string | undefined {
+  if (!isSafeChildRef(childThreadId)) return undefined
+  const parentResolved = resolve(parentFile)
+  const suffixes = [`-${childThreadId}.jsonl`, `-${childThreadId}.jsonl.zst`, `${childThreadId}.jsonl`, `${childThreadId}.jsonl.zst`]
+  const scanDir = (dir: string): string | undefined => {
+    let entries: string[]
+    try { entries = readdirSync(dir) } catch { return undefined }
+    for (const name of entries) {
+      if (suffixes.some((s) => name.endsWith(s))) {
+        const candidate = join(dir, name)
+        if (isContainedPath(dir, candidate)) return candidate
+      }
+    }
+    return undefined
+  }
+  const dayDir = dirname(parentFile)
+  const direct = scanDir(dayDir)
+  if (direct && resolve(direct) !== parentResolved) return direct
+  const monthDir = dirname(dayDir)
+  let dayEntries: Dirent[]
+  try { dayEntries = readdirSync(monthDir, { withFileTypes: true }) } catch { return undefined }
+  let checked = 0
+  for (const d of dayEntries) {
+    if (!d.isDirectory() || checked >= 6) continue
+    const candDir = join(monthDir, d.name)
+    if (candDir === dayDir) continue
+    checked++
+    const found = scanDir(candDir)
+    if (found && resolve(found) !== parentResolved) return found
+  }
+  return undefined
+}
+
+function appendCodexChildRollout(
+  childFile: string,
+  childPath: readonly string[],
+  budget: SubagentImportBudget,
+  rootCap: SubagentRootCap,
+  emitAt: (body: Record<string, unknown>, at: number | undefined, path: readonly string[], attachPrev?: boolean) => void,
+): { count: number; done: boolean } {
+  const lines = readBoundedChildLines(childFile, budget)
+  if (lines.length === 0) return { count: 0, done: false }
+  const pendingTools = new Map<string, { toolName: string; diffInput: unknown }>()
+  let count = 0
+  let done = false
+  let childModel: string | undefined
+  let lastAgentText = ''
+  for (const rawLine of lines) {
+    if (rootCap.eventsRemaining <= 0 || rootCap.emitBytesRemaining <= 0 || budget.totalEmitBytesRemaining <= 0) break
+    const trimmed = rawLine.trim()
+    if (!trimmed) continue
+    let rec: unknown
+    try { rec = JSON.parse(trimmed) } catch { continue }
+    if (!isObj(rec)) continue
+    const type = str(rec['type'])
+    const payload = isObj(rec['payload']) ? rec['payload'] : undefined
+    const at = toMs(rec['timestamp'])
+    if (type === 'session_meta' && payload) {
+      const m = str(payload['model'])
+      if (m && m !== childModel) {
+        childModel = m
+        if (emitBoundedChildEvent(emitAt, { kind: 'model', model: m }, at, childPath, budget, rootCap)) count++
+      }
+      continue
+    }
+    if (type === 'response_item' && payload) {
+      const pType = str(payload['type'])
+      if (pType === 'message' && str(payload['role']) === 'assistant') {
+        const text = textOfContent(payload['content'])
+        if (text && text !== lastAgentText) {
+          lastAgentText = text
+          const bounded = boundText(text, MAX_SUBAGENT_TEXT_BYTES, { mode: 'head-tail' }).text
+          if (emitBoundedChildEvent(emitAt, { kind: 'text_delta', text: bounded }, at, childPath, budget, rootCap)) count++
+        }
+      } else if (pType === 'reasoning') {
+        const summary = Array.isArray(payload['summary'])
+          ? (payload['summary'] as unknown[]).filter(isObj).map((s) => str(s['text']) ?? '').filter(Boolean).join('\n')
+          : textOfContent(payload['content'])
+        if (summary) {
+          const bounded = boundText(summary, MAX_SUBAGENT_TEXT_BYTES, { mode: 'head-tail' }).text
+          if (emitBoundedChildEvent(emitAt, { kind: 'reasoning', content: { kind: 'text', text: bounded } }, at, childPath, budget, rootCap)) count++
+        }
+      } else if (pType === 'function_call' || pType === 'custom_tool_call' || pType === 'local_shell_call') {
+        const callId = str(payload['call_id']) ?? str(payload['id']) ?? `cx-sub-${count}`
+        const toolName = str(payload['name']) ?? (pType === 'local_shell_call' ? 'shell' : 'tool')
+        const rawArgs = payload['arguments'] ?? payload['input'] ?? payload['action']
+        let parsedArgs: unknown = rawArgs
+        if (typeof rawArgs === 'string') { try { parsedArgs = JSON.parse(rawArgs) } catch { parsedArgs = rawArgs } }
+        const diffInput = typeof parsedArgs === 'string' ? { input: parsedArgs } : parsedArgs
+        pendingTools.set(callId, { toolName, diffInput })
+        const canon = canonicalizeToolStart(toolName, parsedArgs)
+        const inputStr = typeof rawArgs === 'string' ? rawArgs : rawArgs !== undefined ? JSON.stringify(rawArgs) : undefined
+        if (emitBoundedChildEvent(emitAt, {
+          kind: 'tool_call_started',
+          callId,
+          tool: toolName,
+          toolKind: canon.toolKind,
+          ...(canon.title ? { title: canon.title } : {}),
+          ...(inputStr ? { input: boundText(inputStr, MAX_SUBAGENT_TOOL_TEXT_BYTES).text } : {}),
+          ...(canon.locations && canon.locations.length > 0 ? { locations: canon.locations } : {}),
+        }, at, childPath, budget, rootCap)) count++
+      } else if (pType === 'function_call_output' || pType === 'custom_tool_call_output' || pType === 'local_shell_call_output') {
+        const callId = str(payload['call_id']) ?? str(payload['id']) ?? `cx-sub-${count}`
+        const rawOut = typeof payload['output'] === 'string' ? payload['output'] : JSON.stringify(payload['output'] ?? '')
+        const bounded = rawOut ? boundText(rawOut, MAX_SUBAGENT_TOOL_TEXT_BYTES, { mode: 'head-tail' }).text : ''
+        const pendingTool = pendingTools.get(callId)
+        pendingTools.delete(callId)
+        const diffs = payload['is_error'] !== true && pendingTool ? deriveDiffs(pendingTool.toolName, pendingTool.diffInput) : []
+        if (emitBoundedChildEvent(emitAt, {
+          kind: 'tool_call_ended',
+          callId,
+          result: payload['is_error'] === true ? 'failed' : 'ok',
+          ...(bounded ? { content: [{ type: 'text', text: bounded }] } : {}),
+          ...(diffs.length > 0 ? { diff: diffs } : {}),
+        }, at, childPath, budget, rootCap)) count++
+      }
+      continue
+    }
+    if (type === 'event_msg' && payload) {
+      const pType = str(payload['type'])
+      if (pType === 'agent_message') {
+        const text = str(payload['message']) ?? ''
+        if (text && text !== lastAgentText) {
+          lastAgentText = text
+          const bounded = boundText(text, MAX_SUBAGENT_TEXT_BYTES, { mode: 'head-tail' }).text
+          if (emitBoundedChildEvent(emitAt, { kind: 'text_delta', text: bounded }, at, childPath, budget, rootCap)) count++
+        }
+      } else if (pType === 'agent_reasoning') {
+        const txt = str(payload['text']) ?? str(payload['message'])
+        if (txt) {
+          const bounded = boundText(txt, MAX_SUBAGENT_TEXT_BYTES, { mode: 'head-tail' }).text
+          if (emitBoundedChildEvent(emitAt, { kind: 'reasoning', content: { kind: 'text', text: bounded } }, at, childPath, budget, rootCap)) count++
+        }
+      } else if (pType === 'task_complete' || pType === 'turn_aborted') {
+        done = true
+      }
+    }
+  }
+  return { count, done }
+}
+
 function importCodexRolloutUncached(file: string, opts: TranscriptImportOptions): ImportedHistoryBatch {
   const { lines, fileTruncated } = readBoundedLines(file)
   const streamId = `import:${opts.engineRef}`
@@ -1465,17 +1907,23 @@ function importCodexRolloutUncached(file: string, opts: TranscriptImportOptions)
   let turnLifecycle: 'working' | 'completed' | 'interrupted' | undefined
   let openToolCalls = 0
   const pendingToolInputs = new Map<string, { toolName: string; diffInput: unknown }>()
+  const codexSubagents = new Map<string, { callId: string; label?: string; imported: boolean; ended: boolean }>()
+  const importedCodexFiles = new Set<string>([resolve(file)])
+  const subagentBudget = createSubagentBudget()
   const events: SessionEventDraft[] = []
 
-  const emit = (body: Record<string, unknown>, at?: number): void => {
-    events.push({
+  const emitAt = (body: Record<string, unknown>, at: number | undefined, agentPath: readonly string[] = [], attachPrev = false): void => {
+    const draft = {
       ...body,
       sessionId: opts.sessionId,
-      agentPath: [],
+      agentPath: [...agentPath],
       receivedAt: at ?? lastAt ?? Date.now(),
       source: { streamId, seq: seq++, index: 0 },
-    } as unknown as SessionEventDraft)
+    } as unknown as SessionEventDraft
+    if (attachPrev) attachToPrevSeqEvents.add(draft)
+    events.push(draft)
   }
+  const emit = (body: Record<string, unknown>, at?: number): void => emitAt(body, at, [], false)
 
   const emitUser = (text: string, at?: number): void => {
     const clean = text.trim()
@@ -1602,6 +2050,63 @@ function importCodexRolloutUncached(file: string, opts: TranscriptImportOptions)
           ...(bounded ? { content: [{ type: 'text', text: bounded }] } : {}),
           ...(diffs.length > 0 ? { diff: diffs } : {}),
         }, at)
+        if (pendingTool && payload['is_error'] !== true) {
+          const subCall = subagentCallOf(pendingTool.toolName, pendingTool.diffInput)
+          if (subCall?.action === 'spawn') {
+            const childId = subCall.receivers[0] ?? extractSubagentIdsFromOutput(rawOut)[0]
+            if (childId && !codexSubagents.has(childId) && codexSubagents.size < MAX_SUBAGENT_IMPORT_CHILDREN) {
+              const label = subCall.role ?? subCall.prompt
+              const entry = { callId, ...(label ? { label } : {}), imported: false, ended: false }
+              codexSubagents.set(childId, entry)
+              emitAt({ kind: 'session_linked', parent: opts.sessionId, child: childId, via: 'tool_call' }, at, [], true)
+              emitAt({
+                kind: 'task_started',
+                taskId: childId,
+                taskType: 'agent',
+                toolCallId: callId,
+                childSessionId: childId,
+                ...(label ? { description: label.slice(0, 2_000) } : {}),
+                ...(model ? { model } : {}),
+                ...(cwd ? { cwd } : {}),
+                background: true,
+              }, at, [], true)
+              // Anchor child rollout events right to this spawn's stable `source.seq` (`attachPrev = true`) so later
+              // parent turns never collide with or duplicate child events on incremental catch-up.
+              const childFile = findCodexChildRolloutFile(file, childId)
+              const childResolved = childFile ? resolve(childFile) : undefined
+              if (childFile && childResolved && !importedCodexFiles.has(childResolved) && subagentBudget.filesRemaining > 0) {
+                importedCodexFiles.add(childResolved)
+                entry.imported = true
+                const res = appendCodexChildRollout(childFile, [childId], subagentBudget, createSubagentRootCap(), emitAt)
+                if (res.done && !entry.ended) {
+                  entry.ended = true
+                  emitAt({ kind: 'task_ended', taskId: childId, status: 'completed' }, at, [], true)
+                }
+              }
+            }
+          } else if (subCall?.action === 'wait' || subCall?.action === 'close') {
+            const targetIds = [...new Set([...subCall.receivers, ...extractSubagentIdsFromOutput(rawOut)])]
+            for (const cid of targetIds) {
+              const entry = codexSubagents.get(cid)
+              if (entry && !entry.imported) {
+                const childFile = findCodexChildRolloutFile(file, cid)
+                const childResolved = childFile ? resolve(childFile) : undefined
+                if (childFile && childResolved && !importedCodexFiles.has(childResolved) && subagentBudget.filesRemaining > 0) {
+                  importedCodexFiles.add(childResolved)
+                  entry.imported = true
+                  const res = appendCodexChildRollout(childFile, [cid], subagentBudget, createSubagentRootCap(), emitAt)
+                  if ((res.done || subCall.action === 'close') && !entry.ended) {
+                    entry.ended = true
+                    emitAt({ kind: 'task_ended', taskId: cid, status: subCall.action === 'close' ? 'stopped' : 'completed' }, at, [], true)
+                  }
+                }
+              } else if (entry && subCall.action === 'close' && !entry.ended) {
+                entry.ended = true
+                emitAt({ kind: 'task_ended', taskId: cid, status: 'stopped' }, at, [], true)
+              }
+            }
+          }
+        }
       }
       continue
     }
@@ -1696,6 +2201,13 @@ function importCodexRolloutUncached(file: string, opts: TranscriptImportOptions)
     || opts.externalState === 'waiting_user'
     || (opts.externalState === undefined && turnLifecycle === 'working' && openTurn && isRecent)
 
+  for (const [cid, entry] of codexSubagents) {
+    if (!keepOpen && !entry.ended) {
+      entry.ended = true
+      emitAt({ kind: 'task_ended', taskId: cid, status: 'completed' }, lastAt, [], true)
+    }
+  }
+
   const abnormalEof = !keepOpen && openTurn && (turnLifecycle === 'interrupted' || (turnLifecycle === 'working' && !isRecent))
   const finalized = finalizeImportedEvents(events, {
     sessionId: opts.sessionId,
@@ -1738,18 +2250,148 @@ export function findAntigravityTranscriptFile(
   engineRef: string,
   sourceStore?: string,
 ): string | undefined {
-  if (!homeDir || !engineRef || engineRef.includes('/') || engineRef.includes('\\') || engineRef.includes('\0')) return undefined
-  const stores = sourceStore === 'antigravity-cli'
-    ? ['antigravity-cli', 'antigravity']
-    : ['antigravity', 'antigravity-cli']
+  if (!homeDir || !isSafePathSegment(engineRef)) return undefined
+  const stores: string[] = []
+  const pushStore = (s: string | undefined): void => {
+    if (!s || !isSafePathSegment(s)) return
+    if (!stores.includes(s)) stores.push(s)
+  }
+  pushStore(sourceStore)
+  pushStore('antigravity')
+  pushStore('antigravity-cli')
   for (const appData of stores) {
-    const logsDir = join(homeDir, '.gemini', appData, 'brain', engineRef, '.system_generated', 'logs')
+    const brainDir = join(homeDir, '.gemini', appData, 'brain')
+    const logsDir = join(brainDir, engineRef, '.system_generated', 'logs')
+    if (!isContainedPath(brainDir, logsDir)) continue
     for (const name of ['transcript_full.jsonl', 'transcript.jsonl']) {
       const candidate = join(logsDir, name)
+      if (!isContainedPath(brainDir, candidate)) continue
       if (existsSync(candidate)) return candidate
     }
   }
   return undefined
+}
+
+function findAntigravityChildTranscriptInStore(storeDir: string | undefined, childConvId: string): string | undefined {
+  if (!storeDir || !isSafeChildRef(childConvId)) return undefined
+  const brainDir = join(storeDir, 'brain')
+  const logsDir = join(brainDir, childConvId, '.system_generated', 'logs')
+  if (!isContainedPath(brainDir, logsDir)) return undefined
+  for (const name of ['transcript_full.jsonl', 'transcript.jsonl']) {
+    const candidate = join(logsDir, name)
+    if (!isContainedPath(brainDir, candidate)) continue
+    if (existsSync(candidate)) return candidate
+  }
+  return undefined
+}
+
+function appendAntigravitySubagentTranscript(
+  storeDir: string | undefined,
+  parentFileResolved: string,
+  childConvId: string,
+  childPath: readonly string[],
+  visited: Set<string>,
+  budget: SubagentImportBudget,
+  rootCap: SubagentRootCap,
+  emitAt: (body: Record<string, unknown>, at: number | undefined, path: readonly string[], attachPrev?: boolean) => void,
+): { count: number; working: boolean } {
+  if (childPath.length > 2 || visited.has(childConvId) || budget.filesRemaining <= 0) return { count: 0, working: false }
+  visited.add(childConvId)
+  const childFile = findAntigravityChildTranscriptInStore(storeDir, childConvId)
+  if (!childFile || resolve(childFile) === parentFileResolved) return { count: 0, working: false }
+  const lines = readBoundedChildLines(childFile, budget)
+  if (lines.length === 0) return { count: 0, working: false }
+  const pendingCalls: Array<{ callId: string; toolName: string; argsObj: unknown }> = []
+  let count = 0
+  let childModel: string | undefined
+  let working = false
+  for (const rawLine of lines) {
+    if (rootCap.eventsRemaining <= 0 || rootCap.emitBytesRemaining <= 0 || budget.totalEmitBytesRemaining <= 0) break
+    const trimmed = rawLine.trim()
+    if (!trimmed) continue
+    let rec: unknown
+    try { rec = JSON.parse(trimmed) } catch { continue }
+    if (!isObj(rec)) continue
+    const source = str(rec['source'])
+    const type = str(rec['type'])
+    const recStatus = (str(rec['status']) ?? '').toUpperCase()
+    const at = parseTimestampMs(rec['created_at'])
+    if (source === 'MODEL' && type === 'PLANNER_RESPONSE') {
+      const recModel = str(rec['model'])
+      if (recModel && recModel !== childModel) {
+        childModel = recModel
+        if (emitBoundedChildEvent(emitAt, { kind: 'model', model: recModel }, at, childPath, budget, rootCap)) count++
+      }
+      const thinking = str(rec['thinking'])
+      if (thinking) {
+        const bounded = boundText(thinking, MAX_SUBAGENT_TEXT_BYTES, { mode: 'head-tail' }).text
+        if (emitBoundedChildEvent(emitAt, { kind: 'reasoning', content: { kind: 'text', text: bounded } }, at, childPath, budget, rootCap)) count++
+      }
+      const content = str(rec['content']) ?? str(rec['response'])
+      if (content) {
+        const bounded = boundText(content, MAX_SUBAGENT_TEXT_BYTES, { mode: 'head-tail' }).text
+        if (emitBoundedChildEvent(emitAt, { kind: 'text_delta', text: bounded }, at, childPath, budget, rootCap)) count++
+      }
+      const toolCalls = Array.isArray(rec['tool_calls']) ? rec['tool_calls'].filter(isObj) : []
+      for (const rawCall of toolCalls) {
+        if (rootCap.eventsRemaining <= 0 || rootCap.emitBytesRemaining <= 0 || budget.totalEmitBytesRemaining <= 0) break
+        const toolName = str(rawCall['name']) ?? 'tool'
+        const callId = str(rawCall['id']) ?? `agy-sub-${count}`
+        const argsObj = rawCall['args']
+        const canon = canonicalizeToolStart(toolName, argsObj)
+        const inputStr = argsObj !== undefined && argsObj !== null ? JSON.stringify(argsObj) : undefined
+        pendingCalls.push({ callId, toolName, argsObj })
+        if (emitBoundedChildEvent(emitAt, {
+          kind: 'tool_call_started',
+          callId,
+          tool: toolName,
+          toolKind: canon.toolKind,
+          ...(canon.title ? { title: canon.title } : {}),
+          ...(inputStr ? { input: boundText(inputStr, MAX_SUBAGENT_TOOL_TEXT_BYTES).text } : {}),
+          ...(canon.locations && canon.locations.length > 0 ? { locations: canon.locations } : {}),
+        }, at, childPath, budget, rootCap)) count++
+      }
+      if (toolCalls.length > 0 || recStatus === 'RUNNING') working = true
+      else if (content && content.trim().length > 0) working = false
+    } else if (source === 'MODEL' && type === 'GENERIC') {
+      working = true
+      if (pendingCalls.length > 0) {
+        const pending = pendingCalls.shift()!
+        const rawOut = str(rec['content']) ?? ''
+        const bounded = rawOut ? boundText(rawOut, MAX_SUBAGENT_TOOL_TEXT_BYTES, { mode: 'head-tail' }).text : ''
+        const diffs = deriveDiffs(pending.toolName, pending.argsObj)
+        if (emitBoundedChildEvent(emitAt, {
+          kind: 'tool_call_ended',
+          callId: pending.callId,
+          result: recStatus === 'ERROR' ? 'failed' : 'ok',
+          ...(bounded ? { content: [{ type: 'text', text: bounded }] } : {}),
+          ...(diffs.length > 0 ? { diff: diffs } : {}),
+        }, at, childPath, budget, rootCap)) count++
+        const nestedCall = subagentCallOf(pending.toolName, pending.argsObj)
+        if (nestedCall?.action === 'spawn' && recStatus !== 'ERROR' && childPath.length < 2 && budget.filesRemaining > 0) {
+          const grandId = nestedCall.receivers[0] ?? extractSubagentIdsFromOutput(rawOut)[0]
+          if (grandId && isSafeChildRef(grandId) && !visited.has(grandId)) {
+            const label = nestedCall.role ?? nestedCall.prompt
+            emitBoundedChildEvent(emitAt, { kind: 'session_linked', parent: childConvId, child: grandId, via: 'tool_call' }, at, childPath, budget, rootCap)
+            emitBoundedChildEvent(emitAt, {
+              kind: 'task_started',
+              taskId: grandId,
+              taskType: 'agent',
+              toolCallId: pending.callId,
+              childSessionId: grandId,
+              ...(label ? { description: label.slice(0, 2_000) } : {}),
+              background: true,
+            }, at, childPath, budget, rootCap)
+            const grandRes = appendAntigravitySubagentTranscript(storeDir, parentFileResolved, grandId, [...childPath, grandId], visited, budget, rootCap, emitAt)
+            if (!grandRes.working) {
+              emitBoundedChildEvent(emitAt, { kind: 'task_ended', taskId: grandId, status: 'completed' }, at, childPath, budget, rootCap)
+            }
+          }
+        }
+      }
+    }
+  }
+  return { count, working }
 }
 
 /**
@@ -1821,17 +2463,24 @@ export function importAntigravityTranscript(file: string, opts: TranscriptImport
   let hasFinalReplyAfterTools = false
   const pendingCalls: Array<{ callId: string; toolName: string; argsObj: unknown }> = []
   const callMeta = new Map<string, { toolName: string; argsObj: unknown }>()
+  const agySubagents = new Map<string, { callId: string; label?: string; imported: boolean; ended: boolean }>()
+  const visitedSubagentIds = new Set<string>([opts.engineRef])
+  const parentFileResolved = resolve(file)
+  const subagentBudget = createSubagentBudget()
   const events: SessionEventDraft[] = []
 
-  const emit = (body: Record<string, unknown>, at?: number): void => {
-    events.push({
+  const emitAt = (body: Record<string, unknown>, at: number | undefined, agentPath: readonly string[] = [], attachPrev = false): void => {
+    const draft = {
       ...body,
       sessionId: opts.sessionId,
-      agentPath: [],
+      agentPath: [...agentPath],
       receivedAt: at ?? lastAt ?? Date.now(),
       source: { streamId, seq: seq++, index: 0 },
-    } as unknown as SessionEventDraft)
+    } as unknown as SessionEventDraft
+    if (attachPrev) attachToPrevSeqEvents.add(draft)
+    events.push(draft)
   }
+  const emit = (body: Record<string, unknown>, at?: number): void => emitAt(body, at, [], false)
 
   for (const rawLine of lines) {
     const trimmed = rawLine.trim()
@@ -1939,6 +2588,46 @@ export function importAntigravityTranscript(file: string, opts: TranscriptImport
           ...(bounded ? { content: [{ type: 'text', text: bounded }] } : {}),
           ...(diffs.length > 0 ? { diff: diffs } : {}),
         }, at)
+        if (recStatus !== 'ERROR') {
+          const subCall = subagentCallOf(pending.toolName, pending.argsObj)
+          if (subCall?.action === 'spawn') {
+            const childConvId = subCall.receivers[0] ?? extractSubagentIdsFromOutput(rawOut)[0]
+            if (childConvId && isSafeChildRef(childConvId) && !agySubagents.has(childConvId) && agySubagents.size < MAX_SUBAGENT_IMPORT_CHILDREN) {
+              const label = subCall.role ?? subCall.prompt
+              const entry = { callId: pending.callId, ...(label ? { label } : {}), imported: false, ended: false }
+              agySubagents.set(childConvId, entry)
+              emitAt({ kind: 'session_linked', parent: opts.sessionId, child: childConvId, via: 'tool_call' }, at, [], true)
+              emitAt({
+                kind: 'task_started',
+                taskId: childConvId,
+                taskType: 'agent',
+                toolCallId: pending.callId,
+                childSessionId: childConvId,
+                ...(label ? { description: label.slice(0, 2_000) } : {}),
+                ...(model ? { model } : {}),
+                ...(cwd ? { cwd } : {}),
+                background: true,
+              }, at, [], true)
+              // Import child + grandchild steps anchored to this spawn's stable `source.seq` (`attachPrev = true`)
+              // so subsequent parent turns never drop or duplicate imported subagent timelines.
+              entry.imported = true
+              const res = appendAntigravitySubagentTranscript(
+                storeDir,
+                parentFileResolved,
+                childConvId,
+                [childConvId],
+                visitedSubagentIds,
+                subagentBudget,
+                createSubagentRootCap(),
+                emitAt,
+              )
+              if (!res.working) {
+                entry.ended = true
+                emitAt({ kind: 'task_ended', taskId: childConvId, status: 'completed' }, at, [], true)
+              }
+            }
+          }
+        }
       }
     }
   }
@@ -1967,6 +2656,13 @@ export function importAntigravityTranscript(file: string, opts: TranscriptImport
           ? 'running'
           : dbState ?? (transcriptActiveNow ? 'running' : 'idle'))
   const keepOpen = resolvedState === 'running' || resolvedState === 'waiting_user'
+
+  for (const [childConvId, entry] of agySubagents) {
+    if (!keepOpen && !entry.ended) {
+      entry.ended = true
+      emitAt({ kind: 'task_ended', taskId: childConvId, status: 'completed' }, lastAt, [], true)
+    }
+  }
 
   const dbClaimedRunning = summaryMeta !== undefined && (
     (summaryMeta.status ?? '').toUpperCase().includes('RUNNING')

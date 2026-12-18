@@ -20,6 +20,32 @@ export type BotPermissionMode = z.infer<typeof BotPermissionModeSchema>
 
 export const DEFAULT_BOT_PERMISSION_MODE: BotPermissionMode = 'full'
 
+/**
+ * Behavioral stance controlling whether a Bot orchestrates strictly via delegation or may execute work directly:
+ * - `delegate_only`: Stewards (`chief`, `project` default) — plan, route, dispatch, follow up, accept, and maintain docs/memory; NEVER do project research, deep code reading, code edits, or shell execution directly.
+ * - `hands_on`: Specialist/custom Bots (or explicitly opted-in stewards) — may use executor native tools within scope alongside platform MCP control plane.
+ * - `readonly_mcp`: Headless read-only workers (`monitor`).
+ * - `vault_mcp_only`: Headless report writers (`reporter`).
+ */
+export const BotExecutionStanceSchema = z.enum(['delegate_only', 'hands_on', 'readonly_mcp', 'vault_mcp_only'])
+export type BotExecutionStance = z.infer<typeof BotExecutionStanceSchema>
+
+export function defaultExecutionStanceForKind(kind: BotKind): BotExecutionStance {
+  switch (kind) {
+    case 'chief':
+    case 'project':
+      return 'delegate_only'
+    case 'monitor':
+      return 'readonly_mcp'
+    case 'reporter':
+      return 'vault_mcp_only'
+    case 'custom':
+    case 'external':
+    default:
+      return 'hands_on'
+  }
+}
+
 /** Execution placement: `server` (default, 7x24 even while user laptop is offline/closed) or `local` (parallel option). */
 export const BotExecutionModeSchema = z.enum(['server', 'local'])
 export type BotExecutionMode = z.infer<typeof BotExecutionModeSchema>
@@ -208,6 +234,7 @@ export type BotRuntimeHealthStatus = z.infer<typeof BotRuntimeHealthStatusSchema
 export const BotCircuitBreakerStateSchema = looseObject({
   open: z.boolean(),
   code: z.string().min(1).max(64),
+  causeCode: z.string().min(1).max(64).optional(),
   reason: z.string().max(1_000),
   triggeredAt: EpochMs,
   receiptId: Id.optional(),
@@ -439,6 +466,8 @@ export const BotRegistryRecordSchema = looseObject({
   permissionMode: BotPermissionModeSchema.optional(),
   /** Engine-native permission mode id (e.g. Antigravity 'turbo'/'auto'/'accept-edits'/'default'/'plan', Claude 'bypassPermissions'/'acceptEdits'/'default'/'plan', Codex/DSH 'danger-full-access'/'workspace-write'/'read-only'). */
   permissionModeId: z.string().min(1).max(80).nullable().optional(),
+  /** Role behavioral stance (`delegate_only` default for chief/project, `hands_on` for custom, `readonly_mcp` for monitor, `vault_mcp_only` for reporter). */
+  executionStance: BotExecutionStanceSchema.optional(),
   declaredCapabilities: ExecutorCapabilityDeclarationSchema.partial().optional(),
   capabilityStatus: CapabilityParityStatusSchema,
   capabilityReport: CapabilityParityReportSchema.nullable().optional(),
@@ -459,6 +488,7 @@ export type BotRegistryRecord = z.infer<typeof BotRegistryRecordSchema>
 
 export const InjectionSectionKindSchema = z.enum([
   'time',
+  'steward_anchor',
   'board',
   'project_board',
   'vault_overview',
@@ -518,6 +548,10 @@ export const PreTurnInjectionRequestSchema = looseObject({
     contractHash: z.string().max(128).optional(),
     sectionHashes: z.record(z.string().max(64), z.string().max(128)).optional(),
     reset: z.boolean().optional(),
+    /** Count of consecutive native non-MCP execution/research tools observed on a `delegate_only` Bot. */
+    nativeToolDriftCount: z.number().int().min(0).max(1_000).optional(),
+    /** Recent non-MCP native tool names observed on a `delegate_only` Bot (drives automatic corrective nudge). */
+    recentNativeTools: z.array(z.string().min(1).max(120)).max(32).optional(),
   }).optional(),
 })
 export type PreTurnInjectionRequest = z.infer<typeof PreTurnInjectionRequestSchema>
@@ -625,6 +659,8 @@ export const BotSwitchModeRequestSchema = looseObject({
   permissionMode: BotPermissionModeSchema.optional(),
   /** Optional target engine-native permission mode id applied atomically with the executor switch. */
   permissionModeId: z.string().min(1).max(80).nullable().optional(),
+  /** Optional target Bot behavioral stance (`delegate_only` | `hands_on` | `readonly_mcp` | `vault_mcp_only`). */
+  executionStance: BotExecutionStanceSchema.optional(),
 }).refine(
   (v) => v.followChiefConfig === true || v.executionMode !== undefined,
   { message: 'executionMode is required unless followChiefConfig is true' },

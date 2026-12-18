@@ -16,6 +16,7 @@ import { sweepStaleAcceptances } from '../proposals/service.ts'
 import { isLastDayOfMonth, isoWeekKey, localParts, localDayStart, monthKey } from '../digest/daily.ts'
 import { fmValue } from '../docs/module.ts'
 import { AGENT_VISIBLE_DOC_SQL } from '../docs/query.ts'
+import { sessionNotChiefSql } from '../bots/session-identity.ts'
 
 export interface LinkedCalendarDoc {
   path: string
@@ -477,7 +478,7 @@ export class ProactiveScheduler {
       `SELECT s.id, s.title, s.privacy, s.last_at, s.project_id, p.name AS project_name
          FROM sessions s
          LEFT JOIN projects p ON p.id = s.project_id AND p.status <> 'archived'
-        WHERE s.state='waiting_user' AND s.kind='normal' AND s.agent_id <> 'chief' AND s.worker=false
+        WHERE s.state='waiting_user' AND s.kind='normal' AND ${sessionNotChiefSql('s')} AND s.worker=false
           AND s.last_at < $1 AND s.last_at > $2
         LIMIT 20`, [cutoff, staleLimit])).rows
     for (const r of rows) {

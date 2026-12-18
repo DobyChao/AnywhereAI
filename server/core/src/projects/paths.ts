@@ -92,33 +92,71 @@ export function isPathWithinRoot(targetRaw: string, rootRaw: string): boolean {
 
 /**
  * Given non-archived projects on the same `device_id`, return the one with the longest
- * boundary-matching `root_path` containing `cwdRaw`.
+ * boundary-matching `root_path` (or fallback `legacy_root_paths`) containing `cwdRaw`
+ * (or any optional alias path such as `git_common_dir` for git worktrees).
+ * Active `root_path` matches strictly outrank `legacy_root_paths` matches.
  */
-export function pickDeepestProject<T extends { id: string; root_path: string }>(
+export function pickDeepestProject<T extends { id: string; root_path: string; legacy_root_paths?: unknown }>(
   projects: readonly T[],
   cwdRaw: string,
+  extraCwds?: readonly (string | null | undefined)[],
 ): T | undefined {
-  let normCwd: string
-  try {
-    normCwd = normalizeProjectPath(cwdRaw)
-  } catch {
-    return undefined
+  const candidates: string[] = []
+  const pushNorm = (raw: string | null | undefined): void => {
+    if (typeof raw !== 'string' || raw.trim() === '') return
+    try {
+      const norm = normalizeProjectPath(raw)
+      if (!candidates.includes(norm)) candidates.push(norm)
+    } catch { /* ignore malformed candidate path */ }
   }
-  let best: { project: T; len: number } | undefined
-  for (const project of projects) {
+  pushNorm(cwdRaw)
+  if (extraCwds) {
+    for (const extra of extraCwds) pushNorm(extra)
+  }
+  if (candidates.length === 0) return undefined
+
+  let bestPrimary: { project: T; len: number; candIdx: number } | undefined
+  let bestLegacy: { project: T; len: number; candIdx: number } | undefined
+
+  const tryMatch = (
+    project: T,
+    rootRaw: string,
+    isLegacy: boolean,
+  ): void => {
     let normRoot: string
     try {
-      normRoot = normalizeProjectPath(project.root_path)
+      normRoot = normalizeProjectPath(rootRaw)
     } catch {
-      continue
+      return
     }
-    if (!isPathWithinRoot(normCwd, normRoot)) continue
     const len = normRoot.length
-    if (!best || len > best.len || (len === best.len && project.id < best.project.id)) {
-      best = { project, len }
+    for (let candIdx = 0; candIdx < candidates.length; candIdx++) {
+      const normCwd = candidates[candIdx]!
+      if (!isPathWithinRoot(normCwd, normRoot)) continue
+      const current = isLegacy ? bestLegacy : bestPrimary
+      const better = !current
+        || candIdx < current.candIdx
+        || (candIdx === current.candIdx && len > current.len)
+        || (candIdx === current.candIdx && len === current.len && project.id < current.project.id)
+      if (better) {
+        if (isLegacy) bestLegacy = { project, len, candIdx }
+        else bestPrimary = { project, len, candIdx }
+      }
+      break
     }
   }
-  return best?.project
+
+  for (const project of projects) {
+    tryMatch(project, project.root_path, false)
+    if (Array.isArray(project.legacy_root_paths)) {
+      for (const leg of project.legacy_root_paths) {
+        if (typeof leg === 'string' && leg.trim() !== '') {
+          tryMatch(project, leg, true)
+        }
+      }
+    }
+  }
+  return bestPrimary?.project ?? bestLegacy?.project
 }
 
 export function basenameOfPath(normPath: string): string {

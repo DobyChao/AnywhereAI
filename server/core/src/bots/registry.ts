@@ -29,6 +29,7 @@ import {
   CUSTOM_BOT_DEFAULT_TOOL_NAMES,
   DEFAULT_BOT_EXECUTION_MODE,
   DEFAULT_BOT_PERMISSION_MODE,
+  defaultExecutionStanceForKind,
   ENABLED_ACP_BOT_EXECUTORS,
   EXTERNAL_BOT_ALLOWED_ROLES,
   PROJECT_BOT_TOOLS,
@@ -42,6 +43,7 @@ import {
   type AgentDecl,
   type BotCircuitBreakerState,
   type BotExecutionMode,
+  type BotExecutionStance,
   type BotExecutorAuthSummary,
   type BotExecutorEngine,
   type BotExecutorKind,
@@ -151,6 +153,7 @@ interface BotRow {
   follow_chief_config: boolean | null
   permission_mode: BotPermissionMode | null
   permission_mode_id: string | null
+  execution_stance: BotExecutionStance | null
   declared_capabilities: Partial<ExecutorCapabilityDeclaration> | null
   capability_status: CapabilityParityStatus
   capability_report: CapabilityParityReport | null
@@ -186,6 +189,7 @@ export interface UpsertBotInput {
   followChiefConfig?: boolean | undefined
   permissionMode?: BotPermissionMode | undefined
   permissionModeId?: string | null | undefined
+  executionStance?: BotExecutionStance | undefined
   declaredCapabilities?: Partial<ExecutorCapabilityDeclaration> | undefined
   legacyMirrorSource?: string | null | undefined
 }
@@ -200,6 +204,7 @@ export interface UpdateBotPatch {
   followChiefConfig?: boolean | undefined
   permissionMode?: BotPermissionMode | undefined
   permissionModeId?: string | null | undefined
+  executionStance?: BotExecutionStance | undefined
   reportsTo?: string | null | undefined
   status?: Exclude<BotStatus, 'deleted'> | undefined
 }
@@ -230,6 +235,7 @@ export interface HostBotExportItem {
   inheritedFromChief?: boolean
   permissionMode: BotPermissionMode
   permissionModeId: string | null
+  executionStance: BotExecutionStance
   permissionProfile: BotPermissionProfile
   capabilityStatus: CapabilityParityStatus
   version: number
@@ -243,7 +249,7 @@ export interface HostBotRegistryExport {
 
 const BOT_COLS = `id, kind, name, role, instructions, color, status, permission_profile, memory_path, profile_path, memory_scope,
   reports_to, project_id, execution_mode, executor_kind, executor_engine, host_device_id, host_agent_id, primary_session_id,
-  model, effort, follow_chief_config, permission_mode, permission_mode_id, declared_capabilities, capability_status, capability_report, runtime_health, circuit_breaker, executor_auth_meta,
+  model, effort, follow_chief_config, permission_mode, permission_mode_id, execution_stance, declared_capabilities, capability_status, capability_report, runtime_health, circuit_breaker, executor_auth_meta,
   legacy_mirror_source, legacy_mirror_at, version, created_at, updated_at, deleted_at`
 
 function maskSecretHint(secret: string): string {
@@ -385,6 +391,11 @@ function rowToRecord(r: BotRow): BotRegistryRecord {
     permissionModeId: r.kind === 'monitor' || r.kind === 'reporter'
       ? null
       : (r.permission_mode_id ?? null),
+    executionStance: r.kind === 'monitor'
+      ? 'readonly_mcp'
+      : r.kind === 'reporter'
+        ? 'vault_mcp_only'
+        : (r.execution_stance ?? defaultExecutionStanceForKind(r.kind)),
     declaredCapabilities: r.declared_capabilities ?? {},
     capabilityStatus: r.capability_status,
     capabilityReport: r.capability_report,
@@ -1093,17 +1104,24 @@ export class BotRegistryService {
         : (input.permissionMode !== undefined
           ? (nativeModeForTier(permEngine, permissionMode) ?? null)
           : (existing?.permissionModeId ?? null))
+    const executionStance: BotExecutionStance = input.kind === 'monitor'
+      ? 'readonly_mcp'
+      : input.kind === 'reporter'
+        ? 'vault_mcp_only'
+        : (input.executionStance
+          ?? existing?.executionStance
+          ?? defaultExecutionStanceForKind(input.kind))
 
     const res = await this.db.query<BotRow>(
       `INSERT INTO bots(
          id, kind, name, role, instructions, color, status, permission_profile, memory_path, profile_path, memory_scope,
          reports_to, project_id, execution_mode, executor_kind, executor_engine, host_device_id, host_agent_id, primary_session_id,
-         model, effort, follow_chief_config, permission_mode, permission_mode_id, declared_capabilities, capability_status, capability_report,
+         model, effort, follow_chief_config, permission_mode, permission_mode_id, execution_stance, declared_capabilities, capability_status, capability_report,
          legacy_mirror_source, legacy_mirror_at, version, created_at, updated_at, deleted_at
        ) VALUES (
          $1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,$10,$11,
          $12,$13,$14,$15,$16,$17,$18,$19,
-         $20,$21,$30,$28,$29,$22::jsonb,$23,$24::jsonb,
+         $20,$21,$30,$28,$29,$31,$22::jsonb,$23,$24::jsonb,
          $25,$26,1,$27,$27,NULL
        )
        ON CONFLICT (id) DO UPDATE SET
@@ -1163,6 +1181,10 @@ export class BotRegistryService {
            WHEN EXCLUDED.legacy_mirror_source = 'node_hello' THEN bots.permission_mode_id
            ELSE EXCLUDED.permission_mode_id
          END,
+         execution_stance = CASE
+           WHEN EXCLUDED.legacy_mirror_source = 'node_hello' THEN COALESCE(bots.execution_stance, EXCLUDED.execution_stance)
+           ELSE EXCLUDED.execution_stance
+         END,
          declared_capabilities = EXCLUDED.declared_capabilities,
          capability_status = CASE
            WHEN EXCLUDED.legacy_mirror_source = 'node_hello' AND bots.kind = 'project' AND EXCLUDED.kind = 'custom'
@@ -1215,6 +1237,7 @@ export class BotRegistryService {
         permissionMode,
         permissionModeId,
         followChiefConfig,
+        executionStance,
       ],
     )
     const rawSaved = rowToRecord(res.rows[0]!)
@@ -1276,8 +1299,11 @@ export class BotRegistryService {
     if (patch.followChiefConfig !== undefined && !isSystemWorker) {
       throw new ProtocolError('E_VALIDATION', 'followChiefConfig is only supported for built-in system worker bots', { botId: targetId, kind: existing.kind })
     }
-    if ((patch.permissionMode !== undefined || patch.permissionModeId !== undefined) && isSystemWorker) {
-      throw new ProtocolError('E_FORBIDDEN', 'built-in worker bot permission mode is locked', { botId: targetId, kind: existing.kind })
+    if ((patch.permissionMode !== undefined || patch.permissionModeId !== undefined || patch.executionStance !== undefined) && isSystemWorker) {
+      throw new ProtocolError('E_FORBIDDEN', 'built-in worker bot permission mode or execution stance is locked', { botId: targetId, kind: existing.kind })
+    }
+    if (patch.executionStance !== undefined && !isSystemWorker && patch.executionStance !== 'delegate_only' && patch.executionStance !== 'hands_on') {
+      throw new ProtocolError('E_VALIDATION', 'interactive bots only support executionStance delegate_only or hands_on', { botId: targetId, executionStance: patch.executionStance })
     }
     let nextReportsTo = existing.reportsTo
     if (patch.reportsTo !== undefined && targetId !== CHIEF_BOT_ID) {
@@ -1321,6 +1347,11 @@ export class BotRegistryService {
         : (patch.permissionMode !== undefined
           ? (nativeModeForTier(permEngine, nextPermissionMode) ?? null)
           : (existing.permissionModeId ?? null))
+    const nextExecutionStance: BotExecutionStance = existing.kind === 'monitor'
+      ? 'readonly_mcp'
+      : existing.kind === 'reporter'
+        ? 'vault_mcp_only'
+        : (patch.executionStance ?? existing.executionStance ?? defaultExecutionStanceForKind(existing.kind))
 
     // Built-in system worker bots (`monitor` / `reporter`): handle follow-Chief toggle & model/effort override cleanly.
     const explicitModelOrEffortOverride = isSystemWorker && (
@@ -1376,6 +1407,7 @@ export class BotRegistryService {
               circuit_breaker = CASE WHEN $19::boolean THEN NULL ELSE circuit_breaker END,
               permission_mode = $11,
               permission_mode_id = $12,
+              execution_stance = $20,
               reports_to = $8,
               status = $9,
               legacy_mirror_source = 'server_api',
@@ -1403,6 +1435,7 @@ export class BotRegistryService {
         nextHostDeviceId,
         nextHostAgentId,
         clearBreakerOnFollowReset,
+        nextExecutionStance,
       ],
     )
     const rawUpdated = rowToRecord(res.rows[0]!)
@@ -1429,6 +1462,7 @@ export class BotRegistryService {
       || patch.color !== undefined
       || patch.permissionMode !== undefined
       || patch.permissionModeId !== undefined
+      || patch.executionStance !== undefined
       || patch.reportsTo !== undefined
       || patch.status !== undefined
     if (!isSystemWorker) {
@@ -1783,6 +1817,7 @@ export class BotRegistryService {
         ...(b.inheritedFromChief !== undefined ? { inheritedFromChief: b.inheritedFromChief } : {}),
         permissionMode: b.permissionMode ?? defaultPermissionModeForKind(b.kind),
         permissionModeId: b.permissionModeId ?? null,
+        executionStance: b.executionStance ?? defaultExecutionStanceForKind(b.kind),
         permissionProfile: b.permissionProfile,
         capabilityStatus: b.capabilityStatus,
         version: b.version,
@@ -1955,6 +1990,7 @@ export class BotRegistryService {
     botId: string,
     state: {
       code: string
+      causeCode?: string | undefined
       reason: string
       receiptId?: string | undefined
       missingTools?: string[] | undefined
@@ -1972,6 +2008,7 @@ export class BotRegistryService {
     const fullState: BotCircuitBreakerState = {
       open: true,
       code: state.code,
+      ...(state.causeCode ? { causeCode: state.causeCode } : {}),
       reason: state.reason,
       triggeredAt: now,
       ...(state.receiptId ? { receiptId: state.receiptId } : {}),

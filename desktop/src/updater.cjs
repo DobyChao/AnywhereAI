@@ -93,10 +93,9 @@ const SAFE_POSIX_HELPER_ENV_KEYS = [
 
 const SAFE_WIN_HELPER_ENV_KEYS = [
   "SystemRoot",
-  "SYSTEMROOT",
+  "SystemDrive",
   "WINDIR",
   "ComSpec",
-  "COMSPEC",
   "TEMP",
   "TMP",
   "APPDATA",
@@ -104,26 +103,122 @@ const SAFE_WIN_HELPER_ENV_KEYS = [
   "USERPROFILE",
   "HOMEDRIVE",
   "HOMEPATH",
+  "USERNAME",
+  "USERDOMAIN",
+  "USERDOMAIN_ROAMINGPROFILE",
+  "COMPUTERNAME",
   "PATH",
-  "Path",
   "PATHEXT",
+  "PSModulePath",
   "ProgramData",
   "ProgramFiles",
   "ProgramFiles(x86)",
+  "ProgramW6432",
+  "CommonProgramFiles",
+  "CommonProgramFiles(x86)",
+  "CommonProgramW6432",
+  "PUBLIC",
+  "ALLUSERSPROFILE",
+  "OS",
+  "PROCESSOR_ARCHITECTURE",
+  "NUMBER_OF_PROCESSORS",
+  "OneDrive",
 ];
 
+function getEnvValueCaseInsensitive(sourceEnv = {}, targetKey = "") {
+  if (!sourceEnv || typeof sourceEnv !== "object" || !targetKey) return "";
+  if (typeof sourceEnv[targetKey] === "string" && sourceEnv[targetKey].length > 0) {
+    return sourceEnv[targetKey];
+  }
+  const want = targetKey.toUpperCase();
+  for (const [k, v] of Object.entries(sourceEnv)) {
+    if (k.toUpperCase() === want && typeof v === "string" && v.length > 0) {
+      return v;
+    }
+  }
+  return "";
+}
+
 function buildSafeHelperEnv(sourceEnv = {}, platform = process.platform) {
-  const keys = platform === "win32" ? SAFE_WIN_HELPER_ENV_KEYS : SAFE_POSIX_HELPER_ENV_KEYS;
+  if (platform === "win32") {
+    // Windows process.env is case-insensitive on lookup, so iterating duplicate-cased keys
+    // (like SystemRoot + SYSTEMROOT or PATH + Path) injects duplicate entries into CreateProcessW,
+    // which crashes Windows PowerShell 5.1 / .NET Start-Process with
+    // "Item has already been added". Deduplicate strictly by uppercase key name!
+    const byUpper = new Map();
+    if (sourceEnv && typeof sourceEnv === "object") {
+      for (const [k, v] of Object.entries(sourceEnv)) {
+        if (typeof v === "string" && v.length > 0) {
+          const upper = k.toUpperCase();
+          if (!byUpper.has(upper)) byUpper.set(upper, v);
+        }
+      }
+    }
+    const out = {};
+    const emittedUpper = new Set();
+    for (const canonical of SAFE_WIN_HELPER_ENV_KEYS) {
+      const upper = canonical.toUpperCase();
+      if (emittedUpper.has(upper)) continue;
+      let val = byUpper.get(upper);
+      if (!val && sourceEnv && typeof sourceEnv[canonical] === "string" && sourceEnv[canonical].length > 0) {
+        val = sourceEnv[canonical];
+      }
+      if (typeof val === "string" && val.length > 0) {
+        out[canonical] = val;
+        emittedUpper.add(upper);
+      }
+    }
+    return out;
+  }
+
   const out = {};
-  for (const k of keys) {
+  for (const k of SAFE_POSIX_HELPER_ENV_KEYS) {
     if (typeof sourceEnv[k] === "string" && sourceEnv[k].length > 0) {
       out[k] = sourceEnv[k];
     }
   }
-  if (platform !== "win32" && !out.PATH) {
+  if (!out.PATH) {
     out.PATH = "/usr/bin:/bin:/usr/sbin:/sbin";
   }
   return out;
+}
+
+function resolveWindowsPowerShellPath(sourceEnv = {}, fsImpl = fs) {
+  const sysRoot =
+    getEnvValueCaseInsensitive(sourceEnv, "SystemRoot") ||
+    getEnvValueCaseInsensitive(sourceEnv, "WINDIR");
+  if (sysRoot) {
+    const candidate = path.win32.join(sysRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+    try {
+      if (fsImpl.existsSync(candidate)) return candidate;
+    } catch {
+      /* fall back below */
+    }
+  }
+  return "powershell.exe";
+}
+
+function resolveWindowsCmdPath(sourceEnv = {}, fsImpl = fs) {
+  const comSpec = getEnvValueCaseInsensitive(sourceEnv, "ComSpec");
+  if (comSpec) {
+    try {
+      if (fsImpl.existsSync(comSpec)) return comSpec;
+    } catch {
+      /* fall back below */
+    }
+  }
+  const sysRoot =
+    getEnvValueCaseInsensitive(sourceEnv, "SystemRoot") ||
+    getEnvValueCaseInsensitive(sourceEnv, "WINDIR");
+  if (sysRoot) {
+    const candidate = path.win32.join(sysRoot, "System32", "cmd.exe");
+    try {
+      if (fsImpl.existsSync(candidate)) return candidate;
+    } catch {
+      /* fall back below */
+    }
+  }
+  return "cmd.exe";
 }
 
 function canonicalUpdateManifestPayload(manifest) {
@@ -1187,62 +1282,239 @@ exit 0
 /**
  * Generates the detached PowerShell helper script for Windows NSIS installer handoff.
  * All paths arrive strictly via environment variables (never interpolated into script text).
- * Waits cleanly for the running Electron app to exit, then launches the SHA-256-verified installer
- * interactively so Windows UAC & install-directory selection stay transparent.
+ * 1. Writes an immediate ready handshake (`AA_UPD_READY_FILE`) so Electron confirms helper boot before quitting.
+ * 2. Waits cleanly for the main Electron PID AND any lingering child/sibling processes inside `AA_UPD_INSTALL_DIR`
+ *    (renderer/GPU/utility/embedded postgres) to exit and release file locks before NSIS touches `$INSTDIR`.
+ * 3. Launches the SHA-256 + PE verified NSIS installer visibly (`-WindowStyle Normal`, `--updated`) and waits for it.
+ * 4. Records structured JSON outcome in `AA_UPD_RESULT_FILE`; if launch fails, UAC is canceled, or NSIS exits
+ *    non-zero, relaunches the previous app (`AA_UPD_TARGET`) so the user sees an actionable error instead of a silent exit.
  */
 function buildWindowsInstallerHelperScript() {
-  return `$ErrorActionPreference = 'Stop'
-$logPath = $env:AA_UPD_LOG
-function Write-Log([string]$msg) {
-  if ($logPath) {
-    try {
-      $ts = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
-      Add-Content -Path $logPath -Value "[$ts] $msg" -ErrorAction SilentlyContinue
-    } catch {}
-  }
+  const lines = [
+    "$ErrorActionPreference = 'Stop'",
+    "$logPath = $env:AA_UPD_LOG",
+    "$readyPath = $env:AA_UPD_READY_FILE",
+    "$resultPath = $env:AA_UPD_RESULT_FILE",
+    "$targetApp = $env:AA_UPD_TARGET",
+    "$installDir = $env:AA_UPD_INSTALL_DIR",
+    "$staged = $env:AA_UPD_STAGED",
+    "",
+    "function Write-Log([string]$msg) {",
+    "  if ($logPath) {",
+    "    try {",
+    "      $ts = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')",
+    "      Add-Content -LiteralPath $logPath -Value \"[$ts] $msg\" -Encoding UTF8 -ErrorAction SilentlyContinue",
+    "    } catch {}",
+    "  }",
+    "}",
+    "",
+    "function Write-Result([string]$status, $exitCodeVal, $nativeCodeVal, [string]$message) {",
+    "  if (-not $resultPath) { return }",
+    "  try {",
+    "    $payload = @{",
+    "      status = $status",
+    "      exitCode = $exitCodeVal",
+    "      nativeErrorCode = $nativeCodeVal",
+    "      message = $message",
+    "      stagedPath = $staged",
+    "      updatedAt = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()",
+    "    } | ConvertTo-Json -Compress",
+    "    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)",
+    "    [System.IO.File]::WriteAllText($resultPath, $payload, $utf8NoBom)",
+    "  } catch {}",
+    "}",
+    "",
+    "function Get-InstallDirProcesses([string]$dirPath, [string]$excludePath) {",
+    "  $found = @()",
+    "  if (-not $dirPath) { return $found }",
+    "  $normDir = $dirPath.TrimEnd('\\', '/') + '\\'",
+    "  if ($normDir.Length -le 3) { return $found }",
+    "  $normExclude = if ($excludePath) { $excludePath.ToLowerInvariant() } else { '' }",
+    "  try {",
+    "    $cimProcs = Get-CimInstance -ClassName Win32_Process -ErrorAction Stop",
+    "    foreach ($p in $cimProcs) {",
+    "      if ($p.ProcessId -eq $PID) { continue }",
+    "      $exe = $p.ExecutablePath",
+    "      if (-not $exe) { continue }",
+    "      if ($normExclude -and $exe.ToLowerInvariant() -eq $normExclude) { continue }",
+    "      if ($exe.StartsWith($normDir, [System.StringComparison]::OrdinalIgnoreCase)) {",
+    "        $found += [PSCustomObject]@{ Id = [int]$p.ProcessId; Name = [string]$p.Name; Path = [string]$exe }",
+    "      }",
+    "    }",
+    "    return $found",
+    "  } catch {}",
+    "  try {",
+    "    foreach ($p in (Get-Process -ErrorAction SilentlyContinue)) {",
+    "      if ($p.Id -eq $PID) { continue }",
+    "      $exe = $null",
+    "      try { $exe = $p.Path } catch { continue }",
+    "      if (-not $exe) { continue }",
+    "      if ($normExclude -and $exe.ToLowerInvariant() -eq $normExclude) { continue }",
+    "      if ($exe.StartsWith($normDir, [System.StringComparison]::OrdinalIgnoreCase)) {",
+    "        $found += [PSCustomObject]@{ Id = [int]$p.Id; Name = [string]$p.ProcessName; Path = [string]$exe }",
+    "      }",
+    "    }",
+    "  } catch {}",
+    "  return $found",
+    "}",
+    "",
+    "function Relaunch-ExistingApp() {",
+    "  if (-not $targetApp -or -not (Test-Path -LiteralPath $targetApp -PathType Leaf)) { return }",
+    "  try {",
+    "    $appDir = Split-Path -Parent $targetApp",
+    "    Write-Log \"Relaunching existing app after incomplete install: $targetApp\"",
+    "    Start-Process -FilePath $targetApp -WorkingDirectory $appDir -WindowStyle Normal -ErrorAction SilentlyContinue | Out-Null",
+    "  } catch {}",
+    "}",
+    "",
+    "$exitCode = 0",
+    "try {",
+    "  if ($readyPath) {",
+    "    try { Set-Content -LiteralPath $readyPath -Value \"ready:$PID\" -Encoding UTF8 -ErrorAction SilentlyContinue } catch {}",
+    "  }",
+    "  $oldPid = 0",
+    "  [int]::TryParse($env:AA_UPD_OLD_PID, [ref]$oldPid) | Out-Null",
+    "  Write-Log \"Windows installer helper started (helperPid=$PID oldPid=$oldPid installDir=$installDir staged=$staged)\"",
+    "",
+    "  if ($oldPid -gt 0) {",
+    "    for ($i = 0; $i -lt 350; $i++) {",
+    "      $proc = Get-Process -Id $oldPid -ErrorAction SilentlyContinue",
+    "      if (-not $proc) { break }",
+    "      Start-Sleep -Milliseconds 100",
+    "    }",
+    "    $stillAlive = Get-Process -Id $oldPid -ErrorAction SilentlyContinue",
+    "    if ($stillAlive) {",
+    "      Write-Log \"ERROR: old process $oldPid did not exit within timeout; aborting installer launch\"",
+    "      Write-Result 'old_process_timeout' 1 $null \"Previous app process ($oldPid) did not exit within timeout.\"",
+    "      $exitCode = 1",
+    "      return",
+    "    }",
+    "  }",
+    "",
+    "  # Wait for lingering Electron child processes & embedded postgres under installDir to release file locks",
+    "  if ($installDir) {",
+    "    $lockCleared = $false",
+    "    for ($w = 0; $w -lt 80; $w++) {",
+    "      $remaining = @(Get-InstallDirProcesses -dirPath $installDir -excludePath $staged)",
+    "      if ($remaining.Count -eq 0) { $lockCleared = $true; break }",
+    "      Start-Sleep -Milliseconds 100",
+    "    }",
+    "    if (-not $lockCleared) {",
+    "      $stuck = @(Get-InstallDirProcesses -dirPath $installDir -excludePath $staged)",
+    "      if ($stuck.Count -gt 0) {",
+    "        $desc = ($stuck | ForEach-Object { \"$($_.Name):$($_.Id)\" }) -join ', '",
+    "        Write-Log \"Terminating lingering child processes holding installDir locks: $desc\"",
+    "        foreach ($sp in $stuck) {",
+    "          try { Stop-Process -Id $sp.Id -Force -ErrorAction SilentlyContinue } catch {}",
+    "        }",
+    "        for ($w2 = 0; $w2 -lt 50; $w2++) {",
+    "          $afterStop = @(Get-InstallDirProcesses -dirPath $installDir -excludePath $staged)",
+    "          if ($afterStop.Count -eq 0) { break }",
+    "          Start-Sleep -Milliseconds 100",
+    "        }",
+    "      }",
+    "    }",
+    "  }",
+    "",
+    "  Start-Sleep -Milliseconds 400",
+    "  if (-not $staged -or -not (Test-Path -LiteralPath $staged -PathType Leaf)) {",
+    "    Write-Log \"ERROR: verified installer file missing at $staged\"",
+    "    Write-Result 'installer_missing' 1 $null \"Verified installer file was not found on disk.\"",
+    "    Relaunch-ExistingApp",
+    "    $exitCode = 1",
+    "    return",
+    "  }",
+    "",
+    "  $stageDir = Split-Path -Parent $staged",
+    "  Write-Log \"Launching verified installer: $staged --updated (cwd=$stageDir)\"",
+    "  $instProc = Start-Process -FilePath $staged -ArgumentList '--updated' -WorkingDirectory $stageDir -WindowStyle Normal -PassThru -Wait -ErrorAction Stop",
+    "  $instCode = if ($null -ne $instProc -and $null -ne $instProc.ExitCode) { [int]$instProc.ExitCode } else { 0 }",
+    "  Write-Log \"Installer exited with code $instCode\"",
+    "  if ($instCode -eq 0) {",
+    "    Write-Result 'completed' 0 $null 'Installer finished successfully.'",
+    "  } elseif ($instCode -eq 1) {",
+    "    Write-Result 'installer_canceled' $instCode $null 'Installer wizard was canceled before completion.'",
+    "    Relaunch-ExistingApp",
+    "    $exitCode = $instCode",
+    "  } else {",
+    "    Write-Result 'installer_failed' $instCode $null \"Installer exited with error code $instCode.\"",
+    "    Relaunch-ExistingApp",
+    "    $exitCode = $instCode",
+    "  }",
+    "} catch {",
+    "  $errMsg = $_.Exception.Message",
+    "  $nativeCode = $null",
+    "  if ($null -ne $_.Exception.PSObject.Properties['NativeErrorCode']) {",
+    "    $nativeCode = [int]$_.Exception.NativeErrorCode",
+    "  } elseif ($null -ne $_.Exception.InnerException -and $null -ne $_.Exception.InnerException.PSObject.Properties['NativeErrorCode']) {",
+    "    $nativeCode = [int]$_.Exception.InnerException.NativeErrorCode",
+    "  }",
+    "  $status = if ($nativeCode -eq 1223) { 'uac_canceled' } else { 'launch_failed' }",
+    "  Write-Log \"ERROR: failed to launch installer (status=$status nativeCode=$nativeCode): $errMsg\"",
+    "  Write-Result $status 1 $nativeCode $errMsg",
+    "  Relaunch-ExistingApp",
+    "  $exitCode = 1",
+    "} finally {",
+    "  if ($readyPath -and (Test-Path -LiteralPath $readyPath)) {",
+    "    Remove-Item -LiteralPath $readyPath -Force -ErrorAction SilentlyContinue",
+    "  }",
+    "  if ($PSCommandPath -and (Test-Path -LiteralPath $PSCommandPath)) {",
+    "    Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue",
+    "  }",
+    "}",
+    "exit $exitCode",
+  ];
+  return lines.join("\r\n") + "\r\n";
 }
 
-$exitCode = 0
-try {
-  $oldPid = 0
-  [int]::TryParse($env:AA_UPD_OLD_PID, [ref]$oldPid) | Out-Null
-  $staged = $env:AA_UPD_STAGED
-  Write-Log "Windows installer helper started (oldPid=$oldPid staged=$staged)"
-
-  if ($oldPid -gt 0) {
-    for ($i = 0; $i -lt 350; $i++) {
-      $proc = Get-Process -Id $oldPid -ErrorAction SilentlyContinue
-      if (-not $proc) { break }
-      Start-Sleep -Milliseconds 100
-    }
-    $stillAlive = Get-Process -Id $oldPid -ErrorAction SilentlyContinue
-    if ($stillAlive) {
-      Write-Log "ERROR: old process $oldPid did not exit within timeout; aborting installer launch"
-      $exitCode = 1
-      return
-    }
-  }
-
-  Start-Sleep -Milliseconds 300
-  if (-not $staged -or -not (Test-Path -LiteralPath $staged -PathType Leaf)) {
-    Write-Log "ERROR: verified installer file missing at $staged"
-    $exitCode = 1
-    return
-  }
-
-  Write-Log "Launching verified installer: $staged"
-  Start-Process -FilePath $staged -ErrorAction Stop | Out-Null
-  Write-Log "Installer launched successfully"
-} catch {
-  Write-Log "ERROR: failed to launch installer: $($_.Exception.Message)"
-  $exitCode = 1
-} finally {
-  if ($PSCommandPath -and (Test-Path -LiteralPath $PSCommandPath)) {
-    Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
-  }
-}
-exit $exitCode
-`;
+/**
+ * Minimal detached `cmd.exe` fallback helper used ONLY if Windows PowerShell itself is unavailable
+ * or blocked by Group Policy / AppLocker. Uses environment variables exclusively (no path interpolation).
+ */
+function buildWindowsCmdInstallerHelperScript() {
+  const lines = [
+    "@echo off",
+    "setlocal EnableExtensions EnableDelayedExpansion",
+    "chcp 65001 >nul 2>&1",
+    "if defined AA_UPD_READY_FILE (>\"!AA_UPD_READY_FILE!\" echo ready:cmd)",
+    "if defined AA_UPD_LOG (>>\"!AA_UPD_LOG!\" echo [cmd-helper] started oldPid=!AA_UPD_OLD_PID! staged=!AA_UPD_STAGED!)",
+    "set /a WAIT_COUNT=0",
+    ":wait_loop",
+    "if not defined AA_UPD_OLD_PID goto wait_done",
+    "tasklist /FO CSV /NH /FI \"PID eq !AA_UPD_OLD_PID!\" 2>nul | findstr /C:\",\\\"!AA_UPD_OLD_PID!\\\",\" >nul 2>&1",
+    "if errorlevel 1 goto wait_done",
+    "set /a WAIT_COUNT+=1",
+    "if !WAIT_COUNT! GEQ 35 (",
+    "  if defined AA_UPD_LOG (>>\"!AA_UPD_LOG!\" echo [cmd-helper] ERROR: old process !AA_UPD_OLD_PID! did not exit within timeout)",
+    "  if defined AA_UPD_RESULT_FILE (>\"!AA_UPD_RESULT_FILE!\" echo {\"status\":\"old_process_timeout\",\"exitCode\":1,\"message\":\"Previous app process did not exit within timeout.\"})",
+    "  goto cleanup",
+    ")",
+    "ping -n 2 127.0.0.1 >nul 2>&1",
+    "goto wait_loop",
+    ":wait_done",
+    "ping -n 2 127.0.0.1 >nul 2>&1",
+    "if not exist \"!AA_UPD_STAGED!\" (",
+    "  if defined AA_UPD_LOG (>>\"!AA_UPD_LOG!\" echo [cmd-helper] ERROR: staged installer missing)",
+    "  if defined AA_UPD_RESULT_FILE (>\"!AA_UPD_RESULT_FILE!\" echo {\"status\":\"installer_missing\",\"exitCode\":1,\"message\":\"Verified installer file was not found on disk.\"})",
+    "  if exist \"!AA_UPD_TARGET!\" start \"\" \"!AA_UPD_TARGET!\"",
+    "  goto cleanup",
+    ")",
+    "if defined AA_UPD_LOG (>>\"!AA_UPD_LOG!\" echo [cmd-helper] launching installer)",
+    "start \"\" /D \"!AA_UPD_STAGED_DIR!\" /WAIT \"!AA_UPD_STAGED!\" --updated",
+    "set \"INST_RC=!ERRORLEVEL!\"",
+    "if defined AA_UPD_LOG (>>\"!AA_UPD_LOG!\" echo [cmd-helper] installer exited with code !INST_RC!)",
+    "if \"!INST_RC!\"==\"0\" (",
+    "  if defined AA_UPD_RESULT_FILE (>\"!AA_UPD_RESULT_FILE!\" echo {\"status\":\"completed\",\"exitCode\":0,\"message\":\"Installer finished successfully.\"})",
+    ") else (",
+    "  if defined AA_UPD_RESULT_FILE (>\"!AA_UPD_RESULT_FILE!\" echo {\"status\":\"installer_failed\",\"exitCode\":!INST_RC!,\"message\":\"Windows installer did not complete.\"})",
+    "  if exist \"!AA_UPD_TARGET!\" start \"\" \"!AA_UPD_TARGET!\"",
+    ")",
+    ":cleanup",
+    "if defined AA_UPD_READY_FILE (del /f /q \"!AA_UPD_READY_FILE!\" >nul 2>&1)",
+    "del /f /q \"%~f0\" >nul 2>&1",
+    "exit /b 0",
+  ];
+  return lines.join("\r\n") + "\r\n";
 }
 
 // =========================================================================
@@ -1271,6 +1543,7 @@ function createAppUpdater(deps = {}) {
     autoDownload = false,
     publicKeyPem: explicitPublicKeyPem,
     onStateChange,
+    diagnostics = null,
     connectTimeoutMs = DOWNLOAD_CONNECT_TIMEOUT_MS,
     stallTimeoutMs = DOWNLOAD_STALL_TIMEOUT_MS,
     downloadTimeoutMs = DOWNLOAD_TIMEOUT_MS,
@@ -1278,6 +1551,8 @@ function createAppUpdater(deps = {}) {
     initialCheckDelayMs: explicitInitialCheckDelayMs,
     activityCheckCooldownMs: explicitActivityCheckCooldownMs,
     wakeCheckDelayMs: explicitWakeCheckDelayMs,
+    helperReadyTimeoutMs: explicitHelperReadyTimeoutMs,
+    waitForHelperReady: explicitWaitForHelperReady,
     nowFn = () => Date.now(),
   } = deps;
 
@@ -1301,6 +1576,55 @@ function createAppUpdater(deps = {}) {
   const prefsFile = () => path.join(updatesDir(), "update-prefs.json");
   const pendingFile = () => path.join(updatesDir(), "pending-update.json");
   const helperLogFile = () => path.join(updatesDir(), "updater.log");
+  const helperResultFile = () => path.join(updatesDir(), "updater-result.json");
+
+  const effectiveHelperReadyTimeoutMs =
+    typeof explicitHelperReadyTimeoutMs === "number" && Number.isFinite(explicitHelperReadyTimeoutMs) && explicitHelperReadyTimeoutMs > 0
+      ? explicitHelperReadyTimeoutMs
+      : 4_000;
+  const shouldWaitForHelperReady =
+    typeof explicitWaitForHelperReady === "boolean"
+      ? explicitWaitForHelperReady
+      : platform === "win32" && spawnImpl === spawn;
+
+  const appendUpdaterLog = (msg) => {
+    try {
+      const logPath = helperLogFile();
+      fs.mkdirSync(path.dirname(logPath), { recursive: true, mode: 0o700 });
+      try {
+        const st = fs.statSync(logPath);
+        if (st.size > 512 * 1024) {
+          const tail = fs.readFileSync(logPath, "utf8").slice(-64 * 1024);
+          fs.writeFileSync(logPath, tail, { encoding: "utf8", mode: 0o600 });
+        }
+      } catch {
+        /* absent */
+      }
+      const ts = new Date(nowFn()).toISOString();
+      fs.appendFileSync(logPath, `[${ts}] [main] ${String(msg || "")}\n`, { encoding: "utf8", mode: 0o600 });
+    } catch {
+      /* best effort */
+    }
+  };
+
+  const readUpdaterLogTail = (maxLines = 8) => {
+    try {
+      const logPath = helperLogFile();
+      if (!fs.existsSync(logPath)) return "";
+      return fs.readFileSync(logPath, "utf8").trim().split(/\r?\n/).slice(-maxLines).join("\n");
+    } catch {
+      return "";
+    }
+  };
+
+  const hashFileSha256 = (filePath) =>
+    new Promise((resolve, reject) => {
+      const hash = crypto.createHash("sha256");
+      const stream = fs.createReadStream(filePath);
+      stream.on("data", (chunk) => hash.update(chunk));
+      stream.on("error", reject);
+      stream.on("end", () => resolve(hash.digest("hex").toLowerCase()));
+    });
 
   const capability = detectInstallCapability({ platform, arch, isPackaged, execPath, env });
   const customFeedUrl = typeof env.AA_UPDATE_FEED_URL === "string" ? env.AA_UPDATE_FEED_URL.trim() : "";
@@ -1310,7 +1634,7 @@ function createAppUpdater(deps = {}) {
 
   const readJsonSafe = (file, fallback) => {
     try {
-      const raw = fs.readFileSync(file, "utf8");
+      const raw = fs.readFileSync(file, "utf8").replace(/^\uFEFF/, "");
       const parsed = JSON.parse(raw);
       return parsed && typeof parsed === "object" ? parsed : fallback;
     } catch {
@@ -1332,6 +1656,7 @@ function createAppUpdater(deps = {}) {
   let activeDownloadRunId = 0;
   let activeCheckPromise = null;
   let canceledAutoDownloadVersion = null;
+  let failedInstallVersion = null;
   let checkTimer = null;
   let initialTimer = null;
   let activityCheckTimer = null;
@@ -1443,13 +1768,22 @@ function createAppUpdater(deps = {}) {
     }
   };
 
-  // Reconcile any pending-update.json left from an in-app restart
+  // Reconcile any pending-update.json (and Windows updater-result.json) left from an in-app restart
   const MAX_PENDING_SERVER_UPGRADE_AGE_MS = 60 * 60 * 1000; // 1 hour freshness TTL
   function reconcilePendingUpdate() {
     const pending = readJsonSafe(pendingFile(), null);
-    if (!pending || typeof pending.toVersion !== "string") return;
+    const helperResult = readJsonSafe(helperResultFile(), null);
+    if (!pending || typeof pending.toVersion !== "string") {
+      try { if (fs.existsSync(helperResultFile())) fs.unlinkSync(helperResultFile()); } catch { /* ignore */ }
+      return;
+    }
     try {
       fs.unlinkSync(pendingFile());
+    } catch {
+      /* ignore */
+    }
+    try {
+      if (fs.existsSync(helperResultFile())) fs.unlinkSync(helperResultFile());
     } catch {
       /* ignore */
     }
@@ -1473,6 +1807,11 @@ function createAppUpdater(deps = {}) {
         completedAt: nowFn(),
         ...(su ? { serverUpgrade: su } : {}),
       };
+      diagnostics?.log?.("main", "info", "updater.reconcile_ok", {
+        fromVersion: pending.fromVersion || "",
+        toVersion: currentVersion,
+        installKind: pending.installKind || null,
+      });
       // Clean up downloaded archives & staging directories after successful upgrade
       try {
         const dlDir = path.join(updatesDir(), "downloads");
@@ -1485,21 +1824,74 @@ function createAppUpdater(deps = {}) {
       } catch {
         /* best effort cleanup */
       }
-    } else if (pending.installKind !== "installer") {
-      let logTail = "";
-      try {
-        if (fs.existsSync(helperLogFile())) {
-          logTail = fs.readFileSync(helperLogFile(), "utf8").trim().split(/\r?\n/).slice(-8).join("\n");
+    } else {
+      const logTail = readUpdaterLogTail(8);
+      const preservedInstaller = (() => {
+        if (pending.installKind !== "installer") return null;
+        const cand =
+          (typeof helperResult?.stagedPath === "string" && helperResult.stagedPath.trim()) ||
+          (typeof pending.stagedPath === "string" && pending.stagedPath.trim()) ||
+          "";
+        if (!cand || !fs.existsSync(cand)) return null;
+        try {
+          if (verifyWindowsPeHeader(cand)) return cand;
+        } catch {
+          /* ignore */
         }
-      } catch {
-        /* ignore */
+        return null;
+      })();
+      if (preservedInstaller) {
+        state.downloadedFile = preservedInstaller;
       }
+
+      const detailParts = [];
+      if (pending.installKind === "installer") {
+        const st = typeof helperResult?.status === "string" ? helperResult.status : "";
+        if (st === "uac_canceled") {
+          detailParts.push("Administrator elevation (UAC) was canceled before the installer could run.");
+        } else if (st === "installer_canceled") {
+          detailParts.push("The Windows installer wizard was canceled before completion.");
+        } else if (st === "old_process_timeout") {
+          detailParts.push("Previous AnywhereAI process did not exit in time for the installer to start.");
+        } else if (st === "installer_missing") {
+          detailParts.push("Verified installer file could not be found after restart.");
+        } else if (st === "completed") {
+          detailParts.push(
+            `Installer exited cleanly (code 0), but this window is still running v${currentVersion} instead of v${pending.toVersion} (check if another copy was installed to a different folder).`,
+          );
+        } else if (typeof helperResult?.message === "string" && helperResult.message.trim()) {
+          detailParts.push(helperResult.message.trim());
+        } else {
+          detailParts.push("The Windows installer helper did not finish upgrading the application.");
+        }
+        if (preservedInstaller) {
+          detailParts.push(`Verified installer is preserved at: ${preservedInstaller}`);
+        }
+        if (logTail) {
+          detailParts.push(logTail);
+        }
+      } else {
+        detailParts.push(logTail || "The updater helper rolled back or exited before replacing the application bundle.");
+      }
+
+      failedInstallVersion = pending.toVersion;
+      state.latestVersion = pending.toVersion;
+      state.tag = `v${pending.toVersion}`;
       state.phase = "error";
       state.error = {
         code: "E_UPDATE_INSTALL_ROLLBACK",
         message: `Previous update to v${pending.toVersion} did not complete; kept v${currentVersion}.`,
-        detail: logTail || "The updater helper rolled back or exited before replacing the application bundle.",
+        detail: detailParts.join("\n").slice(0, 800),
       };
+      diagnostics?.log?.("main", "warn", "updater.reconcile_incomplete", {
+        fromVersion: pending.fromVersion || currentVersion,
+        toVersion: pending.toVersion,
+        installKind: pending.installKind || null,
+        helperStatus: helperResult?.status || null,
+        helperExitCode: helperResult?.exitCode ?? null,
+        nativeErrorCode: helperResult?.nativeErrorCode ?? null,
+        preservedInstaller: Boolean(preservedInstaller),
+      });
     }
   }
 
@@ -1684,7 +2076,7 @@ function createAppUpdater(deps = {}) {
     throw signatureErr || lastErr || new Error("Unable to fetch update metadata");
   }
 
-  function applyManifestToState(manifest) {
+  function applyManifestToState(manifest, applyOpts = {}) {
     latestManifest = manifest;
     const manifestTrust = manifest.manifestTrust || "direct-github";
     const manifestTrustedForUnsignedPayloads = manifestTrust === "signed" || manifestTrust === "direct-github";
@@ -1765,9 +2157,25 @@ function createAppUpdater(deps = {}) {
     }
 
     if (!isNewerVersion(manifest.version, currentVersion)) {
+      failedInstallVersion = null;
       state.phase = "up-to-date";
       state.error = null;
       return;
+    }
+
+    // Keep an unacknowledged post-restart install-failure banner visible across silent auto-checks
+    // for the same version (while still hydrating releaseNotes/downloadUrl so Retry works immediately).
+    if (
+      applyOpts.silent === true &&
+      failedInstallVersion &&
+      manifest.version === failedInstallVersion &&
+      state.phase === "error" &&
+      state.error?.code === "E_UPDATE_INSTALL_ROLLBACK"
+    ) {
+      return;
+    }
+    if (failedInstallVersion && manifest.version !== failedInstallVersion) {
+      failedInstallVersion = null;
     }
 
     // Preserve downloaded/installing state ONLY if we already downloaded THIS EXACT target version
@@ -1813,6 +2221,7 @@ function createAppUpdater(deps = {}) {
       activityCheckTimer = null;
     }
     if (!isSilent && prevPhase !== "downloaded") {
+      failedInstallVersion = null;
       state.phase = "checking";
       state.error = null;
       emit();
@@ -1821,7 +2230,7 @@ function createAppUpdater(deps = {}) {
     activeCheckPromise = (async () => {
       try {
         const manifest = await fetchLatestManifest(opts);
-        applyManifestToState(manifest);
+        applyManifestToState(manifest, { silent: isSilent });
         emit();
         const pub = getPublicState();
         if (opts.autoStage === true && isAutoDownloadEnabled()) {
@@ -1865,6 +2274,7 @@ function createAppUpdater(deps = {}) {
     const rem = evaluateReminderCadence(prefs, state.latestVersion, state.currentVersion, nowFn());
     if (rem.isSkipped) return;
     if (state.latestVersion && canceledAutoDownloadVersion === state.latestVersion) return;
+    if (state.latestVersion && failedInstallVersion === state.latestVersion) return;
 
     const webOnly = Boolean(state.webBundleManifest?.webOnly === true);
     const hotSt = webHotUpdater ? webHotUpdater.getState() : null;
@@ -1898,6 +2308,7 @@ function createAppUpdater(deps = {}) {
     }
     if (!isBackground) {
       canceledAutoDownloadVersion = null;
+      failedInstallVersion = null;
     }
     const runId = ++downloadRunSeq;
     const userAbort = new AbortController();
@@ -1957,18 +2368,35 @@ function createAppUpdater(deps = {}) {
     const finalPath = path.join(dlDir, `${state.latestVersion}-${safeFileName}`);
     const partPath = `${finalPath}.${process.pid}.${runId}.part`;
     let renamedFinalPath = false;
+    let reusedCachedFile = false;
 
     try {
+      // Fast-path verified local cache reuse (e.g. retrying Windows installer after UAC cancel without re-downloading 150MB)
+      let downloadedOk = false;
+      let actualSha256 = "";
+      let lastErr = null;
+      if (fs.existsSync(finalPath)) {
+        try {
+          const cachedHash = await hashFileSha256(finalPath);
+          if (cachedHash === state.downloadSha256) {
+            actualSha256 = cachedHash;
+            downloadedOk = true;
+            reusedCachedFile = true;
+          } else {
+            try { fs.unlinkSync(finalPath); } catch { /* ignore */ }
+          }
+        } catch {
+          try { fs.unlinkSync(finalPath); } catch { /* ignore */ }
+        }
+      }
+
+      if (!downloadedOk) {
       const mirrorPrefix = getEffectiveMirrorPrefix(opts.mirrorPrefix);
       const candidates = buildMirrorCandidateUrls(state.downloadUrl, { mirrorPrefix })
         .filter((u) => isSafeDownloadUrl(u, { allowLoopbackHttp }));
       if (candidates.length === 0) {
         throw Object.assign(new Error("No valid download URL"), { code: "E_UPDATE_URL_INVALID" });
       }
-
-      let downloadedOk = false;
-      let actualSha256 = "";
-      let lastErr = null;
 
       for (const candidateUrl of candidates) {
         if (userAbort.signal.aborted) break;
@@ -2083,6 +2511,7 @@ function createAppUpdater(deps = {}) {
           userAbort.signal.removeEventListener("abort", onUserAbort);
         }
       }
+      }
 
       if (isStaleRun()) {
         try { fs.unlinkSync(partPath); } catch { /* ignore */ }
@@ -2120,8 +2549,10 @@ function createAppUpdater(deps = {}) {
         );
       }
 
-      fs.renameSync(partPath, finalPath);
-      renamedFinalPath = true;
+      if (!reusedCachedFile) {
+        fs.renameSync(partPath, finalPath);
+        renamedFinalPath = true;
+      }
       state.downloadedFile = finalPath;
 
       // 2. Stage & verify platform package (strictly async so Electron main thread never blocks)
@@ -2255,7 +2686,7 @@ function createAppUpdater(deps = {}) {
       } catch {
         /* ignore */
       }
-      if (renamedFinalPath) {
+      if (renamedFinalPath || reusedCachedFile) {
         try {
           fs.unlinkSync(finalPath);
         } catch {
@@ -2344,6 +2775,106 @@ function createAppUpdater(deps = {}) {
       });
     }
 
+    async function spawnDetachedHelper(cmd, args, spawnOpts = {}, { readyFile = null, requireReady = false } = {}) {
+      const child = spawnImpl(cmd, args, spawnOpts);
+      if (!child || typeof child.once !== "function") {
+        // Minimal mock object in unit tests (e.g. `{ unref() {} }`)
+        child?.unref?.();
+        return child;
+      }
+
+      let spawned = false;
+      let exitedEarly = null;
+      let spawnErr = null;
+      await new Promise((resolve, reject) => {
+        let settled = false;
+        const done = (fn, val) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          fn(val);
+        };
+        const timer = setTimeout(() => {
+          done(resolve, undefined);
+        }, Math.min(effectiveHelperReadyTimeoutMs, 1_500));
+        timer.unref?.();
+        child.once("error", (err) => {
+          spawnErr = err;
+          done(reject, err);
+        });
+        child.once("spawn", () => {
+          spawned = true;
+          done(resolve, undefined);
+        });
+        child.once("exit", (code, signal) => {
+          exitedEarly = { code, signal };
+          if (!spawned) {
+            done(
+              reject,
+              Object.assign(
+                new Error(`Updater helper exited before starting (code=${code ?? "null"} signal=${signal ?? "none"})`),
+                { code: "E_UPDATE_INSTALL_FAILED" },
+              ),
+            );
+          }
+        });
+      });
+
+      if (spawnErr) throw spawnErr;
+      if (
+        (exitedEarly || child.exitCode !== null || child.signalCode !== null) &&
+        ((exitedEarly?.code ?? child.exitCode) !== 0 || Boolean(exitedEarly?.signal || child.signalCode) || requireReady)
+      ) {
+        const c = exitedEarly ? exitedEarly.code : child.exitCode;
+        const s = exitedEarly ? exitedEarly.signal : child.signalCode;
+        throw Object.assign(
+          new Error(`Updater helper exited immediately after launch (code=${c ?? "null"} signal=${s ?? "none"})`),
+          { code: "E_UPDATE_INSTALL_FAILED" },
+        );
+      }
+
+      if (requireReady && readyFile) {
+        const deadline = Date.now() + effectiveHelperReadyTimeoutMs;
+        const onEarlyExit = (code, signal) => {
+          exitedEarly = { code, signal };
+        };
+        child.once("exit", onEarlyExit);
+        try {
+          while (Date.now() < deadline) {
+            if (fs.existsSync(readyFile)) break;
+            if (exitedEarly || child.exitCode !== null || child.signalCode !== null) {
+              const c = exitedEarly ? exitedEarly.code : child.exitCode;
+              const s = exitedEarly ? exitedEarly.signal : child.signalCode;
+              throw Object.assign(
+                new Error(`Updater helper exited before ready handshake (code=${c ?? "null"} signal=${s ?? "none"})`),
+                { code: "E_UPDATE_INSTALL_FAILED" },
+              );
+            }
+            await new Promise((r) => setTimeout(r, 40));
+          }
+          if (!fs.existsSync(readyFile)) {
+            try { child.kill?.(); } catch { /* ignore */ }
+            throw Object.assign(
+              new Error(`Updater helper did not confirm startup within ${effectiveHelperReadyTimeoutMs}ms`),
+              { code: "E_UPDATE_INSTALL_FAILED" },
+            );
+          }
+        } finally {
+          child.removeListener?.("exit", onEarlyExit);
+        }
+      }
+
+      child.on?.("error", () => {});
+      child.unref?.();
+      return child;
+    }
+
+    if (platform === "win32" && !verifyWindowsPeHeader(state.stagedPath)) {
+      throw Object.assign(new Error("Staged Windows installer is not a valid PE executable"), {
+        code: "E_UPDATE_BUNDLE_INVALID",
+      });
+    }
+
     state.phase = "installing";
     state.backgroundDownloading = false;
     state.error = null;
@@ -2366,28 +2897,37 @@ function createAppUpdater(deps = {}) {
           }
         : null;
 
-    // Strict allow-listed helper env: NEVER leak parent process secrets/tokens into detached helper!
+    const helperNonce = crypto.randomBytes(6).toString("hex");
+    const readyPath = platform === "win32" ? path.join(updatesDir(), `anywhereai-updater-${process.pid}-${helperNonce}.ready`) : "";
+    const installDir = platform === "win32" ? path.win32.dirname(capability.targetPath) : path.dirname(capability.targetPath);
+    const stagedDir = path.dirname(state.stagedPath);
+
+    // Strict allow-listed helper env: NEVER leak parent process secrets/tokens into detached helper,
+    // and on Windows strictly deduplicate case-insensitive keys so .NET/PowerShell never crashes!
     const childEnv = {
       ...buildSafeHelperEnv(env, platform),
       AA_UPD_OLD_PID: String(process.pid),
       AA_UPD_TARGET: capability.targetPath,
+      AA_UPD_INSTALL_DIR: installDir,
       AA_UPD_STAGED: state.stagedPath,
+      AA_UPD_STAGED_DIR: stagedDir,
       AA_UPD_STAGING_ROOT: state.stagingRoot || "",
       AA_UPD_LOG: helperLogFile(),
+      ...(platform === "win32"
+        ? {
+            AA_UPD_READY_FILE: readyPath,
+            AA_UPD_RESULT_FILE: helperResultFile(),
+          }
+        : {}),
     };
-    const helperNonce = crypto.randomBytes(6).toString("hex");
-    let helperPath = null;
+    const createdHelperFiles = [];
     let wrotePending = false;
 
     try {
       fs.mkdirSync(updatesDir(), { recursive: true, mode: 0o700 });
-      if (platform === "win32") {
-        helperPath = path.join(updatesDir(), `anywhereai-updater-${process.pid}-${helperNonce}.ps1`);
-        fs.writeFileSync(helperPath, buildWindowsInstallerHelperScript(), { mode: 0o600, flag: "wx" });
-      } else {
-        helperPath = path.join(updatesDir(), `anywhereai-updater-${process.pid}-${helperNonce}.sh`);
-        const scriptBody = platform === "darwin" ? buildMacSwapScript() : buildLinuxAppImageSwapScript();
-        fs.writeFileSync(helperPath, scriptBody, { mode: 0o700, flag: "wx" });
+      try { if (fs.existsSync(helperResultFile())) fs.unlinkSync(helperResultFile()); } catch { /* ignore */ }
+      if (readyPath) {
+        try { if (fs.existsSync(readyPath)) fs.unlinkSync(readyPath); } catch { /* ignore */ }
       }
 
       writeJsonAtomic(pendingFile(), {
@@ -2396,23 +2936,78 @@ function createAppUpdater(deps = {}) {
         installKind,
         startedAt: nowFn(),
         targetPath: capability.targetPath,
+        stagedPath: state.stagedPath,
+        ...(state.downloadSha256 ? { stagedSha256: state.downloadSha256 } : {}),
         ...(sanitizedServerUpgrade ? { serverUpgrade: sanitizedServerUpgrade } : {}),
       });
       wrotePending = true;
 
       if (platform === "win32") {
-        const child = spawnImpl(
-          "powershell.exe",
-          ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", helperPath],
-          {
-            detached: true,
-            stdio: "ignore",
-            windowsHide: true,
-            env: childEnv,
-          },
-        );
-        child.unref?.();
+        const psHelperPath = path.join(updatesDir(), `anywhereai-updater-${process.pid}-${helperNonce}.ps1`);
+        // Prefix UTF-8 BOM (\uFEFF) so Windows PowerShell 5.1 always decodes as UTF-8 regardless of locale.
+        fs.writeFileSync(psHelperPath, `\uFEFF${buildWindowsInstallerHelperScript()}`, { encoding: "utf8", mode: 0o600, flag: "wx" });
+        createdHelperFiles.push(psHelperPath);
+
+        const psExe = resolveWindowsPowerShellPath(env);
+        appendUpdaterLog(`Spawning Windows PowerShell updater helper (${psExe}) for v${targetVer} staged=${state.stagedPath}`);
+        try {
+          await spawnDetachedHelper(
+            psExe,
+            ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", psHelperPath],
+            {
+              detached: true,
+              stdio: "ignore",
+              windowsHide: true,
+              cwd: updatesDir(),
+              env: childEnv,
+            },
+            { readyFile: readyPath, requireReady: shouldWaitForHelperReady },
+          );
+        } catch (psErr) {
+          appendUpdaterLog(`PowerShell updater helper failed (${psErr?.message || psErr}); attempting cmd.exe fallback`);
+          diagnostics?.log?.("main", "warn", "updater.win_ps_helper_failed", {
+            message: String(psErr?.message || psErr).slice(0, 300),
+          });
+          try { fs.unlinkSync(psHelperPath); } catch { /* ignore */ }
+          if (readyPath) {
+            try { if (fs.existsSync(readyPath)) fs.unlinkSync(readyPath); } catch { /* ignore */ }
+          }
+
+          const cmdHelperPath = path.join(updatesDir(), `anywhereai-updater-${process.pid}-${helperNonce}.cmd`);
+          fs.writeFileSync(cmdHelperPath, buildWindowsCmdInstallerHelperScript(), { encoding: "utf8", mode: 0o600, flag: "wx" });
+          createdHelperFiles.push(cmdHelperPath);
+
+          const cmdExe = resolveWindowsCmdPath(env);
+          try {
+            await spawnDetachedHelper(
+              cmdExe,
+              ["/d", "/c", cmdHelperPath],
+              {
+                detached: true,
+                stdio: "ignore",
+                windowsHide: true,
+                cwd: updatesDir(),
+                env: childEnv,
+              },
+              { readyFile: readyPath, requireReady: shouldWaitForHelperReady },
+            );
+            appendUpdaterLog(`Windows cmd.exe fallback helper confirmed startup (${cmdExe})`);
+          } catch (cmdErr) {
+            throw Object.assign(
+              new Error(`Failed to launch Windows updater helper (PowerShell: ${psErr?.message || psErr}; cmd.exe: ${cmdErr?.message || cmdErr})`),
+              {
+                code: "E_UPDATE_INSTALL_FAILED",
+                detail: `Could not launch the installer automatically. The verified installer is preserved at: ${state.stagedPath}`,
+              },
+            );
+          }
+        }
       } else {
+        const helperPath = path.join(updatesDir(), `anywhereai-updater-${process.pid}-${helperNonce}.sh`);
+        const scriptBody = platform === "darwin" ? buildMacSwapScript() : buildLinuxAppImageSwapScript();
+        fs.writeFileSync(helperPath, scriptBody, { mode: 0o700, flag: "wx" });
+        createdHelperFiles.push(helperPath);
+
         const execName = path.basename(execPath);
         const relaunchMode = env.AA_UPDATER_RELAUNCH_MODE === "direct" ? "direct" : "open";
         const directDebugArg =
@@ -2422,32 +3017,56 @@ function createAppUpdater(deps = {}) {
         const directMockKeychain =
           relaunchMode === "direct" && process.argv.includes("--use-mock-keychain") ? "1" : "";
 
-        const child = spawnImpl("/bin/sh", [helperPath], {
-          detached: true,
-          stdio: "ignore",
-          env: {
-            ...childEnv,
-            AA_UPD_EXEC_NAME: execName,
-            AA_UPD_RELAUNCH_MODE: relaunchMode,
-            ...(directDebugArg ? { AA_UPD_DIRECT_DEBUG_ARG: directDebugArg } : {}),
-            ...(directMockKeychain ? { AA_UPD_DIRECT_MOCK_KEYCHAIN: directMockKeychain } : {}),
+        await spawnDetachedHelper(
+          "/bin/sh",
+          [helperPath],
+          {
+            detached: true,
+            stdio: "ignore",
+            env: {
+              ...childEnv,
+              AA_UPD_EXEC_NAME: execName,
+              AA_UPD_RELAUNCH_MODE: relaunchMode,
+              ...(directDebugArg ? { AA_UPD_DIRECT_DEBUG_ARG: directDebugArg } : {}),
+              ...(directMockKeychain ? { AA_UPD_DIRECT_MOCK_KEYCHAIN: directMockKeychain } : {}),
+            },
           },
-        });
-        child.unref?.();
+          { requireReady: false },
+        );
       }
     } catch (err) {
       if (wrotePending) {
         try { fs.unlinkSync(pendingFile()); } catch { /* ignore */ }
       }
-      if (helperPath) {
-        try { fs.unlinkSync(helperPath); } catch { /* ignore */ }
+      for (const f of createdHelperFiles) {
+        try { if (fs.existsSync(f)) fs.unlinkSync(f); } catch { /* ignore */ }
       }
+      if (readyPath) {
+        try { if (fs.existsSync(readyPath)) fs.unlinkSync(readyPath); } catch { /* ignore */ }
+      }
+      appendUpdaterLog(`installAndRestart aborted before quit: ${err?.message || err}`);
+      diagnostics?.log?.("main", "error", "updater.install_launch_failed", {
+        platform,
+        targetVersion: targetVer,
+        code: err?.code || "E_UPDATE_INSTALL_FAILED",
+        message: String(err?.message || err).slice(0, 300),
+      });
       state.phase = "downloaded";
+      const detail =
+        typeof err?.detail === "string" && err.detail
+          ? err.detail
+          : platform === "win32" && state.stagedPath
+            ? `${String(err?.message || "Failed to launch installer").slice(0, 260)}\nVerified installer is preserved at: ${state.stagedPath}`
+            : undefined;
       state.error = {
         code: typeof err?.code === "string" && /^E_/.test(err.code) ? err.code : "E_UPDATE_INSTALL_FAILED",
         message: String(err?.message || "Failed to launch updater helper").slice(0, 300),
+        ...(detail ? { detail: detail.slice(0, 800) } : {}),
       };
       emit();
+      if (detail && !err.detail) {
+        try { err.detail = detail; } catch { /* ignore */ }
+      }
       throw err;
     }
 
@@ -2707,6 +3326,8 @@ module.exports = {
   verifyReleaseManifestSignature,
   fetchWithSafeRedirects,
   buildSafeHelperEnv,
+  resolveWindowsPowerShellPath,
+  resolveWindowsCmdPath,
   parseCodesignInfo,
   verifyStagedMacApp,
   verifyStagedMacAppAsync,
@@ -2716,5 +3337,6 @@ module.exports = {
   buildMacSwapScript,
   buildLinuxAppImageSwapScript,
   buildWindowsInstallerHelperScript,
+  buildWindowsCmdInstallerHelperScript,
   createAppUpdater,
 };

@@ -93,11 +93,18 @@ export const PROJECT_BOT_DENY_REASON =
 export function isProjectBotToolAllowed(name, opts = {}) {
   if (typeof name !== 'string' || name === '') return false
   if (isAdaptivelyExcludedMcpTool(name, opts)) return false
-  if (PROJECT_BOT_NATIVE_TOOLS.has(name)) return true
-  const browserCfg = opts.browserPlugin !== undefined
-    ? resolveBrowserPluginConfig({ AA_BROWSER_PLUGIN: opts.browserPlugin === null ? 'off' : String(opts.browserPlugin) })
-    : resolveBrowserPluginConfig()
-  if (browserCfg.allowedTools.has(name)) return true
+  const isDelegateOnly = opts.executionStance === 'delegate_only'
+  if (isDelegateOnly) {
+    if (PROJECT_BOT_NATIVE_READ_TOOLS.has(name) || PROJECT_BOT_NATIVE_WRITE_TOOLS.has(name) || PROJECT_BOT_NATIVE_INTERACTION_TOOLS.has(name) || name === 'present') {
+      return true
+    }
+  } else {
+    if (PROJECT_BOT_NATIVE_TOOLS.has(name)) return true
+    const browserCfg = opts.browserPlugin !== undefined
+      ? resolveBrowserPluginConfig({ AA_BROWSER_PLUGIN: opts.browserPlugin === null ? 'off' : String(opts.browserPlugin) })
+      : resolveBrowserPluginConfig()
+    if (browserCfg.allowedTools.has(name)) return true
+  }
   if (PROJECT_BOT_MCP_TOOLS.has(name)) return true
   if (typeof opts?.isUserMcpTool === 'function' && isUserMcpToolName(name)) {
     return Boolean(opts.isUserMcpTool(name))
@@ -196,6 +203,7 @@ export function enforceProjectBotPolicy({
   codeWritePolicy,
   code_write_policy,
   browserPlugin,
+  executionStance,
   nativeCapabilities,
   excludedMcpTools,
   omittedAdaptiveTools,
@@ -235,6 +243,7 @@ export function enforceProjectBotPolicy({
     const nextBotId = normalizedBotId ?? existing.botId
     const nextExplicitPolicy = rawPolicyInput !== undefined ? normalizedExplicitPolicy : existing.explicitCodeWritePolicy
     const nextBrowserPlugin = browserPlugin !== undefined ? browserPlugin : existing.browserPlugin
+    const nextExecutionStance = executionStance !== undefined ? executionStance : existing.executionStance
     const nextNativeCapabilities = nativeCapabilities !== undefined ? nativeCapabilities : existing.nativeCapabilities
     const nextExcludedMcpTools = excludedMcpTools !== undefined ? excludedMcpTools : existing.excludedMcpTools
     const nextOmittedAdaptiveTools = omittedAdaptiveTools !== undefined ? omittedAdaptiveTools : existing.omittedAdaptiveTools
@@ -248,6 +257,7 @@ export function enforceProjectBotPolicy({
     const surfaceChanged =
       nextUserMcpTool !== existing.isUserMcpTool ||
       nextBrowserPlugin !== existing.browserPlugin ||
+      nextExecutionStance !== existing.executionStance ||
       nextNativeCapabilities !== existing.nativeCapabilities ||
       nextExcludedMcpTools !== existing.excludedMcpTools ||
       nextOmittedAdaptiveTools !== existing.omittedAdaptiveTools
@@ -278,6 +288,7 @@ export function enforceProjectBotPolicy({
     existing.botId = nextBotId
     existing.explicitCodeWritePolicy = nextExplicitPolicy
     existing.browserPlugin = nextBrowserPlugin
+    existing.executionStance = nextExecutionStance
     existing.nativeCapabilities = nextNativeCapabilities
     existing.excludedMcpTools = nextExcludedMcpTools
     existing.omittedAdaptiveTools = nextOmittedAdaptiveTools
@@ -323,6 +334,7 @@ export function enforceProjectBotPolicy({
     botId: normalizedBotId,
     explicitCodeWritePolicy: normalizedExplicitPolicy,
     browserPlugin,
+    executionStance,
     nativeCapabilities,
     excludedMcpTools,
     omittedAdaptiveTools,
@@ -338,6 +350,7 @@ export function enforceProjectBotPolicy({
   state.checkToolAllowed = (name) => isProjectBotToolAllowed(name, {
     isUserMcpTool: state.isUserMcpTool,
     browserPlugin: state.browserPlugin,
+    executionStance: state.executionStance,
     nativeCapabilities: state.nativeCapabilities,
     excludedMcpTools: state.excludedMcpTools,
     omittedAdaptiveTools: state.omittedAdaptiveTools,
@@ -380,6 +393,13 @@ export function enforceProjectBotPolicy({
           const resolved = resolveCandidatePath(t, baseDir)
           const hostCheck = checkSensitiveHostPath(resolved, { mode: 'read', vaultRoot: state.vault })
           if (!hostCheck.ok) return { kind: 'deny', reason: hostCheck.reason }
+          const vaultRel = state.vault ? vaultRelativePosix(resolved, state.vault) : null
+          if (state.executionStance === 'delegate_only' && state.vault && vaultRel === null) {
+            return {
+              kind: 'deny',
+              reason: `项目管家当前处于「仅调度不下场（delegate_only）」模式，禁止直接读取非 Vault 项目源码文件（${t}）；请先调 session_list 查历史再通过 agent_send 派给执行会话调研。`,
+            }
+          }
         }
       } else if (PROJECT_BOT_NATIVE_WRITE_TOOLS.has(name)) {
         const targets = extractNativeToolPaths(name, rawArgs, 'write')
@@ -402,6 +422,12 @@ export function enforceProjectBotPolicy({
             })
             if (!scope.ok) return { kind: 'deny', reason: scope.reason }
             continue
+          }
+          if (state.executionStance === 'delegate_only') {
+            return {
+              kind: 'deny',
+              reason: `项目管家当前处于「仅调度不下场（delegate_only）」模式，禁止直接修改非 Vault 项目目录文件（${t}）；请通过 agent_send 派发执行会话完成代码或仓库修改。`,
+            }
           }
           const projectPolicy = checkManagerProjectWritePolicy({
             resolved,

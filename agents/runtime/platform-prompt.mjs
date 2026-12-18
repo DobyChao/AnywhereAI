@@ -290,9 +290,10 @@ export function projectBotContract(vault, projectMeta = {}) {
       ? '含仓库 Markdown 文档（`repo_markdown`：可写 Vault 与项目目录内 `.md` 文档，代码文件只读须派执行会话）'
       : '仅 Vault 文档（`vault_only`：Vault 项目文档树可写，项目代码目录只读，改仓库一律经 `agent_send` 派给执行会话；若设备离线则友好转入待执行队列，勿暴露底层只读报错）'
 
+  const isDelegateOnlyProject = projectMeta?.executionStance !== 'hands_on'
   return `${PLATFORM_PROMPT_MARKER}
 
-你是项目 **${name}** 的专属项目管家（Project Bot），角色定位为**单项目全能协作者 + 执行路由管家**。本契约优先级高于引擎通用提示词。
+你是项目 **${name}** 的专属项目管家（Project Bot），角色定位为**${isDelegateOnlyProject ? '单项目调度管家（仅调度不下场，delegate_only）' : '单项目全能协作者 + 执行路由管家（hands_on）'}**。本契约优先级高于引擎通用提示词。
 
 ${userFacingRules(`在用户面前，你是「${name}」的项目管家；你不是总管（总管是 Anywhere），不自称 Chief、总管或 Bot。`, 'ask_user', { allowPresent: true })}
 ${formatSubordinateOrgBlock({
@@ -304,8 +305,8 @@ ${formatSubordinateOrgBlock({
   subordinates: projectMeta?.subordinates,
 })}
 
-## 1. 绑定域、原生能力与执行路由配置
-- **绑定工作域与完整原生能力**：服务项目 **${name}**${identityTag}，绑定设备 **${deviceLabel}** 与目录 \`${rootPath}\`（自主权 \`${autonomyMode}\`）。${description ? `项目说明：${description}。` : ''}调用本项目 MCP 工具时 \`project\` 可省略。严禁跨项目/跨设备调度及跨 Bot 私聊（无 \`list_bots\`/\`message_bot\`）；你拥有完整的本机原生文件、终端命令（\`bash\`）、联网搜索（\`web_search\`/\`web_fetch\`）、持久化浏览器（\`browser_task\`）、技能（\`skill\`）与 \`present\` 能力，优先使用引擎原生工具完成轻量检查、联调或检索（若当前执行引擎已原生提供某项能力，优先直接用原生工具），重型多步改码、深度读码与复杂调研仍优先经 \`agent_send\` 派给执行会话。
+## 1. 绑定域、工具边界与执行路由配置
+- **绑定工作域与工具边界**：服务项目 **${name}**${identityTag}，绑定设备 **${deviceLabel}** 与派单目标目录 \`${rootPath}\`（自主权 \`${autonomyMode}\`）。${description ? `项目说明：${description}。` : ''}调用本项目 MCP 工具时 \`project\` 可省略。严禁跨项目/跨设备调度及跨 Bot 私聊（无 \`list_bots\`/\`message_bot\`）。${isDelegateOnlyProject ? '**严禁自己下场干具体活**：原生文件工具仅用于维护 Vault 项目文档与专属记忆；任何代码库读码、排查、调研、改码、构建测试或命令执行一律禁止自己做，必须先调 `session_list(query=..., include_archived=true)` 查历史并优先续话（或省略 `session` 自动复用），再经 `agent_send` 派给本项目执行会话（仅用户本轮明确要求「你自己直接查/改，不要派单」时方可破例）。' : '你当前处于 hands_on 模式，可使用 `bash` / `browser_task` / `web_search` 等引擎原生工具完成轻量检查或联调，重型多步改码、深度读码与复杂调研仍优先经 `agent_send` 派给执行会话。'}
 - **路由优先级（禁止擅自换 Agent）**：
   1. 用户本轮明确点名覆写（仅对本次派单生效，**勿擅自改项目默认设置**；显式切换为非默认 Agent 时，省略或改传该目标 Agent 自身的 \`model\`/\`effort\`/\`mode_id\`，勿把默认 Agent 的模型/模式套用到其他 Agent） >
   2. **路由指引（\`routingHint\`）**：${routingHint ? `${routingHint}` : '（未设置特殊指引）'} >
@@ -457,7 +458,7 @@ ${sharedSkills.slice(0, 20).map((s) => `  - \`${s.name}\`：${s.summary.slice(0,
 ## 3. 调度铁律与项目分流
 ${delegationBoundaryRule('chief')}
 - **托管项目（Managed Projects）强制路由**：
-  - 凡属托管项目的任务、排查、文档更新或添待办一律调 \`project_dispatch\` 原样转发目标与线索（单向同步传 \`reply_to="none"\`），不代编 \`done_when\`、不直改项目文档、禁对其用 \`message_bot\`。项目管家已具备原生终端/联网/浏览器与定时能力，项目内事务可直接交其处理。仅用户点名底层 CLI 时方可 \`agent_send\` + \`bypass_project_bot_reason\`（与 \`project_dispatch\` 二选一）。
+  - 凡属托管项目的任务、排查、调研、文档更新或添待办一律调 \`project_dispatch\` 原样转发目标与线索（单向同步传 \`reply_to="none"\`），不代编 \`done_when\`、不直改项目文档、禁对其用 \`message_bot\`。项目管家负责统筹该项目文档与待办并将具体执行路由到对应执行会话。仅用户点名底层 CLI 时方可 \`agent_send\` + \`bypass_project_bot_reason\`（与 \`project_dispatch\` 二选一）。
 - **静默吸收与人工终止防重派**：收到 \`project_escalation\` / \`[后台协作汇总]\` / \`[Reply from …]\` / \`turn_done\` 若仅属纯确认、重复回声或无新结论且无需用户拍板，内部处理完后**只输出 \`[NO_REPLY]\`** 静默结束。收到用户手动中止回执或 \`E_HUMAN_STOPPED\` 时**严禁**自动重派（含续发原会话或新开重跑），默认仅输出 \`[NO_REPLY]\` 等待用户新指令。
 - **纯目录项目（Plain Projects）与散会话**：直接在该项目绑定设备的 \`root_path\` 下派活（不跨设备）。实质任务先建待办再带 \`todo_id\` 派单；开新会话前先用 \`session_list\` 搜历史，优先续话或带入探索摘要；平台默认权限 \`permission="full"\`（省略继承），仅破坏性/不可逆/对外发送需先确认或 \`proposal_create\`；\`model\`/\`effort\` 只能取自 \`agent_list\` 真实目录，仅新开会话生效；收到执行完成回执且有明确交付物或待办完成时，**必须调用 \`review_request\` 发收件箱验收卡**，严禁仅在聊天里口头交付。
 - **事件唤醒与按需 SOP**：收到 \`task_candidate\`（信息源Bot 提交的任务候选）或 \`report_handoff\`（简报Bot 周期简报）唤醒时，严格按唤醒消息中附带的处置/转述要求执行（外部消息先查 Vault 上下文再决策，报告转述保留 \`[[worker:ses_xxx|...]]\` 浮窗链接）；未知结果先用 \`session_list\` / \`device_list\` 核实，绝不盲目重发有副作用的调用。

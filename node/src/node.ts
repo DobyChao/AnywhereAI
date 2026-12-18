@@ -4,8 +4,8 @@
  * sends is ever interpreted as a command line.
  */
 import { randomUUID } from 'node:crypto'
-import { join, isAbsolute, basename, sep } from 'node:path'
-import { existsSync, mkdirSync, readdirSync, statSync, watch, type Dirent, type FSWatcher } from 'node:fs'
+import { join, isAbsolute, basename, dirname, resolve, sep } from 'node:path'
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, watch, type Dirent, type FSWatcher } from 'node:fs'
 import { z } from 'zod'
 import {
   ProtocolError, classifyFailure, nativeQuestionReply, tierForNativeMode, utf8ByteLength, deliveryCapabilitiesOf, isUserQueueOrigin, type NodeHello, type SessionEventDraft, type SessionMeta, type ToolDecl, type AgentDecl, type DeviceInfo,
@@ -93,6 +93,45 @@ import {
   workspaceParentFor,
   type RawWorkspaceDirEntry,
 } from './workspace-browse.ts'
+
+/**
+ * Fast, zero-subprocess detection of the main repository root when `cwd` sits inside a linked git worktree.
+ * Walks up parent directories for `.git`: if `.git` is a regular file containing `gitdir: ...`, resolves its
+ * `commondir` (if present) and returns the parent directory of the shared `.git` directory when it differs
+ * from the worktree root. Returns `undefined` for ordinary non-worktree directories or on any I/O error.
+ */
+export function resolveGitCommonRoot(cwd: string | undefined): string | undefined {
+  if (!cwd || cwd.trim() === '') return undefined
+  let dir = resolve(cwd)
+  for (let depth = 0; depth < 24; depth++) {
+    const dotGit = join(dir, '.git')
+    try {
+      const st = statSync(dotGit)
+      if (st.isDirectory()) return undefined // already in the main repo checkout
+      if (st.isFile()) {
+        const raw = readFileSync(dotGit, 'utf8')
+        const m = /^\s*gitdir:\s*(.+?)\s*$/m.exec(raw)
+        if (!m?.[1]) return undefined
+        const gitDir = isAbsolute(m[1]) ? resolve(m[1]) : resolve(dir, m[1])
+        let commonGitDir = gitDir
+        const commonFile = join(gitDir, 'commondir')
+        if (existsSync(commonFile)) {
+          const rel = readFileSync(commonFile, 'utf8').trim()
+          if (rel) commonGitDir = isAbsolute(rel) ? resolve(rel) : resolve(gitDir, rel)
+        }
+        if (basename(commonGitDir) === '.git') {
+          const commonRoot = dirname(commonGitDir)
+          if (commonRoot && commonRoot !== dir) return commonRoot
+        }
+        return undefined
+      }
+    } catch { /* not found at this level */ }
+    const parent = dirname(dir)
+    if (parent === dir) break
+    dir = parent
+  }
+  return undefined
+}
 
 export interface DiscoveryRoots {
   claude?: string
@@ -3921,7 +3960,11 @@ export class DeviceNode {
         ...(r.meta.worker === true ? { worker: true } : {}),
         ...(r.botRuntime ? { botRuntime: r.botRuntime } : {}),
         system: r.botRuntime
-          ? (r.botRuntime.systemContract ?? 'You are an isolated AnywhereAI Bot executor. Use your native tools on normal project/workspace paths and authorized MCP tools (`anywhere`, `anywhere-memory`, and bound external MCPs) for platform collaboration, while never accessing sensitive host credential/config/rc paths or unauthorized personal MCP servers.')
+          ? (r.botRuntime.systemContract ?? (
+            r.botRuntime.executionStance === 'delegate_only'
+              ? 'You are an isolated AnywhereAI Steward Bot (`delegate_only`). Never directly read repository code, run research, edit business code, or execute shell commands — inspect history via `anywhere` MCP `session_list` and dispatch work via `project_dispatch` / `agent_send`, and use `anywhere-memory` MCP for Vault memory and documents.'
+              : 'You are an isolated AnywhereAI Bot executor. Use your native tools on normal project/workspace paths and authorized MCP tools (`anywhere`, `anywhere-memory`, and bound external MCPs) for platform collaboration, while never accessing sensitive host credential/config/rc paths or unauthorized personal MCP servers.'
+          ))
           : `Shared Markdown document library: ${JSON.stringify(this.o.locations.vault.path)}. Use native file/search/edit tools to maintain .md files. Read root and target directory AGENTS.md first. When adding a todo with background, steps, or acceptance criteria, also create a companion detail note (<todo-doc>/<slug>.md, type: note) and link it on the task line via [[<todo-doc>/<slug>|详情]]. Changes are validated and synchronized by AnywhereAI; protected guides/system documents require user approval. Do not bypass validation or approval.`,
       })
     } catch (err) {
@@ -4845,7 +4888,10 @@ export class DeviceNode {
       try {
         r.off?.(); await r.session?.close(); r.session = undefined
         // Clearing a model/effort/mode REMOVES the key: a frame carries JSON, and an explicit `undefined` is not JSON.
+        const nextGitCommonDir = resolveGitCommonRoot(nextCwd)
         const nextMeta: SessionMeta = { ...r.meta, permissionMode: reopenPermission, writes, cwd: nextCwd, noProject: nextNoProject }
+        if (nextGitCommonDir) nextMeta.gitCommonDir = nextGitCommonDir
+        else delete nextMeta.gitCommonDir
         delete nextMeta.model
         delete nextMeta.effort
         delete nextMeta.planMode
@@ -5183,6 +5229,9 @@ export class DeviceNode {
       if (reqModeId) meta.modeId = reqModeId
       if (p.worker === true) meta.worker = true
       meta.cwd = cwd
+      const detectedGitCommonDir = nextBotRuntime ? undefined : resolveGitCommonRoot(cwd)
+      if (detectedGitCommonDir) meta.gitCommonDir = detectedGitCommonDir
+      else delete meta.gitCommonDir
       meta.writes = p.writes
       meta.permissionMode = permissionMode
       meta.noProject = p.noProject ?? existing?.meta.noProject ?? false
@@ -5226,6 +5275,8 @@ export class DeviceNode {
           || prevBotRuntime?.authMode !== nextBotRuntime.authMode
           || prevBotRuntime?.permissionMode !== nextBotRuntime.permissionMode
           || prevBotRuntime?.permissionModeId !== nextBotRuntime.permissionModeId
+          || prevBotRuntime?.executionStance !== nextBotRuntime.executionStance
+          || prevBotRuntime?.codeWritePolicy !== nextBotRuntime.codeWritePolicy
         )),
       )
       // An explicit model/effort/mode/agent/botRuntime change on open reopens the engine session cleanly.

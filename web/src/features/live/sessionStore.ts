@@ -19,6 +19,7 @@ import { loadProtocol, type Protocol, type SessionEvent, type SessionMeta, type 
 import { Timeline, projectAll } from '../../lib/api/timeline'
 import type { PendingRequestSummary } from '../../../../packages/protocol/src/recovery.ts'
 import { EMPTY_TRANSCRIPT, TranscriptFolder, type AgentEvent, type Transcript } from '../../lib/agentEvents'
+import { deleteChatScrollPosition, makeChatScrollMemoryKey } from '../orca-chat/chatScrollMemory'
 
 interface QueueOverlay {
   id: number
@@ -1725,7 +1726,9 @@ export function refreshOpenSessions(hub: string): void {
 export function storeDropSession(hub: string, sid: string): void {
   const key = keyOf(hub, sid)
   const entry = entries.get(key)
-  const space = entry?.space ?? (() => { const curHub = getHub(); return curHub ? stableHubKey(curHub) : '' })()
+  const space = entry !== undefined
+    ? entry.space
+    : (() => { const curHub = getHub(); return curHub ? stableHubKey(curHub) : undefined })()
   entries.delete(key)
   hydration.delete(key)
   prefetching.delete(key)
@@ -1733,7 +1736,10 @@ export function storeDropSession(hub: string, sid: string): void {
   inflight.delete(key)
   externalSyncTriedAt.delete(key)
   open.get(hub)?.delete(sid)
-  if (space) void cacheDrop(space, sid).catch(() => undefined)
+  if (space !== undefined) {
+    if (space) void cacheDrop(space, sid).catch(() => undefined)
+    deleteChatScrollPosition(makeChatScrollMemoryKey(space, sid))
+  }
   notify(hub, sid)
 }
 

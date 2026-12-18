@@ -16,13 +16,30 @@ import { randomBytes } from 'node:crypto'
 import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path'
-import type { BotKind, ParamsOf } from '@anywhereai/protocol'
+import type { BotExecutionStance, BotKind, ParamsOf } from '@anywhereai/protocol'
+
+/** Native Claude Code tools physically hidden via `disallowedTools` when a Bot runs in `delegate_only` steward stance. */
+export const CLAUDE_STEWARD_DISALLOWED_TOOLS = [
+  'Bash',
+  'Edit',
+  'Write',
+  'MultiEdit',
+  'NotebookEdit',
+  'WebSearch',
+  'WebFetch',
+  'Agent',
+  'Task',
+  'Read',
+  'Glob',
+  'Grep',
+] as const
 
 export type RawBotRuntimeParam = NonNullable<ParamsOf<'node.session.open'>['botRuntime']>
 
 export interface ResolvedBotRuntime {
   readonly botId: string
   readonly botKind: BotKind
+  readonly executionMode?: 'server' | 'local' | undefined
   readonly executorEngine: 'claude' | 'codex' | 'antigravity'
   readonly botToken: string
   readonly mcpUrl: string
@@ -34,6 +51,8 @@ export interface ResolvedBotRuntime {
   readonly strictMcp: true
   readonly permissionMode: 'read' | 'write' | 'full'
   readonly permissionModeId?: string | undefined
+  readonly executionStance?: BotExecutionStance | undefined
+  readonly codeWritePolicy?: 'vault_only' | 'repo_markdown' | 'project_code' | undefined
   readonly systemContract?: string | undefined
   readonly providerAuth?: {
     readonly apiKey?: string | undefined
@@ -126,6 +145,7 @@ export function buildScrubbedBotEnv(homeDir: string, parentEnv: NodeJS.ProcessEn
  * Use `evaluateBotToolPermission` for full Bot tool authorization (allowing native tools on non-sensitive paths).
  */
 export function isAllowedBotMcpTool(toolName: string, allowedServerNames: readonly string[]): boolean {
+  if (!Array.isArray(allowedServerNames) || allowedServerNames.length === 0) return false
   if (!toolName.startsWith('mcp__')) return false
   const rest = toolName.slice('mcp__'.length)
   const sep = rest.indexOf('__')
@@ -663,6 +683,8 @@ export interface BotToolPolicyOptions extends BotSensitivePathCheckOptions {
   readonly permissionMode?: 'read' | 'write' | 'full' | undefined
   /** Exact engine-native permission mode id (e.g. Antigravity 'turbo'/'auto'/'accept-edits'/'default'/'plan', Claude 'bypassPermissions'/'acceptEdits'/'default'/'plan', Codex 'danger-full-access'/'workspace-write'/'read-only'). */
   readonly permissionModeId?: string | undefined
+  /** Behavioral stance (`delegate_only` restricts stewards from directly doing research, code reading, code edits, or shell execution). */
+  readonly executionStance?: BotExecutionStance | undefined
   readonly acpToolKind?: string | undefined
 }
 
@@ -671,7 +693,7 @@ export type BotToolPermissionAction = 'allow' | 'ask' | 'deny'
 export interface BotToolPermissionDecision {
   readonly allowed: boolean
   readonly action: BotToolPermissionAction
-  readonly category: 'authorized_mcp' | 'unauthorized_mcp' | 'native_tool' | 'sensitive_path_blocked' | 'permission_mode_blocked'
+  readonly category: 'authorized_mcp' | 'unauthorized_mcp' | 'native_tool' | 'sensitive_path_blocked' | 'permission_mode_blocked' | 'steward_delegation_required'
   readonly reason?: string | undefined
 }
 
@@ -858,6 +880,43 @@ export function evaluateBotToolPermission(
       action: 'deny',
       category: 'permission_mode_blocked',
       reason: `Headless ${opts.botKind} worker blocked native tool "${clean}". Use anywhere / anywhere-memory MCP tools (doc_list, doc_read${opts.botKind === 'reporter' ? ', doc_write, report_deliver' : ', candidate_write, window_skip'}) instead.`,
+    }
+  }
+
+  // 2c. Pure-orchestrator stewards (`delegate_only`, default for Chief & Project Bots):
+  //     Authorized MCP tools (`anywhere`, `anywhere-memory`, bound `ext_*`) already passed step 1.
+  //     Block native repo code reading, web search/fetch, edits, shell commands, and native subagent spawning
+  //     so stewards strictly delegate concrete work to execution sessions instead of doing it themselves.
+  if (opts.executionStance === 'delegate_only') {
+    const lowerStewardTool = clean.toLowerCase()
+    const isStewardMetaTool =
+      lowerStewardTool === 'askuserquestion'
+      || lowerStewardTool === 'ask_question'
+      || lowerStewardTool === 'ask_user'
+      || lowerStewardTool === 'read_own_chat'
+      || lowerStewardTool === 'update_steps'
+    if (isStewardMetaTool) {
+      return { allowed: true, action: 'allow', category: 'native_tool' }
+    }
+    const isLocalFileRead =
+      (lowerStewardTool === 'read'
+        || lowerStewardTool === 'read_file'
+        || lowerStewardTool === 'view_file'
+        || lowerStewardTool === 'list_dir'
+        || lowerStewardTool === 'ls')
+      && commands.length === 0
+      && paths.length > 0
+      && Boolean(opts.botWorkspaceDir)
+      && paths.every((p) => isBotPathWithinWorkspace(p, { hostHomeDir: opts.hostHomeDir, cwd: opts.botWorkspaceDir, botWorkspaceDir: opts.botWorkspaceDir }))
+    if (isLocalFileRead) {
+      return { allowed: true, action: 'allow', category: 'native_tool' }
+    }
+    const dispatchHint = opts.botKind === 'chief' ? 'project_dispatch / agent_send' : 'agent_send'
+    return {
+      allowed: false,
+      action: 'deny',
+      category: 'steward_delegation_required',
+      reason: `管家边界拦截（delegate_only）：禁止直接使用执行器原生工具 "${clean}" 自行读码、调研、改码、跑命令或启动原生子代理。请先调 anywhere MCP 的 session_list(query=..., include_archived=true) 检索历史会话并优先续话，再通过 ${dispatchHint} 派发给对应执行会话（读写记忆与文档请调用 anywhere-memory MCP）。`,
     }
   }
 
@@ -1053,9 +1112,19 @@ export async function probeLiveMcpServerTools(
  * - Falls back cleanly to `botRuntime.workingDir` or `botRuntime.workspaceDir` when no valid directory is provided.
  */
 export function resolveBotWorkingDir(
-  botRuntime: Pick<ResolvedBotRuntime, 'workspaceDir' | 'workingDir' | 'hostHomeDir'>,
+  botRuntime: Pick<ResolvedBotRuntime, 'workspaceDir' | 'workingDir' | 'hostHomeDir' | 'executionStance'>,
   requestedCwd?: string | null | undefined,
 ): string {
+  // Pure-orchestrator stewards (`delegate_only`) and headless MCP workers MUST stay anchored in their
+  // isolated workspace directory (containing materialized AGENTS.md/CLAUDE.md), never directly inside a
+  // business code repository where coding agents reflexively scan/edit files instead of dispatching.
+  if (
+    botRuntime.executionStance === 'delegate_only'
+    || botRuntime.executionStance === 'readonly_mcp'
+    || botRuntime.executionStance === 'vault_mcp_only'
+  ) {
+    return botRuntime.workspaceDir
+  }
   const candidates = [requestedCwd, botRuntime.workingDir]
   for (const raw of candidates) {
     const clean = typeof raw === 'string' ? raw.trim() : ''
@@ -1378,24 +1447,27 @@ export function materializeBotExecutorSandbox(opts: {
       }
     }
 
+    const isDelegateOnly = runtime.executionStance === 'delegate_only'
     const botPermissionMode: 'read' | 'write' | 'full' = runtime.permissionMode ?? 'full'
     const rawCodexModeId = runtime.permissionModeId?.trim()
-    const codexSandboxMode = rawCodexModeId === 'read-only' || rawCodexModeId === 'plan'
+    const codexSandboxMode = isDelegateOnly
       ? 'read-only'
-      : rawCodexModeId === 'workspace-write' || rawCodexModeId === 'default'
-        ? 'workspace-write'
-        : rawCodexModeId === 'danger-full-access'
-          ? 'danger-full-access'
-          : botPermissionMode === 'read'
-            ? 'read-only'
-            : botPermissionMode === 'write'
-              ? 'workspace-write'
-              : 'danger-full-access'
+      : rawCodexModeId === 'read-only' || rawCodexModeId === 'plan'
+        ? 'read-only'
+        : rawCodexModeId === 'workspace-write' || rawCodexModeId === 'default'
+          ? 'workspace-write'
+          : rawCodexModeId === 'danger-full-access'
+            ? 'danger-full-access'
+            : botPermissionMode === 'read'
+              ? 'read-only'
+              : botPermissionMode === 'write'
+                ? 'workspace-write'
+                : 'danger-full-access'
     const tomlLines: string[] = [
       '# Isolated AnywhereAI Bot Codex runtime configuration (auto-generated).',
       `sandbox_mode = ${tomlString(codexSandboxMode)}`,
       'approval_policy = "on-request"',
-      'web_search = "live"',
+      `web_search = ${isDelegateOnly ? '"disabled"' : '"live"'}`,
     ]
     if (auth?.model) {
       tomlLines.push(`model = ${tomlString(auth.model)}`)
@@ -1439,11 +1511,43 @@ export function materializeBotExecutorSandbox(opts: {
     writeFileAtomicSync(mcpConfigPath, `${tomlLines.join('\n')}\n`, 0o600)
   }
 
-  const workingDir = resolveBotWorkingDir({ workspaceDir, hostHomeDir: hostHome }, opts.cwd)
+  // Materialize role contract rule files inside the isolated Bot workspace so CLI/ACP executors
+  // (Antigravity, Codex, Claude) retain the steward boundary across `session/resume`, compaction,
+  // and engines that ignore non-standard `_meta.systemPrompt`.
+  const workspaceRuleText = runtime.systemContract?.trim()
+    || (runtime.executionStance === 'delegate_only'
+      ? [
+          `# AnywhereAI Steward Role Boundary (${runtime.botId}, stance=delegate_only)`,
+          '- You are an orchestrator/steward, NOT a hands-on code executor or researcher.',
+          '- NEVER read/edit project source code, run shell commands, search the web, or spawn native subagents directly.',
+          '- Use `anywhere-memory` MCP for Vault memory/docs, and `anywhere` MCP (`session_list(query=..., include_archived=true)`, `agent_send`, `project_dispatch`, `todo_add`, `review_request`) for all execution work.',
+        ].join('\n')
+      : '')
+  if (workspaceRuleText !== '') {
+    const ruleContent = `${workspaceRuleText}\n`
+    try {
+      writeFileAtomicSync(join(workspaceDir, 'AGENTS.md'), ruleContent, 0o600)
+      if (runtime.executorEngine === 'claude') {
+        writeFileAtomicSync(join(workspaceDir, 'CLAUDE.md'), ruleContent, 0o600)
+      } else if (runtime.executorEngine === 'antigravity') {
+        const geminiDir = join(workspaceDir, '.gemini')
+        mkdirSync(geminiDir, { recursive: true, mode: 0o700 })
+        writeFileAtomicSync(join(geminiDir, 'GEMINI.md'), ruleContent, 0o600)
+      }
+    } catch {
+      // Best-effort workspace rule file materialization; systemContract & pre-turn envelope remain active.
+    }
+  }
+
+  const workingDir = resolveBotWorkingDir(
+    { workspaceDir, hostHomeDir: hostHome, executionStance: runtime.executionStance },
+    opts.cwd,
+  )
 
   return {
     botId: runtime.botId,
     botKind: runtime.botKind,
+    ...(runtime.executionMode ? { executionMode: runtime.executionMode } : {}),
     executorEngine: runtime.executorEngine,
     botToken: runtime.botToken,
     mcpUrl,
@@ -1455,6 +1559,8 @@ export function materializeBotExecutorSandbox(opts: {
     strictMcp: true,
     permissionMode: runtime.permissionMode ?? 'full',
     ...(runtime.permissionModeId ? { permissionModeId: runtime.permissionModeId } : {}),
+    ...(runtime.executionStance ? { executionStance: runtime.executionStance } : {}),
+    ...(runtime.codeWritePolicy ? { codeWritePolicy: runtime.codeWritePolicy } : {}),
     ...(runtime.systemContract ? { systemContract: runtime.systemContract } : {}),
     ...(auth ? { providerAuth: { ...auth } } : {}),
     rootDir,

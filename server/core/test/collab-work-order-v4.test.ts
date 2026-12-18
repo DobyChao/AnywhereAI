@@ -644,10 +644,21 @@ describe('Work-Order Collaboration v4 (P0 + P1 + P2) Backend Suite', () => {
       ])
       await env.core.chief.idle()
 
+      const launch3Blocked = await mcpCall(env, botTok, 'agent_send', {
+        todo_id: todoId,
+        agent: 'claude',
+        session: 'new',
+        message: '新会话补充集成测试',
+        request_id: 'req-p1-l3-blocked',
+      })
+      assert.equal(launch3Blocked.ok, false, JSON.stringify(launch3Blocked))
+      assert.equal(launch3Blocked.code, 'E_WARM_SESSION_EXISTS', 'explicit session=new on idle same-task session without reason must trigger guardrail')
+
       const launch3 = await mcpCall(env, botTok, 'agent_send', {
         todo_id: todoId,
         agent: 'claude',
         session: 'new',
+        new_session_reason: '独立干净会话补充集成测试',
         message: '新会话补充集成测试',
         request_id: 'req-p1-l3',
       })

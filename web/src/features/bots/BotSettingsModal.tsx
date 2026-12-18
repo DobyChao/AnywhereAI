@@ -43,10 +43,13 @@ import { derivePermissionTierFromModeId, resolveModeDesc, resolveModeLabel } fro
 import { BotMcpBindingPicker } from '../../components/mcp/BotMcpBindingPicker'
 import {
   botRegistryIdOf,
+  defaultInteractiveBotStance,
   getBotRegistryDetail,
+  normalizeInteractiveBotStance,
   updateBotRegistry,
   type BotPermissionMode,
   type BotRegistryRecordView,
+  type InteractiveBotStance,
 } from '../../lib/api/botExecutors'
 import { BotExecutorPanel } from './BotExecutorModal'
 import { fallbackEffortIdsForEngine, resolveBotCatalogTarget, type ExecutorAgentOption } from './botExecutorPickerModel'
@@ -128,10 +131,12 @@ export function BotSettingsModal({
   const [permissionDraft, setPermissionDraft] = useState<BotPermissionMode>('full')
   const [permissionModeIdDraft, setPermissionModeIdDraft] = useState('')
   const [permissionTouched, setPermissionTouched] = useState(false)
+  const [stanceDraft, setStanceDraft] = useState<InteractiveBotStance>('delegate_only')
   const [savedModel, setSavedModel] = useState('')
   const [savedEffort, setSavedEffort] = useState('')
   const [savedPermission, setSavedPermission] = useState<BotPermissionMode>('full')
   const [savedPermissionModeId, setSavedPermissionModeId] = useState('')
+  const [savedStance, setSavedStance] = useState<InteractiveBotStance>('delegate_only')
   const [savingModel, setSavingModel] = useState(false)
   const autoRetriedCatalogKeyRef = useRef('')
 
@@ -146,16 +151,23 @@ export function BotSettingsModal({
     const ef = rec?.effort ?? a.preferences?.effort ?? ''
     const perm = normalizeBotPermissionMode(rec?.permissionMode ?? a.permissionMode ?? a.defaultPermission)
     const modeId = (rec?.permissionModeId ?? a.permissionModeId ?? '').trim()
+    const inferredKind = rec?.kind ?? (a.kind === 'super' ? 'chief' : (project?.id || a.projectId || isProjectBotAgent(a) ? 'project' : 'custom'))
+    const stance = normalizeInteractiveBotStance(
+      rec?.executionStance ?? a.executionStance,
+      defaultInteractiveBotStance(inferredKind),
+    )
     setModelDraft(m)
     setEffortDraft(ef)
     setPermissionDraft(perm)
     setPermissionModeIdDraft(modeId)
     setPermissionTouched(false)
+    setStanceDraft(stance)
     setSavedModel(m)
     setSavedEffort(ef)
     setSavedPermission(perm)
     setSavedPermissionModeId(modeId)
-  }, [])
+    setSavedStance(stance)
+  }, [project?.id])
 
   const loadDetail = useCallback(async () => {
     if (!agent || !botId) return
@@ -285,6 +297,7 @@ export function BotSettingsModal({
   }, [allAgents, botId, isChief])
 
   const effectiveExecutorKind = draftExecutor?.executorKind ?? record?.executorKind ?? agent?.executorKind
+  const canConfigureStance = !isWorker
   const canConfigurePermission = !isWorker
     && effectiveExecutorKind !== 'external-mcp'
     && (!isProjectKeeper || effectiveExecutorKind === 'local-cli' || effectiveExecutorKind === 'acp')
@@ -460,6 +473,7 @@ export function BotSettingsModal({
           || (Boolean(cleanModeId) && cleanModeId !== savedEffectivePermissionModeId)
         ))
       )
+      const stanceChanged = canConfigureStance && stanceDraft !== savedStance
       if (live) {
         const switched = opts?.switchedBot
         const modelOrEffortChanged = switched
@@ -471,7 +485,9 @@ export function BotSettingsModal({
           && (!cleanModeId || !switched.permissionModeId || switched.permissionModeId === cleanModeId),
         )
         const needPermPatch = permChanged && !switchedPermMatches
-        const result = (!modelOrEffortChanged && !needPermPatch && switched)
+        const switchedStanceMatches = Boolean(switched && switched.executionStance === stanceDraft)
+        const needStancePatch = stanceChanged && !switchedStanceMatches
+        const result = (!modelOrEffortChanged && !needPermPatch && !needStancePatch && switched)
           ? { bot: switched, deferred: false }
           : await updateBotRegistry(botId, {
               model: cleanModel,
@@ -482,11 +498,13 @@ export function BotSettingsModal({
                     ...(cleanModeId ? { permissionModeId: cleanModeId } : {}),
                   }
                 : {}),
+              ...(needStancePatch ? { executionStance: stanceDraft } : {}),
             })
         deferred = result.deferred === true
         const finalBot = result.bot
         const nextPerm = normalizeBotPermissionMode(finalBot.permissionMode ?? permissionDraft)
         const nextModeId = (finalBot.permissionModeId ?? (needPermPatch ? cleanModeId : savedPermissionModeId) ?? '').trim()
+        const nextStance = normalizeInteractiveBotStance(finalBot.executionStance ?? stanceDraft, savedStance)
         setRecord(finalBot)
         setSavedModel(finalBot.model ?? '')
         setSavedEffort(finalBot.effort ?? '')
@@ -499,6 +517,8 @@ export function BotSettingsModal({
         setPermissionModeIdDraft(nextModeId)
         setSavedPermissionModeId(nextModeId)
         setPermissionTouched(false)
+        setStanceDraft(nextStance)
+        setSavedStance(nextStance)
         if (catalogAgentId) invalidateAgentCatalog(catalogAgentId, catalogDeviceId)
         if (finalBot.hostAgentId) invalidateAgentCatalog(finalBot.hostAgentId, finalBot.hostDeviceId ?? null)
         invalidateAgentCatalog(botId, finalBot.hostDeviceId ?? catalogDeviceId)
@@ -506,6 +526,7 @@ export function BotSettingsModal({
       } else {
         updateDemoAgent(agent.id, {
           model: cleanModel ?? DEMO_MODELS[0].id,
+          ...(canConfigureStance ? { executionStance: stanceDraft } : {}),
           ...(canConfigurePermission
             ? {
                 permissionMode: permissionDraft,
@@ -519,12 +540,13 @@ export function BotSettingsModal({
         setSavedPermission(permissionDraft)
         setSavedPermissionModeId(cleanModeId ?? '')
         setPermissionTouched(false)
+        setSavedStance(stanceDraft)
         await onUpdated?.()
       }
       if (deferred) {
         toast(t('botSettings.modelQueued'))
       } else if (!opts?.silentToast) {
-        toast(permChanged ? t('botSettings.runtimeSaved') : t('botSettings.modelSaved'), { tone: 'ok' })
+        toast(permChanged || stanceChanged ? t('botSettings.runtimeSaved') : t('botSettings.modelSaved'), { tone: 'ok' })
       }
       if (opts?.closeOnSuccess) {
         onClose()
@@ -551,15 +573,46 @@ export function BotSettingsModal({
       || (Boolean(effectivePermissionModeId) && effectivePermissionModeId !== savedEffectivePermissionModeId)
     ))
   )
+  const stanceDirty = canConfigureStance && stanceDraft !== savedStance
   const modelDirty = previewingOtherExecutor
-    ? Boolean(modelDraft.trim() || effortDraft.trim() || permissionDirty)
-    : (modelDraft.trim() !== savedModel.trim() || effortDraft.trim() !== savedEffort.trim() || permissionDirty)
+    ? Boolean(modelDraft.trim() || effortDraft.trim() || permissionDirty || stanceDirty)
+    : (modelDraft.trim() !== savedModel.trim() || effortDraft.trim() !== savedEffort.trim() || permissionDirty || stanceDirty)
   const displayName = name || agent.name
   const defaultModelDisplay = fallbackDefaultModel
     ? (models.find((m) => m.id === fallbackDefaultModel)?.name || fallbackDefaultModel)
     : ''
 
-  const modelControlsGrid = effectiveExecutorKind === 'external-mcp' ? null : (
+  const stanceControl = canConfigureStance ? (
+    <div className="bot-settings-field" data-testid="bot-settings-stance">
+      <span className="bot-settings-label">{t('botSettings.stance.label')}</span>
+      <SelectField
+        value={stanceDraft}
+        onChange={(v) => setStanceDraft(normalizeInteractiveBotStance(v, savedStance))}
+        options={[
+          {
+            value: 'delegate_only',
+            label: t('botSettings.stance.delegate_only'),
+            hint: t('botSettings.stance.delegate_only.desc'),
+          },
+          {
+            value: 'hands_on',
+            label: t('botSettings.stance.hands_on'),
+            hint: t('botSettings.stance.hands_on.desc'),
+          },
+        ]}
+        ariaLabel={t('botSettings.stance.label')}
+        sheetTitle={t('botSettings.stance.label')}
+        searchable={false}
+      />
+      <span className="settings-hint">
+        {t(`botSettings.stance.${stanceDraft}.desc`)}
+      </span>
+    </div>
+  ) : null
+
+  const modelControlsGrid = effectiveExecutorKind === 'external-mcp'
+    ? (stanceControl ? <div className="bot-settings-model-block" data-testid="bot-settings-model">{stanceControl}</div> : null)
+    : (
     <div className="bot-settings-model-block" data-testid="bot-settings-model">
       {live && catalog.error && (
         <div className="bot-exec-reject-box" role="alert">
@@ -668,6 +721,7 @@ export function BotSettingsModal({
           </button>
         </div>
       )}
+      {stanceControl}
       {canConfigurePermission && (
         <div className="bot-settings-field" data-testid="bot-settings-permission">
           <span className="bot-settings-label">{t('botSettings.permission.label')}</span>
@@ -856,6 +910,7 @@ export function BotSettingsModal({
                 const nextEffort = updated.effort ?? ''
                 const nextPerm = normalizeBotPermissionMode(updated.permissionMode)
                 const nextModeId = (updated.permissionModeId ?? '').trim()
+                const nextStance = normalizeInteractiveBotStance(updated.executionStance, savedStance)
                 setModelDraft(nextModel)
                 setSavedModel(nextModel)
                 setEffortDraft(nextEffort)
@@ -865,6 +920,8 @@ export function BotSettingsModal({
                 setPermissionModeIdDraft(nextModeId)
                 setSavedPermissionModeId(nextModeId)
                 setPermissionTouched(false)
+                setStanceDraft(nextStance)
+                setSavedStance(nextStance)
                 if (catalogAgentId) invalidateAgentCatalog(catalogAgentId, catalogDeviceId)
                 if (updated.hostAgentId) invalidateAgentCatalog(updated.hostAgentId, updated.hostDeviceId ?? null)
                 invalidateAgentCatalog(botId, updated.hostDeviceId ?? null)
@@ -874,10 +931,17 @@ export function BotSettingsModal({
               extraDirty={modelDirty}
               extraSaving={savingModel}
               onSaveExtra={(opts) => handleSaveModel(undefined, opts)}
-              switchExtraParams={canConfigurePermission && permissionTouched ? {
-                permissionMode: permissionDraft,
-                permissionModeId: effectivePermissionModeId || null,
-              } : undefined}
+              switchExtraParams={
+                (canConfigurePermission && permissionTouched) || stanceDirty
+                  ? {
+                      ...(canConfigurePermission && permissionTouched ? {
+                        permissionMode: permissionDraft,
+                        permissionModeId: effectivePermissionModeId || null,
+                      } : {}),
+                      ...(stanceDirty ? { executionStance: stanceDraft } : {}),
+                    }
+                  : undefined
+              }
               showCloseButton
             />
           ) : (

@@ -1367,3 +1367,414 @@ test("createAppUpdater: optimized 30m periodic cadence, throttled focus/wake sil
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("Windows self-update: deduplicated env (no .NET Hashtable crash), ready handshake, cmd.exe fallback, lock drain, UAC reconciliation & cache reuse", async () => {
+  const { EventEmitter } = require("node:events");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "aa-upd-win-fix-"));
+  try {
+    // 1. Simulate Windows case-insensitive process.env Proxy + mixed-case plain object:
+    //    buildSafeHelperEnv MUST NEVER emit duplicate case-colliding keys (SystemRoot/SYSTEMROOT, PATH/Path, ComSpec/COMSPEC)
+    //    which crash Windows PowerShell 5.1 / .NET Start-Process with "Item has already been added"!
+    const backingWinEnv = {
+      SystemRoot: "C:\\Windows",
+      SystemDrive: "C:",
+      WINDIR: "C:\\Windows",
+      ComSpec: "C:\\Windows\\system32\\cmd.exe",
+      Path: "C:\\Windows\\system32;C:\\Windows",
+      PATHEXT: ".COM;.EXE;.BAT;.CMD",
+      PSModulePath: "C:\\Windows\\system32\\WindowsPowerShell\\v1.0\\Modules",
+      USERNAME: "测试用户",
+      USERDOMAIN: "DESKTOP-WIN",
+      APPDATA: "C:\\Users\\测试用户\\AppData\\Roaming",
+      LOCALAPPDATA: "C:\\Users\\测试用户\\AppData\\Local",
+      USERPROFILE: "C:\\Users\\测试用户",
+      ProgramFiles: "C:\\Program Files",
+      "ProgramFiles(x86)": "C:\\Program Files (x86)",
+      OPENAI_API_KEY: "sk-must-be-stripped",
+      AA_ADMIN_TOKEN: "aa-admin-secret",
+    };
+    const caseInsensitiveWinEnv = new Proxy(backingWinEnv, {
+      get(target, prop) {
+        if (typeof prop !== "string") return Reflect.get(target, prop);
+        const match = Object.keys(target).find((k) => k.toUpperCase() === prop.toUpperCase());
+        return match ? target[match] : undefined;
+      },
+    });
+
+    const safeProxyEnv = updater.buildSafeHelperEnv(caseInsensitiveWinEnv, "win32");
+    const upperProxyKeys = Object.keys(safeProxyEnv).map((k) => k.toUpperCase());
+    assert.equal(new Set(upperProxyKeys).size, upperProxyKeys.length, `duplicate case keys found: ${Object.keys(safeProxyEnv).join(", ")}`);
+    assert.equal(safeProxyEnv.SystemRoot, "C:\\Windows");
+    assert.equal(safeProxyEnv.SYSTEMROOT, undefined);
+    assert.equal(safeProxyEnv.ComSpec, "C:\\Windows\\system32\\cmd.exe");
+    assert.equal(safeProxyEnv.COMSPEC, undefined);
+    assert.equal(safeProxyEnv.PATH, "C:\\Windows\\system32;C:\\Windows");
+    assert.equal(safeProxyEnv.Path, undefined);
+    assert.equal(safeProxyEnv.USERNAME, "测试用户", "USERNAME must be preserved for NSIS tasklist/taskkill");
+    assert.equal(safeProxyEnv.PSModulePath, "C:\\Windows\\system32\\WindowsPowerShell\\v1.0\\Modules");
+    assert.equal(safeProxyEnv.OPENAI_API_KEY, undefined);
+    assert.equal(safeProxyEnv.AA_ADMIN_TOKEN, undefined);
+
+    const safeMixedPlain = updater.buildSafeHelperEnv(
+      { Path: "C:\\A", PATH: "C:\\B", systemroot: "C:\\Windows", SYSTEMROOT: "C:\\Windows", ComSpec: "C:\\cmd.exe", COMSPEC: "C:\\cmd.exe" },
+      "win32",
+    );
+    const upperMixedKeys = Object.keys(safeMixedPlain).map((k) => k.toUpperCase());
+    assert.equal(new Set(upperMixedKeys).size, upperMixedKeys.length);
+
+    // 2. Absolute PowerShell / cmd.exe resolution when System32 binaries exist, with safe fallback
+    const psAbs = updater.resolveWindowsPowerShellPath(
+      { SystemRoot: "C:\\Windows" },
+      { existsSync: (p) => p === "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" },
+    );
+    assert.equal(psAbs, "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+    assert.equal(updater.resolveWindowsPowerShellPath({}, { existsSync: () => false }), "powershell.exe");
+
+    const cmdAbs = updater.resolveWindowsCmdPath(
+      { ComSpec: "C:\\Windows\\system32\\cmd.exe" },
+      { existsSync: (p) => p === "C:\\Windows\\system32\\cmd.exe" },
+    );
+    assert.equal(cmdAbs, "C:\\Windows\\system32\\cmd.exe");
+    assert.equal(updater.resolveWindowsCmdPath({}, { existsSync: () => false }), "cmd.exe");
+
+    // 3. Helper scripts contract: installDir child-process/postgres lock drain, --updated, -WindowStyle Normal,
+    //    -PassThru -Wait, BOM-free JSON result, UAC 1223 detection, relaunch on failure, and delayed-expansion cmd fallback
+    const psScript = updater.buildWindowsInstallerHelperScript();
+    assert.ok(psScript.includes("\r\n"), "PowerShell script should use CRLF line endings");
+    assert.ok(psScript.includes("AA_UPD_READY_FILE"));
+    assert.ok(psScript.includes("AA_UPD_RESULT_FILE"));
+    assert.ok(psScript.includes("AA_UPD_INSTALL_DIR"));
+    assert.ok(psScript.includes("Get-InstallDirProcesses"));
+    assert.ok(psScript.includes("-LiteralPath $logPath") && psScript.includes("-Encoding UTF8"));
+    assert.ok(psScript.includes("UTF8Encoding($false)"), "result JSON must be written without UTF-8 BOM");
+    assert.ok(psScript.includes("-ArgumentList '--updated'"));
+    assert.ok(psScript.includes("-WindowStyle Normal -PassThru -Wait"));
+    assert.ok(psScript.includes("1223") && psScript.includes("uac_canceled"));
+    assert.ok(psScript.includes("Relaunch-ExistingApp"));
+
+    const cmdScript = updater.buildWindowsCmdInstallerHelperScript();
+    assert.ok(cmdScript.includes("EnableDelayedExpansion"), "cmd fallback must use delayed expansion for paths with parentheses like Program Files (x86)");
+    assert.ok(cmdScript.includes('start "" /D "!AA_UPD_STAGED_DIR!" /WAIT "!AA_UPD_STAGED!" --updated'));
+    assert.ok(cmdScript.includes("!AA_UPD_READY_FILE!") && cmdScript.includes("!AA_UPD_RESULT_FILE!"));
+
+    // Helper for EventEmitter mock ChildProcess
+    const makeFakeChild = () => {
+      const ee = new EventEmitter();
+      ee.exitCode = null;
+      ee.signalCode = null;
+      ee.unrefCalled = false;
+      ee.killed = false;
+      ee.unref = () => { ee.unrefCalled = true; };
+      ee.kill = () => { ee.killed = true; };
+      return ee;
+    };
+
+    const validPe = Buffer.concat([Buffer.from("MZ"), Buffer.from("PE-v0.1.7-installer-bytes")]);
+    const validPeSha = sha256(validPe);
+    const makeManifest = (ver = "0.1.7") => ({
+      schemaVersion: 1,
+      version: ver,
+      tag: `v${ver}`,
+      releaseNotes: `Release v${ver}`,
+      platforms: {
+        "win32-x64": {
+          filename: "AnywhereAI-win-x64.exe",
+          url: `https://github.com/Fanzy27/AnywhereAI/releases/download/v${ver}/AnywhereAI-win-x64.exe`,
+          size: validPe.length,
+          sha256: validPeSha,
+          strategy: "in-app",
+          installKind: "installer",
+        },
+      },
+    });
+
+    // 4. Scenario A: Happy path with Chinese + spaces userDataDir, ready handshake gates quit, UTF-8 BOM .ps1, cwd outside installDir
+    {
+      const ud = path.join(tmp, "测试 用户 AppData", "AnywhereAI");
+      const spawns = [];
+      let quitCount = 0;
+      const upd = updater.createAppUpdater({
+        userDataDir: ud,
+        currentVersion: "0.1.6",
+        platform: "win32",
+        arch: "x64",
+        isPackaged: true,
+        execPath: "C:\\Program Files (x86)\\AnywhereAI\\AnywhereAI.exe",
+        env: caseInsensitiveWinEnv,
+        waitForHelperReady: true,
+        helperReadyTimeoutMs: 1_000,
+        spawnImpl: (cmd, args, opts) => {
+          const child = makeFakeChild();
+          spawns.push({ cmd, args, opts, child });
+          process.nextTick(() => {
+            child.emit("spawn");
+            // Simulate PowerShell writing its ready handshake shortly after startup
+            setTimeout(() => {
+              fs.writeFileSync(opts.env.AA_UPD_READY_FILE, "ready:9999", "utf8");
+            }, 30);
+          });
+          return child;
+        },
+        requestGracefulQuit: () => { quitCount += 1; },
+        fetchImpl: async (url) => {
+          if (String(url).endsWith("update-manifest.json")) {
+            return new Response(JSON.stringify(makeManifest("0.1.7")), { status: 200 });
+          }
+          return new Response(validPe, { status: 200, headers: { "content-length": String(validPe.length) } });
+        },
+      });
+      await upd.check({ silent: false });
+      const dl = await upd.download();
+      assert.equal(dl.phase, "downloaded");
+
+      const instRes = await upd.installAndRestart();
+      assert.equal(instRes.phase, "installing");
+      assert.equal(spawns.length, 1);
+      assert.equal(spawns[0].opts.cwd, path.join(ud, "updates"), "helper CWD must be updatesDir (never installDir)");
+      assert.equal(spawns[0].opts.env.AA_UPD_INSTALL_DIR, "C:\\Program Files (x86)\\AnywhereAI");
+      assert.equal(spawns[0].child.unrefCalled, true);
+
+      // Verify deduplicated env passed to spawn
+      const spawnEnvUpper = Object.keys(spawns[0].opts.env).map((k) => k.toUpperCase());
+      assert.equal(new Set(spawnEnvUpper).size, spawnEnvUpper.length, "spawn env must not contain duplicate case-colliding keys");
+
+      // Verify .ps1 starts with UTF-8 BOM (0xEF 0xBB 0xBF)
+      const psFile = spawns[0].args[spawns[0].args.length - 1];
+      const rawPsBytes = fs.readFileSync(psFile);
+      assert.equal(rawPsBytes[0], 0xef);
+      assert.equal(rawPsBytes[1], 0xbb);
+      assert.equal(rawPsBytes[2], 0xbf);
+
+      await new Promise((r) => setTimeout(r, 120));
+      assert.equal(quitCount, 1, "app must quit only after helper ready handshake succeeds");
+      upd.shutdown();
+    }
+
+    // 5. Scenario B: PowerShell fails asynchronously (ENOENT/GPO block) -> automatic cmd.exe fallback succeeds!
+    {
+      const ud = path.join(tmp, "ud-cmd-fallback");
+      const spawns = [];
+      let quitCount = 0;
+      const diagEvents = [];
+      const upd = updater.createAppUpdater({
+        userDataDir: ud,
+        currentVersion: "0.1.6",
+        platform: "win32",
+        arch: "x64",
+        isPackaged: true,
+        execPath: "C:\\Users\\Alice\\AppData\\Local\\Programs\\AnywhereAI\\AnywhereAI.exe",
+        env: backingWinEnv,
+        diagnostics: { log: (...a) => diagEvents.push(a) },
+        waitForHelperReady: true,
+        helperReadyTimeoutMs: 500,
+        spawnImpl: (cmd, args, opts) => {
+          const child = makeFakeChild();
+          spawns.push({ cmd, args, opts, child });
+          if (spawns.length === 1) {
+            // PowerShell fails asynchronously via error event!
+            process.nextTick(() => {
+              child.emit("error", Object.assign(new Error("spawn powershell.exe EACCES"), { code: "EACCES" }));
+            });
+          } else {
+            // cmd.exe fallback starts cleanly and confirms ready handshake
+            process.nextTick(() => {
+              child.emit("spawn");
+              fs.writeFileSync(opts.env.AA_UPD_READY_FILE, "ready:cmd", "utf8");
+            });
+          }
+          return child;
+        },
+        requestGracefulQuit: () => { quitCount += 1; },
+        fetchImpl: async (url) => {
+          if (String(url).endsWith("update-manifest.json")) {
+            return new Response(JSON.stringify(makeManifest("0.1.7")), { status: 200 });
+          }
+          return new Response(validPe, { status: 200, headers: { "content-length": String(validPe.length) } });
+        },
+      });
+      await upd.check({ silent: false });
+      await upd.download();
+      const instRes = await upd.installAndRestart();
+      assert.equal(instRes.phase, "installing");
+      assert.equal(spawns.length, 2, "must fall back to cmd.exe when PowerShell fails");
+      assert.ok(spawns[1].cmd.toLowerCase().includes("cmd.exe"));
+      assert.ok(spawns[1].args[spawns[1].args.length - 1].endsWith(".cmd"));
+      assert.ok(diagEvents.some((e) => e[2] === "updater.win_ps_helper_failed"));
+      await new Promise((r) => setTimeout(r, 120));
+      assert.equal(quitCount, 1);
+      upd.shutdown();
+    }
+
+    // 6. Scenario C: BOTH PowerShell and cmd.exe crash immediately -> MUST NOT quit app, preserve installer, surface error!
+    {
+      const ud = path.join(tmp, "ud-both-fail");
+      let quitCount = 0;
+      const diagEvents = [];
+      const upd = updater.createAppUpdater({
+        userDataDir: ud,
+        currentVersion: "0.1.6",
+        platform: "win32",
+        arch: "x64",
+        isPackaged: true,
+        execPath: "C:\\Program Files\\AnywhereAI\\AnywhereAI.exe",
+        env: backingWinEnv,
+        diagnostics: { log: (...a) => diagEvents.push(a) },
+        waitForHelperReady: true,
+        helperReadyTimeoutMs: 400,
+        spawnImpl: () => {
+          const child = makeFakeChild();
+          process.nextTick(() => {
+            child.emit("spawn");
+            child.exitCode = 1;
+            child.emit("exit", 1, null);
+          });
+          return child;
+        },
+        requestGracefulQuit: () => { quitCount += 1; },
+        fetchImpl: async (url) => {
+          if (String(url).endsWith("update-manifest.json")) {
+            return new Response(JSON.stringify(makeManifest("0.1.7")), { status: 200 });
+          }
+          return new Response(validPe, { status: 200, headers: { "content-length": String(validPe.length) } });
+        },
+      });
+      await upd.check({ silent: false });
+      await upd.download();
+      const expectedExe = path.join(ud, "updates", "downloads", "0.1.7-AnywhereAI-win-x64.exe");
+      assert.ok(fs.existsSync(expectedExe));
+
+      await assert.rejects(() => upd.installAndRestart(), (err) => {
+        assert.equal(err.code, "E_UPDATE_INSTALL_FAILED");
+        assert.ok(String(err.detail || "").includes(expectedExe), "error detail must include preserved installer path");
+        return true;
+      });
+      await new Promise((r) => setTimeout(r, 130));
+      assert.equal(quitCount, 0, "app MUST NOT silently exit when updater helper fails to start");
+      assert.equal(upd.getState().phase, "downloaded", "state must stay downloaded so user can retry");
+      assert.equal(fs.existsSync(path.join(ud, "updates", "pending-update.json")), false);
+      assert.ok(fs.existsSync(expectedExe), "verified installer must remain preserved on disk");
+      assert.ok(diagEvents.some((e) => e[2] === "updater.install_launch_failed"));
+      upd.shutdown();
+    }
+
+    // 7. Scenario D: Post-restart Windows UAC cancellation reconciliation (with UTF-8 BOM result file),
+    //    error badge survives silent 12s auto-check, and Retry reuses verified cached .exe with ZERO re-download!
+    {
+      const ud = path.join(tmp, "ud-uac-reconcile");
+      const updatesRoot = path.join(ud, "updates");
+      const dlDir = path.join(updatesRoot, "downloads");
+      fs.mkdirSync(dlDir, { recursive: true });
+      const cachedExe = path.join(dlDir, "0.1.7-AnywhereAI-win-x64.exe");
+      fs.writeFileSync(cachedExe, validPe);
+      fs.writeFileSync(
+        path.join(updatesRoot, "pending-update.json"),
+        JSON.stringify({
+          fromVersion: "0.1.6",
+          toVersion: "0.1.7",
+          installKind: "installer",
+          startedAt: Date.now() - 5_000,
+          targetPath: "C:\\Program Files\\AnywhereAI\\AnywhereAI.exe",
+          stagedPath: cachedExe,
+          stagedSha256: validPeSha,
+        }),
+      );
+      // Write BOM-prefixed updater-result.json to verify PowerShell 5.1 UTF-8 BOM tolerance
+      fs.writeFileSync(
+        path.join(updatesRoot, "updater-result.json"),
+        `\uFEFF${JSON.stringify({
+          status: "uac_canceled",
+          exitCode: 1,
+          nativeErrorCode: 1223,
+          message: "The operation was canceled by the user.",
+          stagedPath: cachedExe,
+        })}`,
+        "utf8",
+      );
+
+      let exeDownloadHits = 0;
+      const diagEvents = [];
+      const upd = updater.createAppUpdater({
+        userDataDir: ud,
+        currentVersion: "0.1.6",
+        platform: "win32",
+        arch: "x64",
+        isPackaged: true,
+        execPath: "C:\\Program Files\\AnywhereAI\\AnywhereAI.exe",
+        env: backingWinEnv,
+        autoDownload: true,
+        diagnostics: { log: (...a) => diagEvents.push(a) },
+        fetchImpl: async (url) => {
+          if (String(url).endsWith("update-manifest.json")) {
+            return new Response(JSON.stringify(makeManifest("0.1.7")), { status: 200 });
+          }
+          exeDownloadHits += 1;
+          return new Response(validPe, { status: 200, headers: { "content-length": String(validPe.length) } });
+        },
+      });
+
+      const bootSt = upd.getState();
+      assert.equal(bootSt.phase, "error", "Windows incomplete install must surface error instead of silently swallowing");
+      assert.equal(bootSt.latestVersion, "0.1.7", "latestVersion must be populated so TopBarUpdateBadge shows the error immediately");
+      assert.equal(bootSt.error?.code, "E_UPDATE_INSTALL_ROLLBACK");
+      assert.ok(String(bootSt.error?.detail || "").includes("UAC"), "detail must explain UAC cancellation");
+      assert.ok(String(bootSt.error?.detail || "").includes(cachedExe), "detail must include preserved installer path");
+      assert.ok(diagEvents.some((e) => e[2] === "updater.reconcile_incomplete"));
+      assert.equal(fs.existsSync(path.join(updatesRoot, "pending-update.json")), false);
+      assert.equal(fs.existsSync(path.join(updatesRoot, "updater-result.json")), false);
+
+      // Silent auto-check for same failed version MUST hydrate metadata without wiping the error banner or auto-restarting download!
+      const afterSilent = await upd.check({ silent: true, autoStage: true });
+      assert.equal(afterSilent.phase, "error");
+      assert.equal(afterSilent.error?.code, "E_UPDATE_INSTALL_ROLLBACK");
+      assert.equal(afterSilent.canInstallInApp, true);
+      assert.equal(afterSilent.releaseNotes, "Release v0.1.7");
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(exeDownloadHits, 0, "silent check must not background-redownload after failed install");
+
+      // User clicks Retry -> reuses already-verified local .exe via SHA-256 + PE check with ZERO network transfer!
+      const retryDl = await upd.download();
+      assert.equal(retryDl.phase, "downloaded", JSON.stringify(retryDl.error));
+      assert.equal(exeDownloadHits, 0, "Retry must reuse verified cached installer instead of re-downloading");
+      upd.shutdown();
+    }
+
+    // 8. Scenario E: Post-restart Windows reconciliation on SUCCESS (0.1.6 -> 0.1.7) clears downloads and sets justUpdated
+    {
+      const ud = path.join(tmp, "ud-win-success");
+      const updatesRoot = path.join(ud, "updates");
+      const dlDir = path.join(updatesRoot, "downloads");
+      fs.mkdirSync(dlDir, { recursive: true });
+      fs.writeFileSync(path.join(dlDir, "0.1.7-AnywhereAI-win-x64.exe"), validPe);
+      fs.writeFileSync(
+        path.join(updatesRoot, "pending-update.json"),
+        JSON.stringify({
+          fromVersion: "0.1.6",
+          toVersion: "0.1.7",
+          installKind: "installer",
+          startedAt: Date.now() - 5_000,
+          targetPath: "C:\\Program Files\\AnywhereAI\\AnywhereAI.exe",
+        }),
+      );
+      fs.writeFileSync(
+        path.join(updatesRoot, "updater-result.json"),
+        JSON.stringify({ status: "completed", exitCode: 0 }),
+      );
+      const upd = updater.createAppUpdater({
+        userDataDir: ud,
+        currentVersion: "0.1.7",
+        platform: "win32",
+        arch: "x64",
+        isPackaged: true,
+        execPath: "C:\\Program Files\\AnywhereAI\\AnywhereAI.exe",
+        env: backingWinEnv,
+      });
+      assert.equal(upd.getState().justUpdated?.fromVersion, "0.1.6");
+      assert.equal(upd.getState().justUpdated?.toVersion, "0.1.7");
+      assert.equal(fs.existsSync(dlDir), false, "successful upgrade must clean up downloaded .exe");
+      assert.equal(fs.existsSync(path.join(updatesRoot, "updater-result.json")), false);
+      upd.shutdown();
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

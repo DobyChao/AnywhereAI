@@ -23,6 +23,7 @@ import { boundMarkdownText } from './markdown-bound.ts'
 import { scrubText } from './scrub.ts'
 import type { SessionRow } from '../store/rows.ts'
 import { SUPER_AGENT_BRIEF_MAX_CHARS } from '../chief/board.ts'
+import { extractSearchKeywords } from '../projects/related-sessions.ts'
 import {
   DigestAiSettingsStore,
   GatewaySummaryClient,
@@ -1614,18 +1615,73 @@ export class DigestService {
     }
 
     if (fts.length > 0) return { rows: fts, mode: 'fts' }
-    // fallback: a CJK fragment the segmenter did not produce as a word (or no tokenizer): case-insensitive substring
-    const sargs: unknown[] = ['%' + likeEscape(text) + '%']
+
+    // Multi-token OR FTS + per-token ILIKE across title, rolling_summary, brief_summary, files_touched, and turn text.
+    const tokens = extractSearchKeywords({ query: text }).slice(0, 10)
+    const cleanTokens = tokens.length > 0 ? tokens : [text]
+    const ftsOrTerms = cleanTokens
+      .map((t) => t.replace(/[':&|!()<>\\*]+/g, ' ').trim())
+      .filter((t) => t.length >= 2)
+      .flatMap((t) => t.split(/\s+/).filter(Boolean))
+    if (ftsOrTerms.length >= 2) {
+      const orArgs: unknown[] = [[...new Set(ftsOrTerms)].slice(0, 12).join(' | ')]
+      const orWhere = this.headSql(q, orArgs) + ` AND h.privacy = 'normal'`
+      let orExtra = ''
+      if (q.since !== undefined) { orArgs.push(q.since); orExtra = ` AND COALESCE(e.ended_at, 0) >= $${String(orArgs.length)}` }
+      orArgs.push(limit * 20)
+      const orFts = (await this.d.db.query<EntryRow>(
+        `SELECT ${ENTRY_COLS}, ts_rank(e.fts, query)::float8 AS rank, ts_headline('simple', coalesce(e.reply_text, ''), query, 'MaxWords=24, MinWords=8, ShortWord=0') AS snippet
+           FROM session_digest_entry e JOIN session_digest_head h ON h.session_id = e.session_id JOIN sessions s ON s.id = e.session_id, to_tsquery('simple', $1) AS query
+          WHERE e.fts @@ query AND ${orWhere}${orExtra} ORDER BY rank DESC, e.ended_at DESC NULLS LAST LIMIT $${String(orArgs.length)}`,
+        orArgs,
+      ).catch(() => ({ rows: [] as EntryRow[] }))).rows
+      if (orFts.length > 0) return { rows: orFts, mode: 'fts' }
+    }
+
+    // Substring fallback: match ANY extracted token across entry text, files_touched, session title, and head summary,
+    // then rank by session-level token coverage + recency instead of requiring an exact unsplit whole-phrase substring.
+    const patterns = [...new Set([text, ...cleanTokens])].slice(0, 10).map((t) => '%' + likeEscape(t) + '%')
+    const sargs: unknown[] = [patterns]
     const swhere = this.headSql(q, sargs) + ` AND h.privacy = 'normal'`
     let sextra = ''
     if (q.since !== undefined) { sargs.push(q.since); sextra = ` AND COALESCE(e.ended_at, 0) >= $${String(sargs.length)}` }
-    sargs.push(limit * 20)
-    const sub = (await this.d.db.query<EntryRow>(
-      `SELECT ${ENTRY_COLS} FROM session_digest_entry e JOIN session_digest_head h ON h.session_id = e.session_id JOIN sessions s ON s.id = e.session_id
-        WHERE (e.reply_text ILIKE $1 ESCAPE '\\' OR e.query_text ILIKE $1 ESCAPE '\\' OR e.reply_summary ILIKE $1 ESCAPE '\\' OR e.query_summary ILIKE $1 ESCAPE '\\' OR COALESCE(e.files_touched::text, '') ILIKE $1 ESCAPE '\\' OR s.title ILIKE $1 ESCAPE '\\') AND ${swhere}${sextra}
-        ORDER BY e.ended_at DESC NULLS LAST LIMIT $${String(sargs.length)}`, sargs)).rows
-    const lower = text.toLowerCase()
-    return { rows: sub.map((r) => ({ ...r, snippet: snippetOf(r.reply_text ?? r.reply_summary ?? '', lower) })), mode: 'substring' }
+    sargs.push(limit * 25)
+    const sub = (await this.d.db.query<EntryRow & { s_title?: string | null; h_rolling?: string | null; h_brief?: string | null }>(
+      `SELECT ${ENTRY_COLS}, s.title AS s_title, h.rolling_summary AS h_rolling, h.brief_summary AS h_brief
+         FROM session_digest_entry e JOIN session_digest_head h ON h.session_id = e.session_id JOIN sessions s ON s.id = e.session_id
+        WHERE (
+          e.reply_text ILIKE ANY($1::text[])
+          OR e.query_text ILIKE ANY($1::text[])
+          OR e.reply_summary ILIKE ANY($1::text[])
+          OR e.query_summary ILIKE ANY($1::text[])
+          OR COALESCE(e.files_touched::text, '') ILIKE ANY($1::text[])
+          OR s.title ILIKE ANY($1::text[])
+          OR COALESCE(h.rolling_summary, '') ILIKE ANY($1::text[])
+          OR COALESCE(h.brief_summary, '') ILIKE ANY($1::text[])
+        ) AND ${swhere}${sextra}
+        ORDER BY e.ended_at DESC NULLS LAST LIMIT $${String(sargs.length)}`,
+      sargs,
+    )).rows
+    const lowerTerms = cleanTokens.map((t) => t.toLowerCase())
+    const sessionHits = new Map<string, Set<string>>()
+    for (const r of sub) {
+      const hay = `${r.s_title ?? ''}\n${r.h_rolling ?? ''}\n${r.h_brief ?? ''}\n${r.query_summary ?? ''}\n${r.query_text ?? ''}\n${r.reply_summary ?? ''}\n${r.reply_text ?? ''}\n${JSON.stringify(r.files_touched ?? '')}`.toLowerCase()
+      let set = sessionHits.get(r.session_id)
+      if (!set) { set = new Set(); sessionHits.set(r.session_id, set) }
+      for (const term of lowerTerms) {
+        if (hay.includes(term)) set.add(term)
+      }
+    }
+    sub.sort((a, b) => {
+      const covDiff = (sessionHits.get(b.session_id)?.size ?? 0) - (sessionHits.get(a.session_id)?.size ?? 0)
+      if (covDiff !== 0) return covDiff
+      return Number(b.ended_at ?? 0) - Number(a.ended_at ?? 0)
+    })
+    const primaryNeedle = lowerTerms[0] ?? text.toLowerCase()
+    return {
+      rows: sub.map((r) => ({ ...r, rank: sessionHits.get(r.session_id)?.size ?? 1, snippet: snippetOf(r.reply_text ?? r.reply_summary ?? r.h_rolling ?? '', primaryNeedle) })),
+      mode: 'substring',
+    }
   }
 
   /** One session: head + its entries (newest first, paged by `beforeTurn`). Full text; private sessions have none stored. */

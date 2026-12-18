@@ -41,6 +41,7 @@ import { computeMobileEligibleKeys, formatCompactSource, type MobileCardIcon, ty
 import { AcceptanceCard, AcceptanceMarkdown, CandidateCard, ExtractionSection, FailedTaskCandidateCard, ProposalLiveProvider, SessionConfirmCard, TaskProposalCard } from '../../features/extraction/ExtractionCards'
 import { CompletedInboxDetail, completedOutcomeMeta } from '../../features/extraction/CompletedInboxDetail'
 import { Inspector } from '../../features/inspector/Inspector'
+import { clampInspectorWidth, defaultInspectorWidthFor, measureInspectorContainerBounds, sanitizePersistedInspectorWidth } from '../../features/inspector/inspectorWidth'
 import { openDocQuickPreview } from '../../features/docs/docQuickPreview'
 import { OrcaFilePreviewPane } from '../../features/inspector/FilesTab'
 import { baseName, type PresentedFile } from '../../features/inspector/model'
@@ -184,8 +185,7 @@ const INBOX_LAYOUT_KEY = 'aa.inbox-layout.v1'
 const INBOX_INSPECTOR_STORAGE_KEY = 'aa.inspector.inbox.v1'
 /** Stable empty event list: a fresh `[]` per render would re-run every inspector memo and effect keyed on events. */
 const NO_INSPECTOR_EVENTS: AgentEvent[] = []
-const clampInboxW = (n: number, lo: number, hi: number) => Math.round(Math.min(hi, Math.max(lo, n)))
-const defaultInboxInspectorW = () => (typeof window === 'undefined' ? 420 : clampInboxW(window.innerWidth * 0.34, 360, 480))
+const defaultInboxInspectorW = () => defaultInspectorWidthFor(typeof window === 'undefined' ? 1280 : window.innerWidth, { ratio: 0.34, min: 360, max: 480 })
 
 function parentDirOfPath(filePath: string | undefined): string | undefined {
   if (!filePath) return undefined
@@ -196,47 +196,108 @@ function parentDirOfPath(filePath: string | undefined): string | undefined {
   return clean.slice(0, idx)
 }
 
-function useInboxInspectorWidth() {
+function useInboxInspectorWidth(containerEl: HTMLElement | null) {
   const [width, setWidth] = useState<number>(() => {
     try {
       const v = JSON.parse(localStorage.getItem(INBOX_LAYOUT_KEY) || '{}')
-      return typeof v.inspectorW === 'number' ? clampInboxW(v.inspectorW, 300, 680) : defaultInboxInspectorW()
+      return sanitizePersistedInspectorWidth(v.inspectorW, defaultInboxInspectorW())
     } catch {
       return defaultInboxInspectorW()
     }
   })
-  const widthRef = useRef(width)
-  widthRef.current = width
+  const preferredRef = useRef(width)
+  const effectiveRef = useRef(width)
+  const draggingRef = useRef(false)
+  const containerElRef = useRef<HTMLElement | null>(containerEl)
+  preferredRef.current = width
+  containerElRef.current = containerEl
+
   useEffect(() => {
-    document.documentElement.style.setProperty('--inbox-inspector-w', `${width}px`)
-  }, [width])
+    const sync = () => {
+      if (draggingRef.current) return
+      const bounds = measureInspectorContainerBounds({
+        containerEl,
+        containerSelector: '.inbox-split',
+        leftPaneSelector: '.inbox-rail',
+        fallbackOuterRailW: 50,
+        fallbackLeftPaneW: 276,
+      })
+      const effective = clampInspectorWidth(preferredRef.current, bounds)
+      effectiveRef.current = effective
+      document.documentElement.style.setProperty('--inbox-inspector-w', `${effective}px`)
+    }
+    sync()
+    window.addEventListener('resize', sync)
+    let ro: ResizeObserver | null = null
+    if (typeof ResizeObserver !== 'undefined' && containerEl) {
+      ro = new ResizeObserver(sync)
+      ro.observe(containerEl)
+      const railEl = containerEl.querySelector<HTMLElement>('.inbox-rail')
+      if (railEl) ro.observe(railEl)
+    }
+    return () => {
+      window.removeEventListener('resize', sync)
+      ro?.disconnect()
+    }
+  }, [width, containerEl])
+
+  useEffect(() => () => {
+    if (draggingRef.current) {
+      document.body.classList.remove('is-pane-resizing')
+    }
+  }, [])
+
   const startDrag = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0) return
     e.preventDefault()
     const el = e.currentTarget
+    const container = el.closest<HTMLElement>('.inbox-split') ?? containerElRef.current
+    const panelEl = el.parentElement?.querySelector<HTMLElement>('.cx-inspector:not(.orca-sidebar-expanded)')
+    const renderedW = panelEl?.getBoundingClientRect().width ?? 0
     const x0 = e.clientX
-    const w0 = widthRef.current
-    el.setPointerCapture(e.pointerId)
+    const w0 = renderedW > 0 ? Math.round(renderedW) : effectiveRef.current
+    let next = w0
+    let moved = false
+    let frame = 0
+    draggingRef.current = true
+    el.setPointerCapture?.(e.pointerId)
     el.classList.add('is-dragging')
     document.body.classList.add('is-pane-resizing')
-    const move = (ev: PointerEvent) => {
-      const maxW = Math.max(320, Math.min(680, window.innerWidth - 56 - 276 - 360))
-      const next = clampInboxW(w0 - (ev.clientX - x0), 300, maxW)
-      widthRef.current = next
+    const apply = () => {
+      frame = 0
+      effectiveRef.current = next
       document.documentElement.style.setProperty('--inbox-inspector-w', `${next}px`)
     }
+    const move = (ev: PointerEvent) => {
+      if (Math.abs(ev.clientX - x0) >= 1) moved = true
+      const bounds = measureInspectorContainerBounds({
+        containerEl: container,
+        containerSelector: '.inbox-split',
+        leftPaneSelector: '.inbox-rail',
+        fallbackOuterRailW: 50,
+        fallbackLeftPaneW: 276,
+      })
+      next = clampInspectorWidth(w0 - (ev.clientX - x0), bounds)
+      if (frame === 0) frame = requestAnimationFrame(apply)
+    }
     const done = () => {
-      el.removeEventListener('pointermove', move)
-      el.removeEventListener('pointerup', done)
-      el.removeEventListener('pointercancel', done)
+      if (frame !== 0) { cancelAnimationFrame(frame); apply() }
+      draggingRef.current = false
+      try { el.releasePointerCapture?.(e.pointerId) } catch { /* ignore */ }
+      window.removeEventListener('pointermove', move)
+      window.removeEventListener('pointerup', done)
+      window.removeEventListener('pointercancel', done)
       el.classList.remove('is-dragging')
       document.body.classList.remove('is-pane-resizing')
-      setWidth(widthRef.current)
-      try { localStorage.setItem(INBOX_LAYOUT_KEY, JSON.stringify({ inspectorW: widthRef.current })) } catch { /* ignore */ }
+      if (moved) {
+        preferredRef.current = effectiveRef.current
+        setWidth(effectiveRef.current)
+        try { localStorage.setItem(INBOX_LAYOUT_KEY, JSON.stringify({ inspectorW: effectiveRef.current })) } catch { /* ignore */ }
+      }
     }
-    el.addEventListener('pointermove', move)
-    el.addEventListener('pointerup', done)
-    el.addEventListener('pointercancel', done)
+    window.addEventListener('pointermove', move)
+    window.addEventListener('pointerup', done)
+    window.addEventListener('pointercancel', done)
   }, [])
   return { startDrag }
 }
@@ -323,7 +384,8 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
     }),
     [liveTasks.data, ext.data.inProgressTasks, ext.data.acceptances, ext.data.draftingAcceptances, ext.data.waitingHumanLease],
   )
-  const { startDrag: startInspectorDrag } = useInboxInspectorWidth()
+  const [inboxSplitEl, setInboxSplitEl] = useState<HTMLDivElement | null>(null)
+  const { startDrag: startInspectorDrag } = useInboxInspectorWidth(inboxSplitEl)
   const [done, setDone] = useState<Set<string>>(() => new Set())
   const [reviews, setReviews] = useState<ReviewNotif[]>([])
   const [reviewBusyId, setReviewBusyId] = useState<number | null>(null)
@@ -2465,7 +2527,7 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
       )
     }
     return (
-      <div className="page-full inbox-split">
+      <div ref={setInboxSplitEl} className="page-full inbox-split">
         <aside className="inbox-rail" aria-label={t('inbox.live.title')}>
           <div className="inbox-rail-head">
             <div className="inbox-rail-top">

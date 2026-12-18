@@ -3,7 +3,7 @@
  */
 declare const __AA_APP_VERSION__: string | undefined
 
-const FALLBACK_VERSION = '0.1.7'
+const FALLBACK_VERSION = '0.1.8'
 
 let cachedMobileVersion: string | null = null
 let mobileHydrateStarted = false

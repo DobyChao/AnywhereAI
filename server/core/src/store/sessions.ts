@@ -36,7 +36,7 @@ export interface SessionListFilter { deviceId?: string | undefined; agentId?: st
   /** Worker sessions are extra conversations: they never appear in an ordinary list unless explicitly asked for. */
   includeWorker?: boolean | undefined }
 
-const SESSION_COLS = `id, agent_id, device_id, title, title_source, model, effort, cwd, engine_ref, state, started_by, writes, task_id, queued_count, privacy, kind, parent_session_id,
+const SESSION_COLS = `id, agent_id, device_id, title, title_source, model, effort, cwd, git_common_dir, engine_ref, state, started_by, writes, task_id, queued_count, privacy, kind, parent_session_id,
   no_project, permission_mode, worker, turn_count, turn_active, last_seq, reset_seq, last_source, pending_requests, queue, queue_revision, created_at, last_at, last_read_at, last_unread_at, last_turn_reason, last_preview,
   plan_mode, mode_id, available_modes, commands, project_id, project_pin, working_mode, background_tasks, bot_id, execution_mode, executor_kind, rebound_at, rebound_switch_id,
   last_human_turn_at, human_lease_until, human_presence_mode, last_human_stopped_at`
@@ -46,7 +46,7 @@ const SESSION_COLS = `id, agent_id, device_id, title, title_source, model, effor
  * repeated JSONB per row) so a 100-session page stays ~30–50 KB instead of 600 KB–1.5 MB. Single-session endpoints
  * (`GET /api/v1/sessions/:id`, `/snapshot`, `/commands`) continue to select `SESSION_COLS` with full `commands`.
  */
-const LIST_COLS = `id, agent_id, device_id, title, title_source, model, effort, cwd, engine_ref, state, started_by, writes, task_id, queued_count, privacy, kind, parent_session_id,
+const LIST_COLS = `id, agent_id, device_id, title, title_source, model, effort, cwd, git_common_dir, engine_ref, state, started_by, writes, task_id, queued_count, privacy, kind, parent_session_id,
   no_project, permission_mode, worker, turn_count, turn_active, last_seq, reset_seq, last_source, pending_requests, queue, queue_revision, created_at, last_at, last_read_at, last_unread_at, last_turn_reason, last_preview,
   plan_mode, mode_id, available_modes, project_id, project_pin, working_mode, background_tasks, bot_id, execution_mode, executor_kind, rebound_at, rebound_switch_id,
   last_human_turn_at, human_lease_until, human_presence_mode, last_human_stopped_at`
@@ -56,7 +56,7 @@ const LIST_COLS = `id, agent_id, device_id, title, title_source, model, effort, 
  * out: a streaming turn appends many small batches, and reading + JSON-parsing the catalogs under the row lock each time
  * was most of the per-batch cost. They are loaded only when a batch changes them or when a full `onMeta` is emitted.
  */
-const APPEND_COLS = `id, agent_id, device_id, title, title_source, model, effort, cwd, engine_ref, state, started_by, writes, task_id, queued_count, privacy, kind, parent_session_id,
+const APPEND_COLS = `id, agent_id, device_id, title, title_source, model, effort, cwd, git_common_dir, engine_ref, state, started_by, writes, task_id, queued_count, privacy, kind, parent_session_id,
   no_project, permission_mode, worker, turn_count, turn_active, last_seq, reset_seq, last_source, pending_requests, queue_revision, created_at, last_at, last_read_at, last_unread_at, last_turn_reason, last_preview,
   plan_mode, mode_id, project_id, project_pin, working_mode, background_tasks, bot_id, execution_mode, executor_kind, rebound_at, rebound_switch_id,
   last_human_turn_at, human_lease_until, human_presence_mode, last_human_stopped_at`
@@ -362,7 +362,8 @@ export class SessionStore {
     noProject: boolean,
     kind: string,
     worker: boolean,
-    lockedProjects?: Array<{ id: string; root_path: string }>,
+    lockedProjects?: Array<{ id: string; root_path: string; legacy_root_paths?: unknown }>,
+    gitCommonDir?: string | null,
   ): Promise<string | null> {
     if (worker || kind !== 'normal' || noProject || !cwd) return null
     if (agentId === 'chief' || agentId === 'ag_monitor' || agentId === 'ag_reporter') return null
@@ -377,11 +378,11 @@ export class SessionStore {
       [agentId],
     )).rows[0]
     if (botCheck) return null
-    const projects = lockedProjects ?? (await c.query<{ id: string; root_path: string }>(
-      `SELECT id, root_path FROM projects WHERE device_id=$1 AND status <> 'archived' ORDER BY id FOR SHARE`,
+    const projects = lockedProjects ?? (await c.query<{ id: string; root_path: string; legacy_root_paths: unknown }>(
+      `SELECT id, root_path, legacy_root_paths FROM projects WHERE device_id=$1 AND status <> 'archived' ORDER BY id FOR SHARE`,
       [deviceId],
     )).rows
-    return pickDeepestProject(projects, cwd)?.id ?? null
+    return pickDeepestProject(projects, cwd, gitCommonDir ? [gitCommonDir] : undefined)?.id ?? null
   }
 
   /**
@@ -403,7 +404,7 @@ export class SessionStore {
     const incomingSource: TitleSource | undefined = m.titleSource
     const out = await this.lanes.run(m.id, () => this.db.tx(async (c) => {
       // Maintain strict `projects -> sessions` lock order to prevent AB-BA deadlocks with project archival.
-      let lockedProjects: Array<{ id: string; root_path: string }> | undefined
+      let lockedProjects: Array<{ id: string; root_path: string; legacy_root_paths?: unknown }> | undefined
       if (projectOverride !== undefined) {
         if (projectOverride.projectId !== null) {
           const proj = (
@@ -420,8 +421,8 @@ export class SessionStore {
         }
       } else {
         lockedProjects = (
-          await c.query<{ id: string; root_path: string }>(
-            `SELECT id, root_path FROM projects WHERE device_id=$1 AND status <> 'archived' ORDER BY id FOR SHARE`,
+          await c.query<{ id: string; root_path: string; legacy_root_paths: unknown }>(
+            `SELECT id, root_path, legacy_root_paths FROM projects WHERE device_id=$1 AND status <> 'archived' ORDER BY id FOR SHARE`,
             [deviceId],
           )
         ).rows
@@ -434,9 +435,9 @@ export class SessionStore {
         const title = incomingSource === 'user' ? m.title : engineTitle ?? m.title ?? ''
         const createdAt = m.createdAt ?? t
         await c.query(
-          `INSERT INTO sessions(id, agent_id, device_id, title, title_source, cwd, engine_ref, state, started_by, writes, task_id, privacy, kind, parent_session_id, model, effort, created_at, last_at, last_read_at, worker, plan_mode, mode_id, available_modes, commands)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,false,$10,$11,$12,$13,$14,$15,$16,$16,$17,$18,$19,$20,$21::jsonb,$22::jsonb)`,
-          [m.id, m.agentId, deviceId, title, src, m.cwd ?? null, m.engineRef ?? null, m.state === 'archived' ? 'archived' : 'idle', m.startedBy, m.taskId ?? null,
+          `INSERT INTO sessions(id, agent_id, device_id, title, title_source, cwd, git_common_dir, engine_ref, state, started_by, writes, task_id, privacy, kind, parent_session_id, model, effort, created_at, last_at, last_read_at, worker, plan_mode, mode_id, available_modes, commands)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,false,$11,$12,$13,$14,$15,$16,$17,$17,$18,$19,$20,$21,$22::jsonb,$23::jsonb)`,
+          [m.id, m.agentId, deviceId, title, src, m.cwd ?? null, m.gitCommonDir ?? null, m.engineRef ?? null, m.state === 'archived' ? 'archived' : 'idle', m.startedBy, m.taskId ?? null,
             m.privacy ?? 'normal', m.kind ?? 'normal', m.parentSessionId ?? null, m.model ?? null, m.effort ?? null, createdAt,
             m.startedBy === 'you' ? createdAt : 0, m.worker === true,
             typeof m.planMode === 'boolean' ? m.planMode : null, m.modeId || null,
@@ -452,12 +453,12 @@ export class SessionStore {
         const titleSource: TitleSource = incomingSource === 'user' ? 'user' : adopt ? (incomingSource === 'auto' ? 'auto' : 'engine') : curSource
         const nextPrivacy = m.privacy ?? cur.privacy
         await c.query(
-          `UPDATE sessions SET agent_id=$2, title=$3, title_source=$4, cwd=COALESCE($5,cwd), engine_ref=COALESCE($6,engine_ref), task_id=COALESCE($7,task_id), privacy=$8,
-                  last_preview=CASE WHEN $8 = 'normal' THEN last_preview ELSE NULL END,
-                  model=COALESCE($9,model), effort=COALESCE($10,effort), state=$11, last_at=GREATEST(last_at,$12), worker=worker OR $13,
-                  plan_mode=COALESCE($14::boolean, plan_mode), mode_id=COALESCE($15::text, mode_id),
-                  available_modes=COALESCE($16::jsonb, available_modes), commands=COALESCE($17::jsonb, commands) WHERE id=$1`,
-          [m.id, m.agentId, title, titleSource, m.cwd ?? null, m.engineRef ?? null, m.taskId ?? null, nextPrivacy,
+          `UPDATE sessions SET agent_id=$2, title=$3, title_source=$4, cwd=COALESCE($5,cwd), git_common_dir=COALESCE($6,git_common_dir), engine_ref=COALESCE($7,engine_ref), task_id=COALESCE($8,task_id), privacy=$9,
+                  last_preview=CASE WHEN $9 = 'normal' THEN last_preview ELSE NULL END,
+                  model=COALESCE($10,model), effort=COALESCE($11,effort), state=$12, last_at=GREATEST(last_at,$13), worker=worker OR $14,
+                  plan_mode=COALESCE($15::boolean, plan_mode), mode_id=COALESCE($16::text, mode_id),
+                  available_modes=COALESCE($17::jsonb, available_modes), commands=COALESCE($18::jsonb, commands) WHERE id=$1`,
+          [m.id, m.agentId, title, titleSource, m.cwd ?? null, m.gitCommonDir ?? null, m.engineRef ?? null, m.taskId ?? null, nextPrivacy,
             m.model ?? null, m.effort ?? null, archived ? 'archived' : cur.state, m.lastAt ?? cur.last_at, m.worker === true,
             typeof m.planMode === 'boolean' ? m.planMode : null, m.modeId || null,
             m.availableModes !== undefined ? JSON.stringify(m.availableModes) : null,
@@ -500,6 +501,7 @@ export class SessionStore {
           after.kind,
           after.worker === true,
           lockedProjects,
+          after.git_common_dir ?? null,
         )
         if (nextProjectId !== (after.project_id ?? null)) {
           await c.query(`UPDATE sessions SET project_id=$2 WHERE id=$1`, [m.id, nextProjectId])

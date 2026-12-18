@@ -23,7 +23,7 @@ import {
   type SetupResult,
   type SshRelayStatus,
 } from '../../lib/setup'
-import { useLiveMode, hubClient, useHub, hubKey } from '../../lib/api'
+import { getHub, useLiveMode, hubClient, useHub, hubKey, stableHubKey } from '../../lib/api'
 import { isApiError } from '../../lib/api/client'
 import { mcpWireAgentId } from '../../lib/api/mappers'
 import {
@@ -54,12 +54,21 @@ import { ImportSessionModal, type ImportSessionLaunchOpts } from '../../features
 import { SshRelayModal } from '../../features/chat/SshRelayForm'
 import { recheckAgentAuth, removeCachedBotAgent, useLiveAgents, useLiveDevices, useLiveProjects, useLiveSessions } from '../../features/live/useLive'
 import { ensureSnapshot } from '../../features/live/sessionStore'
+import { deleteChatScrollPositions } from '../../features/orca-chat/chatScrollMemory'
 import { errText } from '../../features/live/errors'
 import { useMcpEligibleAgents, useMcpStore } from '../../features/mcp/mcpStore'
 import { BotMcpBindingPicker } from '../../components/mcp/BotMcpBindingPicker'
 import { ModelConfiguration } from './ModelConfiguration'
 import { DigestMemoryCard } from './DigestMemoryCard'
 import { PermissionModeTable } from './PermissionModeTable'
+
+function dropBotScrollMemoryForSettings(agentId: string, sessions: readonly { id: string; agentId: string; botId?: string | null }[], agents: readonly { id: string; botId?: string | null; primarySessionId?: string | null }[]): void {
+  const curHub = getHub()
+  if (!curHub) return
+  const sids = sessions.filter((s) => s.botId === agentId || s.agentId === agentId || s.agentId.endsWith(`:${agentId}`)).map((s) => s.id)
+  for (const a of agents) if (a.primarySessionId && (a.botId === agentId || a.id === agentId || a.id.endsWith(`:${agentId}`))) sids.push(a.primarySessionId)
+  deleteChatScrollPositions(stableHubKey(curHub), sids)
+}
 
 export type AgentManageRowInfo =
   | { kindKey: string; action?: undefined }
@@ -368,6 +377,7 @@ export function Agents({ go, query }: { go?: PageProps['go']; query?: string }) 
       toast(t('chat.bot.deleted'))
       setBotDeleteTarget(null)
       removeCachedBotAgent(target.agentId, target.deviceId)
+      dropBotScrollMemoryForSettings(target.agentId, liveSessions.data, liveAgents.data)
       await Promise.all([liveAgents.refresh(), liveSessions.refresh()])
       void refreshEligibleMcp()
     } catch (e) {

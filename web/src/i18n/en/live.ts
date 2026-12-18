@@ -113,6 +113,7 @@ export default {
   "live.err.E_INTERRUPT_UNSUPPORTED": "This agent does not support mid-turn interrupt; use Queue, Side-ask, or stop the current turn first",
   "live.err.E_STALE_BASE": "The document changed meanwhile",
   "live.err.E_CONFLICT": "Conflict with a newer version",
+  "live.err.E_WARM_SESSION_EXISTS": "An idle reusable session for the same task already exists — continue it or provide a reason to open a new one",
   "live.err.E_APPROVAL_REQUIRED": "Needs your confirmation",
   "live.err.E_CORE_LOCKED": "This document is locked",
   "live.err.E_DOC_INVALID": "The document is not valid",

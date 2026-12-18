@@ -24,6 +24,7 @@ import { resolveMonitorBot } from '../extract/worker.ts'
 import { resolveReporterBot } from '../reports/runner.ts'
 import type { ChiefWakes, EnqueueResult } from './wakes.ts'
 import { isCollabFlagEnabled } from './collab-flags.ts'
+import { isChiefSessionIdentity } from '../bots/session-identity.ts'
 
 export const USER_TURN_REPORT_KIND = 'user_turn_report'
 export const USER_TURN_REPORT_PRIORITY = 76
@@ -49,6 +50,7 @@ export interface UserTurnSupervisor {
 export interface SessionContextRow {
   id: string
   agent_id: string
+  bot_id?: string | null
   device_id: string | null
   title: string
   kind: string
@@ -275,7 +277,10 @@ export async function resolveUserTurnSupervisor(
     return null
   }
   const agentId = session.agent_id.trim()
-  if (agentId === '' || agentId === CHIEF_BOT_ID) return null
+  if (agentId === '' || isChiefSessionIdentity(session)) return null
+  // Any session owned by a Bot (`sessions.bot_id` set, including ACP/CLI Chief, Project Bot, Custom Bot, Monitor, Reporter)
+  // is NEVER a plain execution Agent session and must never emit `user_turn_report`.
+  if (typeof session.bot_id === 'string' && session.bot_id.trim() !== '') return null
 
   const agentDecl = (await hub.db.query<{ kind: string | null; name: string | null }>(
     `SELECT ag->>'kind' AS kind, ag->>'name' AS name
@@ -546,7 +551,7 @@ export async function reportUserTurnToSupervisor(
   }
 
   const session = (await hub.db.query<SessionContextRow>(
-    `SELECT id, agent_id, device_id, title, kind, worker, state, privacy, project_id
+    `SELECT id, agent_id, bot_id, device_id, title, kind, worker, state, privacy, project_id
        FROM sessions
       WHERE id = $1`,
     [event.sessionId],

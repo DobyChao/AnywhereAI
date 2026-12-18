@@ -2870,7 +2870,7 @@ function postJson(port, path, body, bearer) {
       code: r.pairingCode,
       deviceName: label,
       platform: "web",
-      appVersion: "0.1.7",
+      appVersion: "0.1.8",
     });
     if (!joined.deviceToken) throw new Error("Server returned empty clientToken");
     out.clientToken = joined.deviceToken;

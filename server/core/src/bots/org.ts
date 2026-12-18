@@ -45,6 +45,7 @@ import { KeyedQueue } from '../util/sync.ts'
 import { commit, onDocCommitted, SYSTEM_SESSION, type DocDeps } from '../docs/commit.ts'
 import { resolveMonitorBot } from '../extract/worker.ts'
 import { resolveReporterBot } from '../reports/runner.ts'
+import { sessionMatchesBotSql } from './session-identity.ts'
 
 export interface BotOrgSnapshotMember {
   id: string
@@ -299,6 +300,27 @@ export class BotOrgService {
           projectName: proj.name,
         })
       }
+    }
+
+    // Include active registry bots running on ACP / local-cli / external-mcp (not declared as `server-bot` in node_hello)
+    for (const reg of regBots) {
+      const id = reg.id.trim()
+      if (!id || id === CHIEF_BOT_ID || reg.status === 'deleted' || deletedBotIds.has(id) || byId.has(id)) continue
+      const proj = projectByBotId.get(id)
+      const kind: BotOrgKind = proj
+        ? 'project-bot'
+        : reg.kind === 'monitor'
+          ? 'monitor'
+          : reg.kind === 'reporter'
+            ? 'reporter'
+            : 'custom'
+      byId.set(id, {
+        id,
+        name: reg.name || id,
+        kind,
+        ...(typeof reg.role === 'string' && reg.role.trim() !== '' ? { role: reg.role.trim() } : {}),
+        ...(proj ? { projectSlug: proj.slug, projectName: proj.name } : {}),
+      })
     }
 
     return [...byId.values()]
@@ -630,7 +652,7 @@ export class BotOrgService {
     if (live.some((b) => b.id === sup)) return sup
     // Fallback check: non-archived normal session for that bot id (useful in unit tests without full node_hello)
     const sess = (await this.d.db.query<{ id: string }>(
-      `SELECT id FROM sessions WHERE agent_id = $1 AND state <> 'archived' LIMIT 1`,
+      `SELECT id FROM sessions WHERE ${sessionMatchesBotSql('$1', '')} AND state <> 'archived' LIMIT 1`,
       [sup],
     )).rows[0]
     return sess ? sup : null

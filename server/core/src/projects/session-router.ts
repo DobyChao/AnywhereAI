@@ -18,6 +18,8 @@
  */
 import type { Db } from '../db/pool.ts'
 import { extractSearchKeywords } from './related-sessions.ts'
+import { normalizeProjectPath } from './paths.ts'
+import { sessionNotChiefSql } from '../bots/session-identity.ts'
 
 export const DEFAULT_ROUTER_MAX_TURN_COUNT = 40
 export const DEFAULT_ROUTER_MAX_DISTINCT_TICKETS = 3
@@ -156,17 +158,26 @@ function effectivePermission(row: Pick<RouterSessionRow, 'permission_mode' | 'wr
   if (row.permission_mode === 'read' || row.permission_mode === 'write' || row.permission_mode === 'full') {
     return row.permission_mode
   }
-  return row.writes ? 'write' : 'read'
+  // Legacy / imported writable sessions without explicit `permission_mode` are treated as full-capable for reuse compatibility.
+  return row.writes ? 'full' : 'read'
 }
 
-function isPermissionCompatible(
+export function isPermissionCompatible(
   sessionPerm: 'read' | 'write' | 'full',
   required: 'read' | 'write' | 'full' | undefined,
 ): boolean {
   if (!required) return true
-  if (required === 'read') return sessionPerm === 'read'
+  if (required === 'read') return true
   if (required === 'write') return sessionPerm === 'write' || sessionPerm === 'full'
   return sessionPerm === 'full'
+}
+
+function stripRouterAgentPrefix(raw: string | null | undefined): string | null {
+  if (!raw) return null
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  const idx = trimmed.indexOf(':')
+  return idx > 0 ? (trimmed.slice(idx + 1).trim() || trimmed) : trimmed
 }
 
 function isHumanLeaseActive(row: RouterSessionRow, now: number, userInitiated: boolean): boolean {
@@ -219,7 +230,7 @@ export async function routeExecutionSession(
   const taskId = params.taskId?.trim() || null
   const projectId = params.projectId?.trim() || null
   const explicitSessionId = params.explicitSessionId?.trim() || null
-  const requiredAgentId = params.agentId?.trim() || null
+  const requiredAgentId = stripRouterAgentPrefix(params.agentId)
   const requiredDeviceId = params.deviceId?.trim() || null
   const requiredCwd = params.cwd?.trim() || null
 
@@ -271,13 +282,15 @@ export async function routeExecutionSession(
     const res = await db.query<RouterSessionRow>(
       `${SESSION_SELECT}
         WHERE s.project_id = $1 AND s.kind = 'normal' AND s.worker = false AND s.state <> 'archived'
+          AND s.bot_id IS NULL AND ${sessionNotChiefSql('s')}
         ORDER BY COALESCE(h.last_turn_at, s.last_at) DESC, s.id ASC
-        LIMIT 40`,
+        LIMIT 60`,
       [projectId],
     )
     addRows(res.rows)
   } else if (requiredCwd) {
-    const args: unknown[] = [requiredCwd]
+    const normReqCwd = normalizeProjectPath(requiredCwd)
+    const args: unknown[] = []
     let devClause = ''
     if (requiredDeviceId) {
       args.push(requiredDeviceId)
@@ -285,12 +298,19 @@ export async function routeExecutionSession(
     }
     const res = await db.query<RouterSessionRow>(
       `${SESSION_SELECT}
-        WHERE s.cwd = $1${devClause} AND s.kind = 'normal' AND s.worker = false AND s.state <> 'archived'
+        WHERE s.cwd IS NOT NULL${devClause} AND s.kind = 'normal' AND s.worker = false AND s.state <> 'archived'
+          AND s.bot_id IS NULL AND ${sessionNotChiefSql('s')}
         ORDER BY COALESCE(h.last_turn_at, s.last_at) DESC, s.id ASC
-        LIMIT 25`,
+        LIMIT 80`,
       args,
     )
-    addRows(res.rows)
+    addRows(
+      res.rows.filter((r) => {
+        if (!r.cwd) return false
+        const candNorm = normalizeProjectPath(r.cwd)
+        return candNorm === normReqCwd || candNorm.startsWith(`${normReqCwd}/`) || normReqCwd.startsWith(`${candNorm}/`)
+      }),
+    )
   }
 
   if (candidateMap.size === 0) {
@@ -331,14 +351,14 @@ export async function routeExecutionSession(
   // 2) Batched observable signals: digest entries (files + compaction/split markers) & distinct ticket counts.
   const [entryRes, receiptTicketsRes, taskSessionsRes] = await Promise.all([
     db.query<RouterDigestEntryRow>(
-      `SELECT session_id, turn, turn_ref, query_summary, reply_summary, reply_text, files_touched
+      `SELECT session_id, turn, turn_ref, query_summary, query_text, reply_summary, reply_text, files_touched
          FROM (
-           SELECT session_id, turn, turn_ref, query_summary, reply_summary, reply_text, files_touched,
+           SELECT session_id, turn, turn_ref, query_summary, query_text, reply_summary, reply_text, files_touched,
                   row_number() OVER (PARTITION BY session_id ORDER BY turn DESC) AS rn
              FROM session_digest_entry
             WHERE session_id = ANY($1::text[])
          ) ranked
-        WHERE rn <= 12 OR turn = 0
+        WHERE rn <= 20 OR turn = 0
         ORDER BY session_id, turn DESC`,
       [evalIds],
     ),
@@ -418,7 +438,8 @@ export async function routeExecutionSession(
     const ticketSet = ticketsBySession.get(row.id) ?? new Set<string>()
     const distinctTickets = ticketSet.size
 
-    let compactedOrSplit = row.rebound_at !== null
+    let compactedOrSplit = false
+    const wasRebound = row.rebound_at !== null
     const editedFiles: string[] = []
     const seenEdited = new Set<string>()
     const readHotFiles: string[] = []
@@ -453,7 +474,9 @@ export async function routeExecutionSession(
         }
       }
       if (e.query_summary) textParts.push(e.query_summary)
+      if ((e as RouterDigestEntryRow & { query_text?: string | null }).query_text) textParts.push(String((e as RouterDigestEntryRow & { query_text?: string | null }).query_text).slice(0, 400))
       if (e.reply_summary) textParts.push(e.reply_summary)
+      if (e.reply_text) textParts.push(e.reply_text.slice(0, 500))
     }
 
     // Score direct file overlap + keyword overlap against filesEdited / filesReadHot / summaries.
@@ -519,7 +542,7 @@ export async function routeExecutionSession(
       }
     }
     fileScore += Math.min(kwFileScore, 12)
-    textScore += Math.min(kwTextScore, 6)
+    textScore += Math.min(kwTextScore, 8)
 
     const contentOverlapScore = fileScore + textScore
     const lastActiveAt = Math.max(
@@ -529,7 +552,8 @@ export async function routeExecutionSession(
     const recency = contentOverlapScore > 0 && lastActiveAt > 0
       ? recencyBonusMs(Math.max(0, now - lastActiveAt))
       : 0
-    const totalScore = Math.round((contentOverlapScore + recency) * 10) / 10
+    const reboundPenalty = wasRebound ? 1.5 : 0
+    const totalScore = Math.max(0, Math.round((contentOverlapScore + recency - reboundPenalty) * 10) / 10)
 
     const perm = effectivePermission(row)
     const commonBlockers = (allowHuman: boolean): string[] => {

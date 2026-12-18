@@ -33,6 +33,7 @@ export interface SessionRow {
   human_lease_until?: number | null
   human_presence_mode?: 'observer' | 'active' | null
   last_human_stopped_at?: number | null
+  git_common_dir?: string | null
 }
 
 export function rowToMeta(r: SessionRow): SessionMeta {
@@ -71,6 +72,7 @@ export function rowToMeta(r: SessionRow): SessionMeta {
   if (typeof r.human_lease_until === 'number' && r.human_lease_until > 0) m.humanLeaseUntil = Number(r.human_lease_until)
   if (r.human_presence_mode === 'observer' || r.human_presence_mode === 'active') m.humanPresenceMode = r.human_presence_mode
   if (typeof r.last_human_stopped_at === 'number' && r.last_human_stopped_at > 0) m.lastHumanStoppedAt = Number(r.last_human_stopped_at)
+  if (typeof r.git_common_dir === 'string' && r.git_common_dir !== '') m.gitCommonDir = r.git_common_dir
   return m
 }
 

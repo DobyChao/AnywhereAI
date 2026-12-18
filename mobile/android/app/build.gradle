@@ -7,8 +7,8 @@ android {
         applicationId "app.anywhereai.mobile"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode (project.hasProperty('aaVersionCode') ? project.property('aaVersionCode').toString().toInteger() : 107)
-        versionName (project.hasProperty('aaVersionName') ? project.property('aaVersionName').toString() : "0.1.7")
+        versionCode (project.hasProperty('aaVersionCode') ? project.property('aaVersionCode').toString().toInteger() : 108)
+        versionName (project.hasProperty('aaVersionName') ? project.property('aaVersionName').toString() : "0.1.8")
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.

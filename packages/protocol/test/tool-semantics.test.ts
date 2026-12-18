@@ -7,7 +7,9 @@ import {
   composeFileDiffs,
   countDiffLines,
   deriveDiffs,
+  extractSubagentIdsFromOutput,
   parsePatchToDiffs,
+  subagentCallOf,
 } from '../src/tool-semantics.ts'
 
 describe('unified canonical tool semantics (DSH + Claude + Codex + ACP + MCP)', () => {
@@ -182,5 +184,79 @@ describe('unified canonical tool semantics (DSH + Claude + Codex + ACP + MCP)', 
     assert.deepEqual(compactDiffToHunks({ path: 'new.ts', oldText: null, newText: 'hello\n' }), [
       { path: 'new.ts', oldText: null, newText: 'hello\n' },
     ])
+  })
+
+  it('recognizes Antigravity, Claude, and Codex subagent calls and extracts child IDs from inputs and outputs', () => {
+    // Antigravity invoke_subagent with PascalCase args
+    const agyInvoke = subagentCallOf('invoke_subagent', {
+      TypeName: 'research',
+      Role: 'Codebase Researcher',
+      Prompt: 'Audit inspector subagent wiring',
+    })
+    assert.deepEqual(agyInvoke, {
+      action: 'spawn',
+      receivers: [],
+      prompt: 'Audit inspector subagent wiring',
+      role: 'Codebase Researcher',
+    })
+    assert.equal(classifyTool('invoke_subagent', { Role: 'Codebase Researcher', Prompt: 'Audit' }).target, 'Codebase Researcher')
+
+    // Antigravity send_message to subagent vs IM send_message
+    const agySend = subagentCallOf('send_message', { Recipient: 'conv-sub-123', Message: 'Check codex.ts too' })
+    assert.deepEqual(agySend, {
+      action: 'send',
+      receivers: ['conv-sub-123'],
+      prompt: 'Check codex.ts too',
+    })
+    assert.equal(classifyTool('send_message', { channel: 'feishu', chat_id: 'oc_1', text: 'hi' }).category, 'other')
+    assert.equal(classifyTool('send_message', { channel: 'slack', thread_id: '1700.001', text: 'reply' }).category, 'other')
+    assert.equal(classifyTool('send_message', { to: 'alice', text: 'hi' }).category, 'other')
+    assert.equal(classifyTool('send_message', { channel_id: 'C12345', text: 'hi' }).category, 'other')
+    assert.equal(classifyTool('send_message', { recipient: 'alice@example.com', text: 'hi' }).category, 'other')
+    assert.equal(classifyTool('send_message', { recipient: 'oc_feishu_group', text: 'hi' }).category, 'other')
+    assert.equal(classifyTool('send_message', { text: 'hello' }).category, 'other')
+    assert.equal(classifyTool('send_message').category, 'other')
+    assert.equal(classifyTool('mcp__feishu__send_message', { chat_id: 'oc_1' }).category, 'mcp')
+
+    // Antigravity manage_subagents
+    assert.equal(subagentCallOf('manage_subagents', { Action: 'list' })?.action, 'list')
+    assert.deepEqual(subagentCallOf('manage_subagents', { Action: 'kill', ConversationIds: ['conv-1', 'conv-2'] }), {
+      action: 'close',
+      receivers: ['conv-1', 'conv-2'],
+    })
+
+    // Claude Agent / Task
+    const claudeAgent = subagentCallOf('Agent', { subagent_type: 'Explore', description: 'Find auth middleware', prompt: 'Search src/' })
+    assert.deepEqual(claudeAgent, {
+      action: 'spawn',
+      receivers: [],
+      prompt: 'Search src/',
+      role: 'Explore',
+    })
+
+    // Codex subagent.spawn / spawn_agent / send_input / bare wait / close_agent
+    assert.deepEqual(subagentCallOf('subagent.spawn', { child: 'thr-1' }), { action: 'spawn', receivers: ['thr-1'] })
+    assert.equal(subagentCallOf('spawn_agent', { prompt: 'Run tests', agent_role: 'explorer' })?.action, 'spawn')
+    assert.deepEqual(subagentCallOf('send_input', { id: 'thr-1', message: 'Check edge case' }), {
+      action: 'send',
+      receivers: ['thr-1'],
+      prompt: 'Check edge case',
+    })
+    assert.deepEqual(subagentCallOf('wait', { ids: ['thr-1', 'thr-2'] }), { action: 'wait', receivers: ['thr-1', 'thr-2'] })
+    assert.equal(classifyTool('wait', { seconds: 5 }).category, 'other')
+    assert.equal(classifyTool('wait', { ids: null }).category, 'other')
+    assert.equal(classifyTool('wait', { ids: 5 }).category, 'other')
+    assert.equal(classifyTool('wait', {}).category, 'other')
+    assert.deepEqual(subagentCallOf('close_agent', { id: 'thr-1' }), { action: 'close', receivers: ['thr-1'] })
+
+    // extractSubagentIdsFromOutput handles JSON, text labels, tags, Codex agents_states, wrapped payloads, and unsafe paths
+    assert.deepEqual(extractSubagentIdsFromOutput('{"conversationId":"conv-abc-123","status":"running"}'), ['conv-abc-123'])
+    assert.deepEqual(extractSubagentIdsFromOutput('{"result":{"status":"running","conversationId":"conv-wrap-1"}}'), ['conv-wrap-1'])
+    assert.deepEqual(extractSubagentIdsFromOutput('{"result":{"status":"completed"},"data":{"status":"ok"}}'), [])
+    assert.deepEqual(extractSubagentIdsFromOutput('{"conversationId":"../../etc/passwd","agentId":".."}'), [])
+    assert.deepEqual(extractSubagentIdsFromOutput('Subagent started with conversationId: conv-xyz-789'), ['conv-xyz-789'])
+    assert.deepEqual(extractSubagentIdsFromOutput('Async agent launched.\nagentId: a1b2c3d4'), ['a1b2c3d4'])
+    assert.deepEqual(extractSubagentIdsFromOutput('{"agent_id":"thr-codex-9","nickname":"Scout"}'), ['thr-codex-9'])
+    assert.deepEqual(extractSubagentIdsFromOutput({ 'thr-a': { status: 'completed', message: 'ok' } }), ['thr-a'])
   })
 })

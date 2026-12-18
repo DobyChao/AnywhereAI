@@ -17,6 +17,7 @@ import type { SecretVault } from '../sources/secrets.ts'
 import { MessageLedger } from './ledger.ts'
 import { TaskService } from './tasks.ts'
 import { ChiefEvents } from './events.ts'
+import { sessionNotChiefSql } from '../bots/session-identity.ts'
 import { ChiefWakes, wakeForEvent } from './wakes.ts'
 import { WakeDispatcher } from './wake-dispatcher.ts'
 import { ProactivitySettings } from './proactivity.ts'
@@ -113,7 +114,7 @@ export class ChiefService {
       this.log.warn({ err: (err as Error).message }, 'startup orphan queued task cleanup failed')
     })
     this.offs.push(this.digest.attach())
-    this.offs.push(this.hub.store.addListener({ onMeta: (m) => this.onMeta(m.id, m.state, m.privacy ?? 'normal', m.title, m.kind, m.agentId, m.queued, m.worker) }))
+    this.offs.push(this.hub.store.addListener({ onMeta: (m) => this.onMeta(m.id, m.state, m.privacy ?? 'normal', m.title, m.kind, m.agentId, m.queued, m.worker, m.botId ?? undefined) }))
     this.offs.push(this.hub.onDeviceReconnect(() => {
       this.wakeDispatcher.kick()
       const job = recoverDispatches(this.hub, this.events, this.ledger).catch((err: unknown) => {
@@ -136,6 +137,9 @@ export class ChiefService {
     }))
     this.timer = setInterval(() => { void this.scanStuck() }, Math.max(1_000, Math.min(60_000, this.cfg.AA_CHIEF_STUCK_MIN * 60_000 / 3)))
     this.timer.unref()
+    await this.wakes.repairMisroutedExecutorWakes().catch((err: unknown) => {
+      this.log.warn({ err: (err as Error).message }, 'startup misrouted executor wake repair failed')
+    })
     this.wakeDispatcher.start()
   }
   async stop(): Promise<void> {
@@ -255,7 +259,7 @@ export class ChiefService {
     void job.finally(() => this.receiptJobs.delete(job))
   }
 
-  private onMeta(id: string, state: string, privacy: string, title: string, kind: string | undefined, agentId?: string, queued?: number, worker?: boolean): void {
+  private onMeta(id: string, state: string, privacy: string, title: string, kind: string | undefined, agentId?: string, queued?: number, worker?: boolean, botId?: string): void {
     if (kind === 'ask-fork' || worker === true) return
     const prev = this.states.get(id)
     const wasBusy = this.busySessions.has(id)
@@ -271,13 +275,14 @@ export class ChiefService {
       this.events.emit({ kind: 'approval_waiting', sessionId: id, summary: `a session is waiting for an answer${privacy === 'normal' && title ? `: ${title}` : ''}`.slice(0, 1_000), details: { privacy } })
     }
     if (state !== 'running') this.stuck.delete(id)
-    if (state === 'idle' && (wasBusy || prev === 'running' || prev === 'waiting_user') && !nowBusy && agentId) {
-      const release = this.wakes.releaseBusyDeferred(agentId).then((n) => {
+    const effectiveBotId = botId ?? agentId
+    if (state === 'idle' && (wasBusy || prev === 'running' || prev === 'waiting_user') && !nowBusy && effectiveBotId) {
+      const release = this.wakes.releaseBusyDeferred(effectiveBotId).then((n) => {
         if (n > 0) this.wakeDispatcher.kick()
       }, () => undefined)
       this.wakeJobs.add(release)
       void release.finally(() => this.wakeJobs.delete(release))
-    } else if (agentId && (prev === undefined || ((queued ?? 0) === 0 && wasBusy))) {
+    } else if (effectiveBotId && (prev === undefined || ((queued ?? 0) === 0 && wasBusy))) {
       this.wakeDispatcher.kick()
     }
   }
@@ -320,7 +325,7 @@ export class ChiefService {
               s.project_id, p.bot_agent_id, p.bot_session_id
          FROM sessions s
          LEFT JOIN projects p ON p.id = s.project_id AND p.status <> 'archived'
-        WHERE s.state='running' AND COALESCE(s.working_mode, '') <> 'monitoring' AND s.kind='normal' AND s.agent_id <> 'chief' AND s.worker=false AND s.last_at < $1
+        WHERE s.state='running' AND COALESCE(s.working_mode, '') <> 'monitoring' AND s.kind='normal' AND ${sessionNotChiefSql('s')} AND s.worker=false AND s.last_at < $1
         LIMIT 200`, [cutoff])).rows
     let n = 0
     for (const r of rows) {
