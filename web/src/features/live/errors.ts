@@ -171,6 +171,7 @@ export function errText(t: TFn, code: string, details?: unknown, message?: strin
     }
   }
   if (code === 'E_CONFLICT') {
+    if (reason === 'dsh_bot_binding_unavailable') return t('live.err.project.dshBotBindingUnavailable')
     if (reason === 'duplicate_project_root') return t('live.err.project.duplicateRoot')
     if (reason === 'bot_name_taken' || rawMsg === 'E_BOT_NAME_TAKEN') return t('live.err.project.botNameTaken')
     if (reason === 'template_doc_failed' || (isProject && typeof d?.docPath === 'string')) {

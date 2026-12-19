@@ -173,6 +173,7 @@ export default {
   "live.err.project.noBotHost": "No online Super Agent host is available to create a management bot — ensure the Super Agent service is online, or disable the management bot option",
   "live.err.project.agentNotOnDevice": "The selected default agent “{agent}” is not declared on this device — refresh devices and choose another",
   "live.err.project.agentOtherDevice": "The selected default agent belongs to another device — select an agent on the bound device",
+  "live.err.project.dshBotBindingUnavailable": "The built-in keeper binding could not be verified on this device. No keeper was created and the original conversation is unchanged. Refresh the device and try again.",
   "live.err.project.botNameTaken": "A bot with this name already exists — choose a different keeper name and try again",
   "live.err.project.templateDocFailed": "Failed to create the template project document “{path}” — check the path or select an existing doc / no doc",
   "live.err.project.forbiddenDocPath": "Project documents cannot be bound to protected paths ({path})",

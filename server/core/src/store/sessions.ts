@@ -1558,6 +1558,8 @@ export class SessionStore {
       reboundAt?: number | undefined
       switchId?: string | null | undefined
       clearModelEffort?: boolean | undefined
+      allowBusy?: boolean | undefined
+      expectedQueueRevision?: number | undefined
       permissionMode?: 'read' | 'write' | 'full' | undefined
       modeId?: string | null | undefined
       noticeText?: string | undefined
@@ -1573,6 +1575,12 @@ export class SessionStore {
       const cur = (await c.query<SessionRow>(`SELECT ${SESSION_COLS} FROM sessions WHERE id=$1 FOR UPDATE`, [sessionId])).rows[0]
       if (!cur) throw new ProtocolError('E_SESSION_NOT_FOUND', 'session not found')
       if (cur.state === 'archived') throw new ProtocolError('E_CONFLICT', 'cannot rebind an archived session')
+      if (target.allowBusy === false && (cur.turn_active || cur.state === 'running' || cur.state === 'waiting_user')) {
+        throw new ProtocolError('E_CONFLICT', 'session started another turn during executor handoff', { sessionId, state: cur.state })
+      }
+      if (target.expectedQueueRevision !== undefined && Number(cur.queue_revision) !== target.expectedQueueRevision) {
+        throw new ProtocolError('E_CONFLICT', 'session queue changed during executor handoff; retry after refresh', { sessionId })
+      }
       const deviceChanged = cur.device_id !== target.deviceId
       await c.query(`UPDATE leases SET released_at=$2, release_reason='rebound' WHERE session_id=$1 AND released_at IS NULL`, [sessionId, reboundAt])
       const nextState = cur.queued_count > 0 ? 'queued' : 'idle'

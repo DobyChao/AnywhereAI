@@ -332,16 +332,40 @@ export async function executeBotModeSwitch(
   }
   if (targetExecutorKind === 'dsh-builtin' && bot.kind !== 'chief') {
     if (!targetDeviceId) throw new ProtocolError('E_NO_AGENT', 'DSH requires a target device')
-    const runtime = resolveDshAgent(bot, targetDeviceId, agents, await registry.dshBindings(bot.id))
+    const bindings = await registry.dshBindings(bot.id)
+    const knownId = (bot.executorKind === 'dsh-builtin' && bot.hostDeviceId === targetDeviceId
+      ? bot.hostAgentId ?? bot.id : null) ?? bindings.get(targetDeviceId)
+    let runtime = resolveDshAgent(bot, targetDeviceId, agents, bindings)
     const host = isBackgroundWorkerBot ? undefined : agents.find(a => a.kind === 'super')
-    // Older clients select the host's super ID. It must never become a subordinate's runtime.
     const requested = req.targetAgentId
-    if ((!runtime && !host)
-        || (requested != null && requested !== bot.id && requested !== host?.id && requested !== runtime?.id)) {
+    if (requested != null && requested !== bot.id && requested !== host?.id && requested !== runtime?.id && requested !== knownId) {
       throw new ProtocolError('E_NO_AGENT', 'no matching DSH Bot on target device', { deviceId: targetDeviceId, agentId: targetAgentId })
     }
     if (!runtime && !hub.isOnline(targetDeviceId)) {
-      throw new ProtocolError('E_DEVICE_OFFLINE', 'DSH host must be online to create a Bot')
+      throw new ProtocolError('E_DEVICE_OFFLINE', 'DSH host must be online to switch to this Bot')
+    }
+    const bindingUnavailable = () => new ProtocolError('E_CONFLICT', 'DSH Bot binding could not be verified on the target device', {
+      reason: 'dsh_bot_binding_unavailable', deviceId: targetDeviceId, agentId: knownId ?? bot.id,
+    })
+    if (!runtime && knownId) {
+      const refreshed = await hub.callDevice(targetDeviceId, 'node.agent.recheck', { agentId: knownId }).catch(() => undefined)
+      const latest = (await hub.auth.getDevice(targetDeviceId))?.node_hello as NodeHello | null | undefined
+      runtime = resolveDshAgent(bot, targetDeviceId, refreshed?.agents ?? latest?.agents ?? agents, bindings)
+      if (!runtime) throw bindingUnavailable()
+    }
+    if (runtime && requested != null && requested === knownId && requested !== bot.id
+        && requested !== runtime.id) throw bindingUnavailable()
+    if (runtime) {
+      const owner = (await registry.dshOwners(targetDeviceId)).get(runtime.id)
+      if ((owner !== undefined && owner !== bot.id)
+          || (bot.kind === 'project' && runtime.id !== bot.id && owner !== bot.id)) throw bindingUnavailable()
+    }
+    if (!runtime && !host) {
+      throw new ProtocolError('E_NO_AGENT', 'no matching DSH Bot on target device', { deviceId: targetDeviceId, agentId: targetAgentId })
+    }
+    // A same-name orphan is not proof of ownership. Don't provision or attach it by name.
+    if (!runtime && agents.some(a => a.kind === 'server-bot' && a.name?.trim().toLowerCase() === bot.name.trim().toLowerCase())) {
+      throw bindingUnavailable()
     }
     provisionDsh = !runtime
     targetDecl = runtime ?? host
@@ -473,8 +497,23 @@ export async function executeBotModeSwitch(
       state: sess.state,
     })
   }
+  if (!provisionDsh && targetDeviceId && targetExecutorKind === 'dsh-builtin'
+      && bot.kind !== 'chief' && !isBackgroundWorkerBot && targetAgentId !== bot.id) {
+    await registry.rememberDshBinding(bot.id, targetDeviceId, targetAgentId)
+  }
+  if (!provisionDsh && targetDecl?.kind === 'server-bot' && targetDeviceId
+      && !agents.some(a => a.id === targetAgentId)) {
+    await hub.rememberBotAgent(targetDeviceId, targetDecl)
+  }
   if (provisionDsh && targetDeviceId) {
-    const agent = await registry.provisionDshAgent(bot, targetDeviceId, agents)
+    const agent = await registry.provisionDshAgent(bot, targetDeviceId, agents).catch((err: unknown) => {
+      if (err instanceof ProtocolError && err.message === 'E_BOT_NAME_TAKEN') {
+        throw new ProtocolError('E_CONFLICT', 'DSH Bot binding could not be verified on the target device', {
+          reason: 'dsh_bot_binding_unavailable', deviceId: targetDeviceId,
+        })
+      }
+      throw err
+    })
     targetAgentId = agent.id
     const actual = checkCapabilities(agent, targetAgentId)
     declared = actual.declared
@@ -666,6 +705,8 @@ export async function executeBotModeSwitch(
       reboundAt: now,
       switchId: sameRuntime ? null : switchId,
       clearModelEffort: engineChanged,
+      allowBusy: req.force === true,
+      expectedQueueRevision: Number(sess.queue_revision),
       permissionMode: effectiveBotPermission,
       modeId: effectiveBotModeId,
       noticeText: `Execution mode switched: ${fromLabel} → ${toLabel}（${handoffMeta}会话历史、长期记忆、卡片与队列已无损保留${docHint}）。`,

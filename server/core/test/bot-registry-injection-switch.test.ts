@@ -1147,3 +1147,187 @@ test('unknown DSH targets and failed provisioning cannot rebind an isolated Bot 
     await env.close()
   }
 })
+
+test('DSH keeper with missing or stale ownership is never recreated by name', async () => {
+  const env = await makeEnv({})
+  const local = await setupLaptopDevice(env, 'qa-local', { withLocalDsh: true, withMcpCli: true })
+  const registry = env.core.botRegistry
+  try {
+    for (const mode of ['legacy-acp-without-binding', 'current-dsh-without-hello', 'legacy-acp-with-history'] as const) {
+      const projectId = randomUUID(), botId = randomUUID(), runtimeId = randomUUID()
+      const name = 'QA keeper ' + mode
+      const url = '/api/v1/bots/' + botId
+      const dshCurrent = mode === 'current-dsh-without-hello'
+      await env.hub.db.query(
+        `INSERT INTO projects (id, name, slug, device_id, root_path, bot_agent_id, created_at, updated_at)
+         VALUES ($1, $2, $2, $3, $4, $5, 1, 1)`, [projectId, mode, local.deviceId, join(tmpdir(), mode), botId],
+      )
+      await registry.upsertBot({
+        id: botId, kind: 'project', projectId, name, executionMode: 'local',
+        executorKind: dshCurrent ? 'dsh-builtin' : 'acp',
+        executorEngine: dshCurrent ? 'dsh' : 'antigravity',
+        hostDeviceId: local.deviceId, hostAgentId: dshCurrent ? runtimeId : 'antigravity',
+      })
+      if (dshCurrent) await env.hub.db.query(
+        'INSERT INTO bot_dsh_bindings (bot_id, device_id, agent_id) VALUES ($1,$2,$3)', [botId, local.deviceId, runtimeId],
+      )
+      // For legacy ACP, the original runtime is declared but ownership was never backfilled.
+      // For active DSH, its ID is recorded, but it isn't in the current hello snapshot.
+      if (!dshCurrent) {
+        local.device.agents = [...(local.device.agents ?? []), serverBotDecl(runtimeId, name)]
+        await local.device.rpc('core.node.update', {
+          node: { ...nodeHello(local.device.name, mode === 'legacy-acp-with-history' ? 20 : 10, local.device.agents), meta: local.device.meta },
+        })
+      }
+      if (mode === 'legacy-acp-with-history') await env.hub.db.query(
+        `INSERT INTO bot_execution_switches
+          (id, bot_id, from_mode, to_mode, from_executor_kind, to_executor_kind, from_device_id, to_device_id, from_agent_id, to_agent_id, capability_status, switched_at)
+         VALUES ($1,$2,'local','local','dsh-builtin','acp',$3,$3,$4,'antigravity','supported',1)`,
+        [randomUUID(), botId, local.deviceId, runtimeId],
+      )
+      const primary = await env.store.createBotPrimarySession({
+        botId, agentId: dshCurrent ? runtimeId : 'antigravity', deviceId: local.deviceId, title: name, executionMode: 'local',
+        executorKind: dshCurrent ? 'dsh-builtin' : 'acp',
+      })
+      let creates = 0
+      local.device.handlers.set('node.bot.create', () => {
+        creates++
+        throw Object.assign(new Error('E_BOT_NAME_TAKEN'), {
+          code: 'E_CONFLICT', details: { reason: 'bot_name_taken' },
+        })
+      })
+      const candidates = await env.http('GET', url + '/executors')
+      const c = candidates.body.candidates.find((x: any) => x.deviceId === local.deviceId && x.executorKind === 'dsh-builtin')
+      assert.equal(candidates.status, 200)
+      assert.equal(c.selectable, true)
+      assert.equal(c.isCurrent, dshCurrent)
+      assert.equal(c.agentId, mode === 'legacy-acp-without-binding' ? botId : runtimeId)
+      const request = () => env.http('POST', url + '/switch-mode', {
+        body: { executionMode: c.executionMode, executorKind: c.executorKind, targetDeviceId: c.deviceId, targetAgentId: c.agentId },
+      })
+      const switched = await request()
+      if (mode === 'legacy-acp-with-history') {
+        assert.equal(switched.status, 200, JSON.stringify(switched.body))
+        assert.equal(switched.body.bot.hostAgentId, runtimeId)
+        assert.equal(switched.body.sessionId, primary.id)
+        const current = await env.http('GET', url + '/executors')
+        assert.equal(current.body.candidates.find((x: any) => x.deviceId === local.deviceId && x.executorKind === 'dsh-builtin').isCurrent, true)
+        const recovered = (await env.hub.db.query(
+          'SELECT agent_id FROM bot_dsh_bindings WHERE bot_id = $1 AND device_id = $2', [botId, local.deviceId],
+        )).rows[0]
+        assert.equal(recovered?.agent_id, runtimeId)
+        local.device.handlers.set('node.session.configure', (p) => ({
+          session: { id: primary.id, agentId: runtimeId, title: name, state: 'idle', startedBy: 'you', writes: true, model: p.model },
+        }))
+        const patched = await env.http('PATCH', url, { body: { model: 'qa-second-model' } })
+        assert.equal(patched.status, 200, JSON.stringify(patched.body))
+        assert.equal((await registry.getBot(botId))?.model, 'qa-second-model')
+        assert.equal((await env.store.require(primary.id)).agent_id, runtimeId)
+      } else {
+        assert.equal(switched.status, 409, JSON.stringify(switched.body))
+        assert.equal(switched.body.error.details.reason, 'dsh_bot_binding_unavailable')
+        assert.equal((await registry.getBot(botId))?.hostAgentId, dshCurrent ? runtimeId : 'antigravity')
+        if (dshCurrent) {
+          local.device.handlers.set('node.agent.recheck', (p) => {
+            assert.equal(p.agentId, runtimeId)
+            return { agents: [...(local.device.agents ?? []), serverBotDecl(runtimeId, name)], changed: false }
+          })
+          const refreshed = await request()
+          assert.equal(refreshed.status, 200, JSON.stringify(refreshed.body))
+          assert.equal(refreshed.body.bot.hostAgentId, runtimeId)
+          assert.equal(refreshed.body.sessionId, primary.id)
+          local.device.handlers.delete('node.agent.recheck')
+        }
+      }
+      assert.equal(creates, 0, 'never use create-bot to repair an existing keeper')
+
+    }
+  } finally {
+    local.device.close()
+    await env.close()
+  }
+})
+
+test('keeper history before hello prevents duplicate registry entries, preserves identity, and refuses a configured alias', async () => {
+  const env = await makeEnv({})
+  const local = await setupLaptopDevice(env, 'history-first', { withLocalDsh: true, withMcpCli: true })
+  const registry = env.core.botRegistry
+  try {
+    for (const option of ['history-only', 'empty-mirror', 'configured-mirror', 'new-turn-during-rebind'] as const) {
+      const projectId = randomUUID(), botId = randomUUID(), runtimeId = randomUUID()
+      const name = 'keeper ' + option
+      await env.hub.db.query(
+        `INSERT INTO projects(id,name,slug,device_id,root_path,bot_agent_id,created_at,updated_at)
+         VALUES ($1,$2,$3,$4,$5,$6,1,1)`, [projectId, name, option, local.deviceId, join(tmpdir(), option), botId],
+      )
+      await registry.upsertBot({
+        id: botId, kind: 'project', projectId, name, executionMode: 'local', executorKind: 'acp',
+        executorEngine: 'antigravity', hostDeviceId: local.deviceId, hostAgentId: 'antigravity',
+      })
+      const primary = await env.store.createBotPrimarySession({
+        botId, agentId: 'antigravity', deviceId: local.deviceId, title: name, executionMode: 'local', executorKind: 'acp',
+      })
+      await registry.bindPrimarySession(botId, primary.id, local.deviceId, 'antigravity')
+      if (option === 'empty-mirror' || option === 'configured-mirror') {
+        await registry.upsertBot({
+          id: runtimeId, kind: 'custom', name, executionMode: 'local', executorKind: 'dsh-builtin',
+          hostDeviceId: local.deviceId, hostAgentId: runtimeId,
+          legacyMirrorSource: option === 'empty-mirror' ? 'node_hello' : 'server_api',
+        })
+      }
+      await env.hub.db.query(
+        `INSERT INTO bot_execution_switches(id,bot_id,session_id,from_mode,to_mode,from_executor_kind,to_executor_kind,from_device_id,to_device_id,from_agent_id,to_agent_id,capability_status,switched_at)
+         VALUES ($1,$2,$3,'local','local','dsh-builtin','acp',$4,$4,$5,'antigravity','supported',1)`,
+        [randomUUID(), botId, primary.id, local.deviceId, runtimeId],
+      )
+      local.device.agents = [...(local.device.agents ?? []), serverBotDecl(runtimeId, name)]
+      const hello = { ...nodeHello(local.device.name, Date.now(), local.device.agents), meta: { capabilities: ['chief', 'dsh-host', 'local-bot-host'] } }
+      await local.device.rpc('core.node.update', { node: hello })
+      // Sync once explicitly as a fence for DB verification: core.node.update queues the same reconciliation asynchronously.
+      await registry.mirrorFromNodeHello(local.deviceId, hello)
+      const rawAlias = await registry.getBot(runtimeId)
+      const aliasVisible = (await registry.listBots()).some(bot => bot.id === runtimeId)
+      assert.equal(aliasVisible, option === 'configured-mirror')
+      const declarations = await env.http('GET', '/api/v1/agents')
+      assert.equal(declarations.status, 200)
+      assert.equal(declarations.body.agents.some((row: { id: string }) => row.id === runtimeId), option === 'configured-mirror')
+      assert.equal(declarations.body.agents.filter((row: { id: string }) => row.id === botId).length, 1)
+      if (option === 'history-only' || option === 'new-turn-during-rebind') assert.equal(rawAlias, undefined, 'history prevents new alias registry rows')
+      else assert.ok(rawAlias, 'do not delete existing state, including empty auto-mirror rows')
+      if (option === 'empty-mirror') assert.equal(await registry.resolveSwitchBotId(runtimeId), botId)
+      const rebind = env.store.rebindSession.bind(env.store)
+      if (option === 'new-turn-during-rebind') {
+        env.store.rebindSession = async (sessionId, target) => {
+          // Deterministic barrier: a new ACP event lands after Hub's initial busy check,
+          // but before the real PostgreSQL rebind transaction locks the row.
+          await local.device.append(sessionId, [ev(sessionId, 'turn_started', 1, { input: 'new user turn' })])
+          return rebind(sessionId, target)
+        }
+      }
+      const sw = await env.http('POST', '/api/v1/bots/' + botId + '/switch-mode', {
+        body: {
+          executionMode: 'local', executorKind: 'dsh-builtin', targetDeviceId: local.deviceId, targetAgentId: runtimeId,
+        }
+      })
+      if (option === 'new-turn-during-rebind') {
+        env.store.rebindSession = rebind
+        assert.equal(sw.status, 409, JSON.stringify(sw.body))
+        const running = await env.store.require(primary.id)
+        assert.equal(running.state, 'running')
+        assert.equal(running.agent_id, 'antigravity')
+        assert.equal((await registry.getBot(botId))?.executorKind, 'acp')
+      } else if (option === 'configured-mirror') {
+        assert.equal(sw.status, 409, JSON.stringify(sw.body))
+        assert.equal((await env.store.require(primary.id)).agent_id, 'antigravity')
+      } else {
+        assert.equal(sw.status, 200, JSON.stringify(sw.body))
+        assert.equal(sw.body.sessionId, primary.id)
+        assert.equal(sw.body.bot.hostAgentId, runtimeId)
+        assert.equal((await env.store.require(primary.id)).bot_id, botId)
+      }
+    }
+  } finally {
+    local.device.close()
+    await env.close()
+  }
+})

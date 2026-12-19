@@ -173,6 +173,7 @@ export default {
   "live.err.project.noBotHost": "当前没有在线的总管宿主机，无法启用项目管家；请确认总管服务在线，或关闭「启用专属项目管家」",
   "live.err.project.agentNotOnDevice": "所选默认执行 Agent「{agent}」未在该设备上声明，请刷新设备后重新选择",
   "live.err.project.agentOtherDevice": "所选默认执行 Agent 属于另一台设备，请选择绑定设备上的 Agent",
+  "live.err.project.dshBotBindingUnavailable": "目标设备的内置管家绑定暂未确认。没有新建管家，原会话未更改。请刷新设备后重试。",
   "live.err.project.botNameTaken": "已存在同名的项目管家，请更换「管家名称」后重试",
   "live.err.project.templateDocFailed": "自动创建项目模板文档「{path}」失败，请检查文档路径或改选关联已有文档 / 暂不关联文档",
   "live.err.project.forbiddenDocPath": "项目文档不能绑定到受保护目录（{path}）",

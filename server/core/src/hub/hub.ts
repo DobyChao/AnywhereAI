@@ -5887,7 +5887,8 @@ export class Hub {
     req: BotSwitchModeRequest,
     switchedBy?: string | null,
   ): Promise<BotSwitchModeResult> {
-    return this.openLanes.run(`bot-switch:${botId}`, () => executeBotModeSwitch(this, botId, req, switchedBy))
+    const canonicalId = (await this.botRegistry?.resolveSwitchBotId(botId)) ?? botId
+    return this.openLanes.run(`bot-switch:${canonicalId}`, () => executeBotModeSwitch(this, canonicalId, req, switchedBy))
   }
 
   /**
@@ -6044,7 +6045,8 @@ export class Hub {
     switchedBy?: string | null,
     reason?: string,
   ): Promise<BotSwitchModeResult> {
-    return this.openLanes.run(`bot-switch:${botId}`, () => executeBotFallbackToDefault(this, botId, switchedBy, reason))
+    const canonicalId = (await this.botRegistry?.resolveSwitchBotId(botId)) ?? botId
+    return this.openLanes.run(`bot-switch:${canonicalId}`, () => executeBotFallbackToDefault(this, canonicalId, switchedBy, reason))
   }
 
   /**

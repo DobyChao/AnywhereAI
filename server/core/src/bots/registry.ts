@@ -431,18 +431,96 @@ export class BotRegistryService {
 
   async dshBindings(botId: string): Promise<Map<string, string>> {
     const rows = await this.db.query<{ device_id: string; agent_id: string }>(
-      'SELECT device_id, agent_id FROM bot_dsh_bindings WHERE bot_id = $1', [botId],
+      `SELECT device_id, agent_id FROM bot_dsh_bindings WHERE bot_id = $1`, [botId],
     )
-    return new Map(rows.rows.map(r => [r.device_id, r.agent_id]))
+    const bindings = new Map<string, string>(rows.rows.map(r => [r.device_id, r.agent_id]))
+    // Older installs can have switched off DSH before 0091 could backfill the active binding.
+    // The same Bot's recorded switch is identity evidence; a shared Bot name is not.
+    const historical = await this.db.query<{ device_id: string; agent_id: string }>(
+      `SELECT DISTINCT ON (h.device_id) h.device_id, h.agent_id
+         FROM (
+           SELECT from_device_id AS device_id, from_agent_id AS agent_id, switched_at, id, 0 AS side
+             FROM bot_execution_switches WHERE bot_id = $1 AND from_executor_kind = 'dsh-builtin'
+           UNION ALL
+           SELECT to_device_id, to_agent_id, switched_at, id, 1 AS side
+             FROM bot_execution_switches WHERE bot_id = $1 AND to_executor_kind = 'dsh-builtin'
+         ) h
+        WHERE h.device_id IS NOT NULL AND h.agent_id IS NOT NULL
+          AND h.agent_id NOT IN ('chief', 'dsh')
+        ORDER BY h.device_id, h.switched_at DESC, h.id DESC, h.side DESC`,
+      [botId],
+    )
+    for (const row of historical.rows) {
+      if (!bindings.has(row.device_id)) bindings.set(row.device_id, row.agent_id)
+    }
+    return bindings
+  }
+
+  /**
+   * Runtime aliases have a device-scoped canonical owner, even before an older installation
+   * has backfilled bot_dsh_bindings. Never treat a display name as evidence of ownership.
+   */
+  private async readDshOwners(deviceId: string): Promise<Map<string, string>> {
+    const rows = await this.db.query<{ bot_id: string; agent_id: string }>(
+      `WITH history AS (
+         SELECT DISTINCT ON (h.bot_id) h.bot_id, h.agent_id
+           FROM (
+             SELECT bot_id, from_agent_id AS agent_id, switched_at, id, 0 AS side
+               FROM bot_execution_switches WHERE from_device_id = $1 AND from_executor_kind = 'dsh-builtin'
+             UNION ALL
+             SELECT bot_id, to_agent_id, switched_at, id, 1 AS side
+               FROM bot_execution_switches WHERE to_device_id = $1 AND to_executor_kind = 'dsh-builtin'
+           ) h
+          WHERE h.agent_id IS NOT NULL AND h.agent_id NOT IN ('chief', 'dsh')
+          ORDER BY h.bot_id, h.switched_at DESC, h.id DESC, h.side DESC
+       ), claims AS (
+         SELECT bot_id, agent_id, 0 AS rank FROM bot_dsh_bindings WHERE device_id = $1
+         UNION ALL
+         SELECT id, host_agent_id, 1 FROM bots
+          WHERE host_device_id = $1 AND executor_kind = 'dsh-builtin' AND kind = 'project'
+         UNION ALL
+         SELECT h.bot_id, h.agent_id, 2 FROM history h JOIN bots b ON b.id = h.bot_id
+          WHERE b.kind = 'project'
+       ), preferred AS (
+         SELECT DISTINCT ON (bot_id) bot_id, agent_id, rank FROM claims
+          WHERE agent_id IS NOT NULL AND agent_id <> bot_id AND agent_id NOT IN ('chief','dsh')
+          ORDER BY bot_id, rank
+       )
+       SELECT min(p.bot_id) AS bot_id, p.agent_id FROM preferred p
+        LEFT JOIN bots alias ON alias.id = p.agent_id
+        WHERE alias.id IS NULL OR (
+          alias.kind = 'custom' AND alias.legacy_mirror_source = 'node_hello'
+          AND alias.host_device_id = $1 AND alias.host_agent_id = alias.id
+          AND alias.project_id IS NULL AND alias.primary_session_id IS NULL
+          AND alias.status = 'active' AND alias.executor_kind = 'dsh-builtin'
+          AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.agent_id = alias.id AND s.device_id = $1 AND s.bot_id IS DISTINCT FROM p.bot_id)
+          AND NOT EXISTS (SELECT 1 FROM bots child WHERE child.reports_to = alias.id)
+          AND NOT EXISTS (SELECT 1 FROM bot_execution_switches sw WHERE sw.bot_id = alias.id)
+          AND NOT EXISTS (SELECT 1 FROM device_tokens t WHERE t.agent_id = alias.id AND t.revoked_at IS NULL)
+        )
+        GROUP BY p.agent_id HAVING count(*) = 1`, [deviceId],
+    )
+    return new Map(rows.rows.map(r => [r.agent_id, r.bot_id]))
   }
 
   /** DeviceNode publishes hello before answering create. Wait for ownership before mirroring runtime IDs. */
   async dshOwners(deviceId: string): Promise<Map<string, string>> {
-    return this.dshCreates.run(deviceId, async () => {
-      const rows = await this.db.query<{ bot_id: string; agent_id: string }>(
-        'SELECT bot_id, agent_id FROM bot_dsh_bindings WHERE device_id = $1 AND agent_id <> bot_id', [deviceId],
+    return this.dshCreates.run(deviceId, () => this.readDshOwners(deviceId))
+  }
+
+  async rememberDshBinding(botId: string, deviceId: string, agentId: string): Promise<void> {
+    await this.dshCreates.run(deviceId, async () => {
+      await this.db.query(
+        `INSERT INTO bot_dsh_bindings (bot_id, device_id, agent_id) VALUES ($1, $2, $3)
+         ON CONFLICT DO NOTHING`,
+        [botId, deviceId, agentId],
       )
-      return new Map(rows.rows.map(r => [r.agent_id, r.bot_id]))
+      const row = (await this.db.query<{ agent_id: string }>(
+        'SELECT agent_id FROM bot_dsh_bindings WHERE bot_id = $1 AND device_id = $2', [botId, deviceId],
+      )).rows[0]
+      if (row?.agent_id !== agentId) throw new ProtocolError('E_CONFLICT', 'DSH ownership does not match the selected Bot', {
+        reason: 'dsh_bot_binding_unavailable', deviceId, agentId,
+      })
     })
   }
 
@@ -774,6 +852,16 @@ export class BotRegistryService {
     return direct
   }
 
+  /** Canonical lock key for human-authenticated executor switch/fallback only, not bot token authorization. */
+  async resolveSwitchBotId(id: string): Promise<string> {
+    const row = await this.resolveBotIdOrAlias(id)
+    if (row?.kind === 'custom' && row.legacyMirrorSource === 'node_hello' && row.hostDeviceId) {
+      const owner = (await this.dshOwners(row.hostDeviceId)).get(id)
+      if (owner) return owner
+    }
+    return row?.id ?? id
+  }
+
   /** Notify built-in worker bots that follow Chief whenever Chief's executor or model/effort changes. */
   async notifyChiefFollowers(opts: { revokeStaleTokens?: boolean; retireReporterWorkers?: boolean } = {}): Promise<void> {
     const rows = (await this.db.query<BotRow>(
@@ -851,7 +939,11 @@ export class BotRegistryService {
       `SELECT ${BOT_COLS} FROM bots ${where} ORDER BY (id = 'chief') DESC, created_at ASC, id ASC`,
       params,
     )).rows
-    const rawRecords = rows.map(rowToRecord)
+    const possibleMirrors = rows.filter(r => r.kind === 'custom' && r.legacy_mirror_source === 'node_hello' && r.host_device_id)
+    const mirroredDevices = [...new Set(possibleMirrors.map(r => r.host_device_id!))]
+    const owners = new Map(await Promise.all(mirroredDevices.map(async deviceId => [deviceId, await this.dshOwners(deviceId)] as const)))
+    const mirrorIds = new Set(possibleMirrors.map(r => r.id))
+    const rawRecords = rows.filter(r => !mirrorIds.has(r.id) || !owners.get(r.host_device_id!)?.has(r.id)).map(rowToRecord)
     const needsChief = rawRecords.some((r) => (r.kind === 'monitor' || r.kind === 'reporter') && r.followChiefConfig)
     const chief = needsChief
       ? (rawRecords.find((r) => r.id === CHIEF_BOT_ID) ?? await this.getRawBot(CHIEF_BOT_ID))
@@ -2112,7 +2204,8 @@ export class BotRegistryService {
       const dshAgent = runtime ?? (worker ? undefined : agents.find(a => a.kind === 'super'))
       if (dshAgent) {
         if (isServerHost && online) fallbackServerAvailable = true
-        const targetAgentId = runtime?.id ?? bot.id
+        const configuredHere = bot.executorKind === 'dsh-builtin' && bot.executionMode === mode && bot.hostDeviceId === d.id
+        const targetAgentId = runtime?.id ?? (configuredHere ? bot.hostAgentId : null) ?? bindings.get(d.id) ?? bot.id
         const declared = resolveExecutorCapabilities({
           executionMode: mode,
           executorKind: 'dsh-builtin',
@@ -2132,8 +2225,7 @@ export class BotRegistryService {
           vaultWriteScope: bot.permissionProfile.vaultWriteScope,
           now: this.now(),
         })
-        const isCurrent = bot.executorKind === 'dsh-builtin' && bot.executionMode === mode && bot.hostDeviceId === d.id
-          && runtime !== undefined && (bot.hostAgentId ?? bot.id) === runtime.id
+        const isCurrent = configuredHere && (bot.hostAgentId ?? bot.id) === targetAgentId
         candidates.push({
           key: `${mode}:dsh:${d.id}:${targetAgentId}`,
           executionMode: mode,
